@@ -17,9 +17,10 @@ impl std::fmt::Display for Cancelled {
     }
 }
 impl std::error::Error for Cancelled {}
-pub fn check_cancel(cancel: &AtomicBool) -> anyhow::Result<()> {
+/// Returns a typed cancellation error when cancellation has been requested.
+pub fn check_cancel(cancel: &AtomicBool) -> std::result::Result<(), Cancelled> {
     if cancel.load(Ordering::Relaxed) {
-        return Err(Cancelled.into());
+        return Err(Cancelled);
     }
     Ok(())
 }

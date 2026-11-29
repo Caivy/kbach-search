@@ -66,7 +66,18 @@ pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> 
                 super::log("summon: keyboard hook installed");
                 let _ = ready.send(Ok(()));
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                loop {
+                    let result = GetMessageW(&mut msg, None, 0, 0).0;
+                    if result == -1 {
+                        super::log(&format!(
+                            "summon message loop: {}",
+                            windows::core::Error::from_win32()
+                        ));
+                        break;
+                    }
+                    if result == 0 {
+                        break;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -85,7 +96,10 @@ pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> 
             false
         }
     };
-    Ok(Instance(mutex, hook_available))
+    Ok(Instance {
+        mutex,
+        summon_available: hook_available,
+    })
 }
 pub fn dark() -> bool {
     use windows::Win32::System::Registry::*;
@@ -235,11 +249,14 @@ pub fn volume_size(path: &std::path::Path) -> u64 {
     total
 }
 
-pub struct Instance(HANDLE, pub bool);
+pub struct Instance {
+    mutex: HANDLE,
+    pub summon_available: bool,
+}
 impl Drop for Instance {
     fn drop(&mut self) {
         unsafe {
-            let _ = CloseHandle(self.0);
+            let _ = CloseHandle(self.mutex);
         }
     }
 }

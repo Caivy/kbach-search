@@ -135,7 +135,7 @@ pub fn index(
 }
 fn index_worker(
     locations: &[SearchLocation],
-    mut embedder: Option<&mut Embedder>,
+    embedder: Option<&mut Embedder>,
     events: &Sender<(LocationId, IndexStage)>,
     cancel: &AtomicBool,
 ) -> Result<()> {
@@ -153,42 +153,115 @@ fn index_worker(
         ));
         indexes.push((location, index, Some(report)));
     }
-    for (location, index, report) in &mut indexes {
-        let report = report.take().unwrap();
-        let total = report.files.len();
-        let _ = events.send((
-            location.id.clone(),
-            IndexStage::Extracting { done: 0, total },
-        ));
-        let mut done = 0;
-        index.scan_report(
-            report,
-            cancel,
-            |_| {
-                done += 1;
-                let _ = events.send((location.id.clone(), IndexStage::Extracting { done, total }));
-            },
-            |index| {
-                if let Some(emb) = embedder.as_mut() {
-                    lower_priority();
-                    if let Err(error) =
-                        index.embed_pending_cancel(emb, false, cancel, |done, total| {
-                            let _ = events
-                                .send((location.id.clone(), IndexStage::Embedding { done, total }));
-                        })
-                    {
-                        crate::scan::check_cancel(cancel)?;
-                        eprintln!("embedding: {error:#}");
+    std::thread::scope(|scope| -> Result<()> {
+        let (wake, updates) = std::sync::mpsc::channel();
+        let embedding = scope.spawn(move || -> Result<()> {
+            let Some(emb) = embedder else { return Ok(()); };
+            lower_priority();
+            let mut connections = Vec::new();
+            for location in locations {
+                if let Some(index) = location.open()? {
+                    index.prepare_embedding(emb)?;
+                    connections.push((location, index));
+                }
+            }
+            let mut completed = vec![0usize; connections.len()];
+            let mut totals = vec![0usize; connections.len()];
+            // Pull a bounded newest-first window from SQL so each round costs the window, not the drive.
+            const WINDOW: i64 = 512;
+            const BATCH: usize = 64;
+            loop {
+                crate::scan::check_cancel(cancel)?;
+                let mut queue = Vec::new();
+                for (i, (_, index)) in connections.iter().enumerate() {
+                    let pending: i64 = index.conn.query_row(
+                        "SELECT COUNT(*) FROM passages WHERE embed='pending'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    totals[i] = totals[i].max(completed[i] + pending as usize);
+                    let mut stmt = index.conn.prepare(
+                        "SELECT p.id,f.mtime_ns,p.ord,f.path,p.text FROM passages p JOIN files f ON f.id=p.file_id
+                         WHERE p.embed='pending' ORDER BY f.mtime_ns DESC, p.ord, p.id LIMIT ?1",
+                    )?;
+                    let rows = stmt.query_map([WINDOW], |r| {
+                        Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, i, r.get::<_, i64>(0)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+                    })?;
+                    for row in rows {
+                        queue.push(row?);
                     }
                 }
-                Ok(())
-            },
-        )?;
-        let _ = events.send((
-            location.id.clone(),
-            IndexStage::Extracting { done: total, total },
-        ));
-    }
+                if queue.is_empty() {
+                    match updates.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                queue.sort_by_key(|r| (std::cmp::Reverse(r.0), r.1, r.2, r.3));
+                queue.truncate(WINDOW as usize);
+                for batch in queue.chunks(BATCH) {
+                    crate::scan::check_cancel(cancel)?;
+                    let inputs = batch
+                        .iter()
+                        .map(|(_, ord, _, _, path, text)| {
+                            let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                            emb.spec.doc_prompt(name, text, *ord == 0, emb.include_filename)
+                        })
+                        .collect::<Vec<_>>();
+                    let vectors = emb.embed(&inputs)?;
+                    crate::scan::check_cancel(cancel)?;
+                    for (i, (location, index)) in connections.iter().enumerate() {
+                        let rows = batch.iter().zip(&vectors).filter(|(r, _)| r.2 == i).collect::<Vec<_>>();
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        let tx = index.conn.unchecked_transaction()?;
+                        let mut added = 0;
+                        for (row, vector) in rows {
+                            added += index.conn.execute(
+                                "UPDATE passages SET embed='done',vec=?1 WHERE id=?2 AND text=?3 AND embed='pending'",
+                                rusqlite::params![crate::embed::to_f16_bytes(vector), row.3, row.5],
+                            )?;
+                        }
+                        crate::scan::check_cancel(cancel)?;
+                        tx.commit()?;
+                        completed[i] += added;
+                        let _ = events.send((location.id.clone(), IndexStage::Embedding { done: completed[i], total: totals[i] }));
+                    }
+                }
+            }
+            Ok(())
+        });
+        let extraction = (|| -> Result<()> {
+            for (location, index, report) in &mut indexes {
+                let report = report.take().unwrap();
+                let total = report.files.len();
+                let mut done = 0;
+                let _ = events.send((location.id.clone(), IndexStage::Extracting { done, total }));
+                index.scan_report(
+                    report,
+                    cancel,
+                    |_| {
+                        done += 1;
+                        let _ = events
+                            .send((location.id.clone(), IndexStage::Extracting { done, total }));
+                    },
+                    |_| {
+                        let _ = wake.send(());
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        })();
+        drop(wake);
+        let embedding = embedding
+            .join()
+            .map_err(|_| anyhow::anyhow!("embedding worker panicked"))?;
+        extraction?;
+        embedding?;
+        Ok(())
+    })?;
     for (location, _, _) in indexes {
         let _ = events.send((location.id.clone(), IndexStage::Ready));
     }

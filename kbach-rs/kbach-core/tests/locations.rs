@@ -118,7 +118,7 @@ fn config_roundtrip_and_merged_ranking() -> anyhow::Result<()> {
 }
 
 #[test]
-fn cancelled_scan_preserves_existing_index() -> anyhow::Result<()> {
+fn cancel_before_scan_leaves_existing_index_untouched() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("photo.jpg"), b"filename only")?;
     let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
@@ -263,5 +263,46 @@ fn parallel_batch_matches_single_file_scans() -> anyhow::Result<()> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
     assert_eq!(contents(&parallel)?, contents(&sequential)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_reports_progress_while_another_file_is_blocked() -> anyhow::Result<()> {
+    use std::{ffi::CString, sync::mpsc, time::Duration};
+    let dir = tempfile::tempdir()?;
+    let slow = dir.path().join("blocked.txt");
+    let fast = dir.path().join("fast.txt");
+    std::fs::write(&fast, "searchable fast content")?;
+    let name = CString::new(slow.as_os_str().as_encoded_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    let (release, wait) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let streamed = wait.recv_timeout(Duration::from_secs(3)).is_ok();
+        use std::io::Write;
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(&slow).unwrap();
+        std::fs::remove_file(&slow).unwrap();
+        std::fs::write(&slow, "searchable slow content").unwrap();
+        pipe.write_all(b"searchable slow content").unwrap();
+        streamed
+    });
+    index.scan_report(
+        kbach_core::scan::ScanReport {
+            files: vec![dir.path().join("blocked.txt"), fast],
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |message| {
+            if message.contains("fast.txt") {
+                let _ = release.send(());
+            }
+        },
+        |_| Ok(()),
+    )?;
+    assert!(
+        writer.join().unwrap(),
+        "progress waited for the blocked file"
+    );
     Ok(())
 }

@@ -49,6 +49,7 @@ slint::slint! {
         callback reindex();
 
         in property <string> status: "Press Ctrl twice to show this window";
+        in property <string> summon-warning;
         in property <string> device: "Meaning search on CPU";
         in-out property <string> query;
         callback action(string);
@@ -123,7 +124,7 @@ slint::slint! {
                 }
             } }
             Rectangle { height:36px; border-width:1px; border-color:root.rule;
-                HorizontalLayout {spacing:8px;padding-left:22px;padding-right:22px; Text {text:root.status;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {horizontal-stretch:1;} Text{text:root.device;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {width:44px; Text{text:"Settings";font-size:11px;color:root.sub;vertical-alignment:center;} TouchArea{clicked=>{root.settings=true;}}} }
+                HorizontalLayout {spacing:8px;padding-left:22px;padding-right:22px; Text {text:root.summon-warning == "" ? root.status : root.summon-warning + " · " + root.status;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {horizontal-stretch:1;} Text{text:root.device;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {width:44px; Text{text:"Settings";font-size:11px;color:root.sub;vertical-alignment:center;} TouchArea{clicked=>{root.settings=true;}}} }
             }
         }
         }
@@ -217,8 +218,8 @@ fn run() -> anyhow::Result<()> {
                 }
             });
         })?;
-        if !instance.1 {
-            ui.set_status("Keyboard shortcut unavailable; use the tray icon".into());
+        if !instance.summon_available {
+            ui.set_summon_warning("Summon unavailable; open from the tray".into());
         }
         let weak = ui.as_weak();
         let timer = Box::leak(Box::new(slint::Timer::default()));
@@ -925,32 +926,26 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 });
             }
         });
-        let mut emb = match embed::Embedder::load_with_cpu(&model_path(), config.force_cpu) {
-            Ok(emb) => Some(emb),
+        let (mut emb, label) = match embed::Embedder::load_with_cpu(&model_path(), config.force_cpu)
+        {
+            Ok(emb) => {
+                let label = match &emb.device {
+                    embed::Device::Cpu => "Meaning search on CPU".to_string(),
+                    embed::Device::DirectMl { adapter } => format!("Meaning search on {adapter}"),
+                };
+                (Some(emb), label)
+            }
             Err(e) => {
                 log(&format!("meaning search unavailable: {e:#}"));
-                let label = format!("Meaning search unavailable: {e:#}");
-                let device_cancel = cancel.clone();
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    if !device_cancel.load(Ordering::Relaxed) {
-                        ui.set_device(label.into());
-                    }
-                });
-                None
+                (None, format!("Meaning search unavailable: {e:#}"))
             }
         };
-        if let Some(e) = &emb {
-            let label = match &e.device {
-                embed::Device::Cpu => "Meaning search on CPU".to_string(),
-                embed::Device::DirectMl { adapter } => format!("Meaning search on {adapter}"),
-            };
-            let device_cancel = cancel.clone();
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                if !device_cancel.load(Ordering::Relaxed) {
-                    ui.set_device(label.into());
-                }
-            });
-        }
+        let device_cancel = cancel.clone();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if !device_cancel.load(Ordering::Relaxed) {
+                ui.set_device(label.into());
+            }
+        });
         if let Err(e) =
             kbach_core::locations::index(&config.locations, emb.as_mut(), &events, &cancel)
         {

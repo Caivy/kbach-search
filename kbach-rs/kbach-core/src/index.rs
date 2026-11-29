@@ -269,6 +269,20 @@ fn vkey(input: &str) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+struct PreparedFile {
+    size: i64,
+    mtime: i64,
+    kind: Kind,
+    outcome: PreparedOutcome,
+}
+enum PreparedOutcome {
+    Unchanged,
+    Hashed {
+        sha: String,
+        extraction: Result<extract::Extraction>,
+    },
+}
+
 impl Index {
     pub fn open(root: &Path, db: Option<&Path>) -> Result<Index> {
         let root = root
@@ -279,6 +293,7 @@ impl Index {
             .unwrap_or_else(|| default_db(&root));
         std::fs::create_dir_all(db_path.parent().unwrap())?;
         let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
              PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY;",
@@ -490,91 +505,124 @@ impl Index {
             crate::scan::check_cancel(cancel)?;
             let (send, receive) = std::sync::mpsc::channel();
             // A batch bounds extracted text in memory. Only this thread touches SQLite.
-            pool.scope(|scope| {
-                for path in paths {
-                    let send = send.clone();
-                    let known = &known;
-                    let root = &self.root;
-                    scope.spawn(move |_| {
-                        let result = (|| -> Result<_> {
-                            crate::scan::check_cancel(cancel)?;
-                            let md = path.metadata()?;
-                            let mtime = md
-                                .modified()?
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_nanos() as i64)
-                                .unwrap_or(0);
-                            let size = md.len() as i64;
-                            let rel = path
-                                .strip_prefix(root)?
-                                .to_string_lossy()
-                                .replace('\\', "/");
-                            let old = known.get(&rel).filter(|_| !force);
-                            if old.is_some_and(|o| o.1 == size && o.2 == mtime && !o.3.is_empty()) {
-                                return Ok((size, mtime, None, None));
-                            }
-                            let kind = content_kind(path);
-                            let sha = if kind == Kind::NameOnly {
-                                format!("name-{size}-{mtime}")
-                            } else {
-                                file_sha256(path)?
-                            };
-                            let extraction = if old.is_some_and(|o| o.3 == sha) {
-                                None
-                            } else if kind == Kind::NameOnly {
-                                Some(Ok(extract::Extraction {
-                                    sections: vec![],
-                                    warnings: vec![],
-                                }))
-                            } else {
-                                Some(extract::extract(path, kind))
-                            };
-                            Ok((size, mtime, Some(sha), extraction))
-                        })();
-                        let _ = send.send((path, result));
-                    });
-                }
-            });
-            drop(send);
-            for (path, prepared) in receive {
-                crate::scan::check_cancel(cancel)?;
-                let rel = path
-                    .strip_prefix(&self.root)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let kind = content_kind(path);
-                seen.push(rel.clone());
-                progress(&format!("  reading {rel}"));
-                let (size, mtime, sha, extraction) = match prepared {
-                    Ok(value) => value,
-                    Err(error) => {
-                        stats.errors += 1;
-                        self.record_file_error(&rel, &error)?;
-                        continue;
+            std::thread::scope(|threads| -> Result<()> {
+                let root = &self.root;
+                let known = &known;
+                let pool = &pool;
+                threads.spawn(move || {
+                    pool.scope(|scope| {
+                        for path in paths {
+                            let send = send.clone();
+                            let known = &known;
+                            scope.spawn(move |_| {
+                                let result = (|| -> Result<_> {
+                                    crate::scan::check_cancel(cancel)?;
+                                    let md = path.metadata()?;
+                                    let mtime = md
+                                        .modified()?
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_nanos() as i64)
+                                        .unwrap_or(0);
+                                    let size = md.len() as i64;
+                                    let rel = path
+                                        .strip_prefix(root)?
+                                        .to_string_lossy()
+                                        .replace('\\', "/");
+                                    let old = known.get(&rel).filter(|_| !force);
+                                    if old.is_some_and(|o| {
+                                        o.1 == size && o.2 == mtime && !o.3.is_empty()
+                                    }) {
+                                        return Ok(PreparedFile {
+                                            size,
+                                            mtime,
+                                            kind: Kind::NameOnly,
+                                            outcome: PreparedOutcome::Unchanged,
+                                        });
+                                    }
+                                    let kind = content_kind(path);
+                                    let sha = if kind == Kind::NameOnly {
+                                        format!("name-{size}-{mtime}")
+                                    } else {
+                                        file_sha256(path)?
+                                    };
+                                    let extraction = if old.is_some_and(|o| o.3 == sha) {
+                                        return Ok(PreparedFile {
+                                            size,
+                                            mtime,
+                                            kind,
+                                            outcome: PreparedOutcome::Hashed {
+                                                sha,
+                                                extraction: Ok(extract::Extraction {
+                                                    sections: vec![],
+                                                    warnings: vec![],
+                                                }),
+                                            },
+                                        });
+                                    } else if kind == Kind::NameOnly {
+                                        Ok(extract::Extraction {
+                                            sections: vec![],
+                                            warnings: vec![],
+                                        })
+                                    } else {
+                                        extract::extract(path, kind)
+                                    };
+                                    Ok(PreparedFile {
+                                        size,
+                                        mtime,
+                                        kind,
+                                        outcome: PreparedOutcome::Hashed { sha, extraction },
+                                    })
+                                })();
+                                let _ = send.send((path, result));
+                            });
+                        }
+                    })
+                });
+                for (path, prepared) in receive {
+                    crate::scan::check_cancel(cancel)?;
+                    let rel = path
+                        .strip_prefix(&self.root)?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    seen.push(rel.clone());
+                    progress(&format!("  reading {rel}"));
+                    let PreparedFile {
+                        size,
+                        mtime,
+                        kind,
+                        outcome,
+                    } = match prepared {
+                        Ok(value) => value,
+                        Err(error) => {
+                            stats.errors += 1;
+                            self.record_file_error(&rel, &error)?;
+                            continue;
+                        }
+                    };
+                    let old = known.get(&rel).cloned();
+                    let (sha, extraction) = match outcome {
+                        PreparedOutcome::Unchanged => {
+                            stats.unchanged += 1;
+                            continue;
+                        }
+                        PreparedOutcome::Hashed { sha, extraction } => (sha, extraction),
+                    };
+                    if let Some((id, _, _, osha)) = old.as_ref().filter(|_| !force) {
+                        if *osha == sha {
+                            self.conn.execute(
+                                "UPDATE files SET size=?1, mtime_ns=?2 WHERE id=?3",
+                                params![size, mtime, id],
+                            )?;
+                            stats.unchanged += 1;
+                            continue;
+                        }
                     }
-                };
-                let old = known.get(&rel).cloned();
-                let Some(sha) = sha else {
-                    stats.unchanged += 1;
-                    continue;
-                };
-                if let Some((id, _, _, osha)) = old.as_ref().filter(|_| !force) {
-                    if *osha == sha {
-                        self.conn.execute(
-                            "UPDATE files SET size=?1, mtime_ns=?2 WHERE id=?3",
-                            params![size, mtime, id],
-                        )?;
-                        stats.unchanged += 1;
-                        continue;
-                    }
-                }
-                let name = path.file_name().unwrap().to_string_lossy().to_string();
-                let stem = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let (status, error, warnings, passages) =
-                    match extraction.expect("changed files have extraction results") {
+                    let name = path.file_name().unwrap().to_string_lossy().to_string();
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let (status, error, warnings, passages) = match extraction {
                         Ok(ex) => {
                             let ps = chunk(&ex.sections);
                             let status = if kind == Kind::NameOnly {
@@ -598,49 +646,51 @@ impl Index {
                             ("error", Some(format!("{e:#}")), vec![], vec![])
                         }
                     };
-                let kind_s = format!("{kind:?}").to_lowercase();
-                let (file_id, reuse) = match &old {
-                    Some((id, ..)) => {
-                        let reuse = self.delete_passages(*id)?;
-                        self.conn.execute(
+                    let kind_s = format!("{kind:?}").to_lowercase();
+                    let (file_id, reuse) = match &old {
+                        Some((id, ..)) => {
+                            let reuse = self.delete_passages(*id)?;
+                            self.conn.execute(
                         "UPDATE files SET size=?1, mtime_ns=?2, sha256=?3, status=?4, error=?5, warnings=?6, kind=?7 WHERE id=?8",
                         params![size, mtime, sha, status, error, warnings.join("\n"), kind_s, id],
                     )?;
-                        stats.changed += 1;
-                        (*id, reuse)
-                    }
-                    None => {
-                        self.conn.execute(
+                            stats.changed += 1;
+                            (*id, reuse)
+                        }
+                        None => {
+                            self.conn.execute(
                         "INSERT OR REPLACE INTO files(path, name_norm, stem_norm, kind, size, mtime_ns, sha256, status, error, warnings)
                          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![rel, norm(&name), norm(&stem), kind_s, size, mtime, sha, status, error, warnings.join("\n")],
                     )?;
-                        stats.new += 1;
-                        (self.conn.last_insert_rowid(), HashMap::new())
-                    }
-                };
-                let title = title_of(&rel);
-                let fname = Passage {
-                    loc: "filename".into(),
-                    text: rel.clone(),
-                    unit_locs: vec!["filename".into()],
-                };
-                self.insert_passage(file_id, 0, &fname, EmbedState::Filename, &title, &reuse)?;
-                let mut budget = FIRST_PASS_VECTORS;
-                for (i, p) in passages.iter().enumerate() {
-                    let mut state = embed_state_for(&p.text);
-                    if state == EmbedState::Pending {
-                        if budget == 0 {
-                            state = EmbedState::Deferred;
-                        } else {
-                            budget -= 1;
+                            stats.new += 1;
+                            (self.conn.last_insert_rowid(), HashMap::new())
                         }
+                    };
+                    let title = title_of(&rel);
+                    let fname = Passage {
+                        loc: "filename".into(),
+                        text: rel.clone(),
+                        unit_locs: vec!["filename".into()],
+                    };
+                    self.insert_passage(file_id, 0, &fname, EmbedState::Filename, &title, &reuse)?;
+                    let mut budget = FIRST_PASS_VECTORS;
+                    for (i, p) in passages.iter().enumerate() {
+                        let mut state = embed_state_for(&p.text);
+                        if state == EmbedState::Pending {
+                            if budget == 0 {
+                                state = EmbedState::Deferred;
+                            } else {
+                                budget -= 1;
+                            }
+                        }
+                        stats.vectors_reused +=
+                            self.insert_passage(file_id, i + 1, p, state, &title, &reuse)? as usize;
+                        stats.passages_added += 1;
                     }
-                    stats.vectors_reused +=
-                        self.insert_passage(file_id, i + 1, p, state, &title, &reuse)? as usize;
-                    stats.passages_added += 1;
                 }
-            }
+                Ok(())
+            })?;
             crate::scan::check_cancel(cancel)?;
             tx.commit()?;
             batch_ready(self)?;
@@ -649,6 +699,7 @@ impl Index {
         crate::scan::check_cancel(cancel)?;
         let seen_set: std::collections::HashSet<&String> = seen.iter().collect();
         for (rel, (id, ..)) in &known {
+            crate::scan::check_cancel(cancel)?;
             if !seen_set.contains(rel) {
                 self.delete_passages(*id)?;
                 self.conn.execute("DELETE FROM files WHERE id=?1", [id])?;
@@ -663,6 +714,7 @@ impl Index {
             "INSERT OR REPLACE INTO meta VALUES('extract_version', ?1)",
             [EXTRACT_VERSION],
         )?;
+        crate::scan::check_cancel(cancel)?;
         tx.commit()?;
         batch_ready(self)?;
         stats.seconds = t0.elapsed().as_secs_f64();
@@ -715,6 +767,7 @@ impl Index {
         mut progress: impl FnMut(usize, usize),
     ) -> Result<EmbedStats> {
         let t0 = Instant::now();
+        crate::scan::check_cancel(cancel)?;
         self.prepare_embedding(emb)?;
         let todo: Vec<(i64, i64, String)> = {
             let mut st = self.conn.prepare(
@@ -764,6 +817,7 @@ impl Index {
                     params![embed::to_f16_bytes(v), todo[i].0],
                 )?;
             }
+            crate::scan::check_cancel(cancel)?;
             tx.commit()?;
             done += group.len();
             progress(done, todo.len());
