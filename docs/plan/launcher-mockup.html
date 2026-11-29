@@ -1,0 +1,54 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+Khmer:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+.l{--surface:#FCFCFD;--rule:#E4E7EC;--ink:#1A1D23;--sub:#6B7280;--faint:#A3A9B3;--sel:#EDF0F6;--accent:#2347C5;--meaning:#0E7F73;--meaning-bg:#E3F3F0;--tile:#F1F3F6}
+.d{--surface:#1F2229;--rule:#30353F;--ink:#E7E9EC;--sub:#9AA1AC;--faint:#6A717C;--sel:#2A2F39;--accent:#93A9FF;--meaning:#5CCBB9;--meaning-bg:#1F3833;--tile:#2A2E36}
+.wrap{display:flex;flex-direction:column;gap:20px;align-items:center;padding:8px 0}
+.cap{font:500 13px/1.4 Inter,sans-serif;color:var(--muted-foreground,#888);align-self:flex-start;max-width:640px;margin:0 auto 4px;width:100%}
+.win{width:100%;max-width:640px;background:var(--surface);color:var(--ink);border:1px solid var(--rule);border-radius:14px;box-shadow:0 18px 40px -18px rgba(20,30,60,.35);font-family:Inter,"Noto Sans Khmer",sans-serif;overflow:hidden}
+.q{display:flex;align-items:center;gap:12px;padding:18px 22px 16px;border-bottom:1px solid var(--rule)}
+.q .t{flex:1;font:400 23px/1.45 "Noto Sans Khmer",Inter,sans-serif}
+.q .t.ph{color:var(--faint)}
+.caret{display:inline-block;width:1.5px;height:24px;background:var(--accent);vertical-align:-4px;margin-left:2px}
+.busy{width:14px;height:14px;border-radius:50%;border:2px solid var(--rule);border-top-color:var(--meaning)}
+.row{display:grid;grid-template-columns:34px 1fr auto;gap:0 14px;padding:10px 22px;align-items:start}
+.row.s{background:var(--sel)}
+.ic{width:30px;height:34px;border-radius:5px;background:var(--tile);border:1px solid var(--rule);display:flex;align-items:flex-end;justify-content:center;font:600 8px/1 Inter;letter-spacing:.02em;padding-bottom:5px;box-sizing:border-box;color:var(--c);position:relative;margin-top:2px}
+.ic::before{content:"";position:absolute;top:5px;left:6px;right:6px;height:3px;border-radius:2px;background:var(--c);opacity:.85}
+.n{font:500 15.5px/1.45 "Noto Sans Khmer",Inter,sans-serif}
+.n b,.sn b{font-weight:500;color:var(--accent)}
+.p{font:400 12.5px/1.5 Inter,"Noto Sans Khmer",sans-serif;color:var(--sub)}
+.sn{font:400 13px/1.6 "Noto Sans Khmer",Inter,sans-serif;color:var(--sub);margin-top:3px;display:flex;gap:8px;align-items:baseline}
+.src{flex:none;font:500 11px/1 Inter;padding:3px 6px;border-radius:4px;background:var(--tile);color:var(--sub)}
+.src.m{background:var(--meaning-bg);color:var(--meaning)}
+.sn i{font-style:normal;color:var(--ink);text-decoration:underline dotted var(--meaning) 1.5px;text-underline-offset:4px}
+.k{font:400 12.5px/1.45 Inter;color:var(--faint);padding-top:3px}
+.row.s .k{color:var(--sub)}
+.f{display:flex;justify-content:space-between;padding:9px 22px;border-top:1px solid var(--rule);font:400 12px/1.4 Inter;color:var(--sub)}
+.bar{display:inline-block;width:64px;height:4px;border-radius:2px;background:var(--rule);vertical-align:2px;margin-right:8px;overflow:hidden}
+.bar span{display:block;height:100%;width:38%;background:var(--meaning)}
+.empty{padding:34px 22px 30px;text-align:left}
+.empty h2{font:600 16px/1.4 Inter;margin:0 0 6px}
+.empty p{font:400 14px/1.6 Inter,"Noto Sans Khmer";color:var(--sub);margin:0 0 18px;max-width:46ch}
+.btn{display:inline-block;font:500 14px/1 Inter;padding:10px 14px;border-radius:7px;background:var(--accent);color:var(--surface)}
+.btn kbd{font:inherit;opacity:.7;margin-left:10px}
+</style></head><body>
+<div class="wrap">
+<div class="cap">Light, Khmer query, meaning results arriving while folders index</div>
+<div class="win l">
+  <div class="q"><div class="t">សន្យាជួល<span class="caret"></span></div><div class="busy" title="Meaning search running"></div></div>
+  <div class="row"><div class="ic" style="--c:#2B5FC2">DOCX</div><div><div class="n"><b>សន្យាជួល</b>ផ្ទះ_ទួលគោក_2025.docx</div><div class="p">D:\Documents\Contracts\2025</div></div><div class="k">Ctrl+1</div></div>
+  <div class="row s"><div class="ic" style="--c:#1E8A4C">XLSX</div><div><div class="n">Tenants 2025.xlsx</div><div class="p">D:\Documents\Property</div><div class="sn"><span class="src">Text</span><span>sheet 'Rent' row 14 &nbsp;កិច្ច<b>សន្យាជួល</b>ផុតកំណត់ ខែមីនា</span></div></div><div class="k">Ctrl+2</div></div>
+  <div class="row"><div class="ic" style="--c:#2B5FC2">DOCX</div><div><div class="n">Lease agreement – Toul Kork.docx</div><div class="p">D:\Documents\Contracts\English</div><div class="sn"><span class="src m">Meaning</span><span><i>This lease is made between the landlord and the tenant</i> for a term of twelve months…</span></div></div><div class="k">Ctrl+3</div></div>
+  <div class="row"><div class="ic" style="--c:#6B7280">MD</div><div><div class="n">rental-terms.md</div><div class="p">E:\Notes\Housing</div><div class="sn"><span class="src m">Meaning</span><span><i>Rent is due on the first day</i> of each month; deposit equals…</span></div></div><div class="k">Ctrl+4</div></div>
+  <div class="f"><span><span class="bar"><span></span></span>Indexing 12 of 32 files</span><span>Meaning search on NVIDIA GeForce RTX 2050</span></div>
+</div>
+<div class="cap">Dark, first run with no folders</div>
+<div class="win d">
+  <div class="q"><div class="t ph">Search your files<span class="caret"></span></div></div>
+  <div class="empty"><h2>No folders to search yet</h2><p>Add a folder and kbach-search finds its files by name, by the words inside them, and by meaning in Khmer or English.</p><span class="btn">Add a folder<kbd>Ctrl+O</kbd></span></div>
+  <div class="f"><span>Press Ctrl twice to show this window</span><span>Meaning search on CPU</span></div>
+</div>
+</div>
+</body></html>
