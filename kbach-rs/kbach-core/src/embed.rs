@@ -418,9 +418,20 @@ mod tests {
 #[cfg(all(windows, feature = "directml"))]
 fn directml_adapter() -> Result<(i32, String)> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+        DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
     };
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    use windows::core::Interface;
+    let preferred = factory
+        .cast::<IDXGIFactory6>()
+        .ok()
+        .and_then(|f| unsafe {
+            f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                .ok()
+        })
+        .and_then(|a| unsafe { a.GetDesc1().ok() })
+        .map(|d| d.AdapterLuid);
     let mut candidates = Vec::new();
     for index in 0.. {
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
@@ -436,7 +447,12 @@ fn directml_adapter() -> Result<(i32, String)> {
             .position(|c| *c == 0)
             .unwrap_or(desc.Description.len());
         candidates.push((
-            desc.DedicatedVideoMemory,
+            (
+                preferred.is_some_and(|l| {
+                    l.HighPart == desc.AdapterLuid.HighPart && l.LowPart == desc.AdapterLuid.LowPart
+                }),
+                desc.DedicatedVideoMemory,
+            ),
             index as i32,
             String::from_utf16_lossy(&desc.Description[..end]),
         ));

@@ -49,6 +49,32 @@ fn spans(text: &str, query: &str) -> Vec<(usize, usize)> {
         })
         .unwrap_or_default()
 }
+/// Map a search hit to its displayed evidence, retaining UTF-8 byte spans.
+pub fn match_source(hit: &Hit, query: &str) -> MatchSource {
+    if hit.reason.contains("filename") || hit.loc == "filename" {
+        MatchSource::Filename {
+            spans: spans(
+                Path::new(&hit.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&hit.path),
+                query,
+            ),
+        }
+    } else if hit.tier > 0 {
+        MatchSource::Text {
+            location: hit.loc.clone(),
+            snippet: hit.snippet.clone(),
+            spans: spans(&hit.snippet, query),
+        }
+    } else {
+        MatchSource::Meaning {
+            location: hit.loc.clone(),
+            passage: hit.snippet.clone(),
+            score: hit.score,
+        }
+    }
+}
 pub fn search(
     locations: &[SearchLocation],
     model: &Path,
@@ -74,23 +100,7 @@ pub fn search_with_cpu(
         searcher.set_force_cpu(force_cpu);
         let (hits, _) = searcher.search(query, opts)?;
         for hit in hits {
-            let match_source = if hit.reason.contains("filename") || hit.loc == "filename" {
-                MatchSource::Filename {
-                    spans: spans(&hit.path, query),
-                }
-            } else if hit.tier > 0 {
-                MatchSource::Text {
-                    location: hit.loc.clone(),
-                    snippet: hit.snippet.clone(),
-                    spans: spans(&hit.snippet, query),
-                }
-            } else {
-                MatchSource::Meaning {
-                    location: hit.loc.clone(),
-                    passage: hit.snippet.clone(),
-                    score: hit.score,
-                }
-            };
+            let match_source = match_source(&hit, query);
             out.push(LocationHit {
                 location_id: location.id.clone(),
                 path: root.join(&hit.path),
@@ -165,8 +175,7 @@ fn index_worker(
     if let Some(emb) = embedder.as_mut() {
         lower_priority();
         let mut queue = Vec::new();
-        let mut totals = vec![0usize; indexes.len()];
-        let mut completed = totals.clone();
+
         for (i, (_, index)) in indexes.iter().enumerate() {
             index.prepare_embedding(emb)?;
             let mut stmt = index.conn.prepare("SELECT p.id,f.mtime_ns,p.ord,f.path,p.text FROM passages p JOIN files f ON f.id=p.file_id WHERE p.embed='pending'")?;
@@ -193,7 +202,6 @@ fn index_worker(
                     emb.spec
                         .doc_prompt(name, &text, ord == 0, emb.include_filename),
                 ));
-                totals[i] += 1;
             }
         }
         queue.sort_by_key(|(mtime, ord, i, pid, _)| (std::cmp::Reverse(*mtime), *ord, *i, *pid));
@@ -210,16 +218,12 @@ fn index_worker(
                         "UPDATE passages SET embed='done',vec=?1 WHERE id=?2",
                         rusqlite::params![crate::embed::to_f16_bytes(vector), row.3],
                     )?;
-                    completed[i] += 1;
                 }
                 tx.commit()?;
-                let _ = events.send((
-                    location.id.clone(),
-                    IndexStage::Embedding {
-                        done: completed[i],
-                        total: totals[i],
-                    },
-                ));
+                let (done, total) = index.conn.query_row(
+                    "SELECT count(CASE WHEN NOT EXISTS (SELECT 1 FROM passages pending WHERE pending.file_id=f.id AND pending.embed!='done') THEN 1 END),count(*) FROM files f WHERE EXISTS (SELECT 1 FROM passages p WHERE p.file_id=f.id)", [],
+                    |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)))?;
+                let _ = events.send((location.id.clone(), IndexStage::Embedding { done, total }));
             }
         }
     }

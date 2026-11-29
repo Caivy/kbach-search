@@ -10,6 +10,8 @@ pub struct Row {
     pub passage: String,
     pub tier: u8,
     pub score: f32,
+    pub name_spans: Vec<(usize, usize)>,
+    pub passage_spans: Vec<(usize, usize)>,
 }
 pub enum Message {
     KeywordResults { query: String, rows: Vec<Row> },
@@ -136,6 +138,8 @@ mod tests {
             source: String::new(),
             passage: String::new(),
             tier,
+            name_spans: vec![],
+            passage_spans: vec![],
             score: 0.0,
         }
     }
@@ -192,4 +196,117 @@ mod tests {
         d.on_key(KeyEvent::CtrlUp, t);
         assert!(!d.on_key(KeyEvent::CtrlDown, t + Duration::from_millis(351)));
     }
+}
+
+/// Fold location progress using the earliest unfinished stage. Counts never mix stages.
+pub fn aggregate_stage<'a>(stages: impl Iterator<Item = &'a IndexStage>) -> IndexStage {
+    let stages: Vec<_> = stages.collect();
+    if stages.is_empty() {
+        return IndexStage::Idle;
+    }
+    if stages
+        .iter()
+        .any(|s| matches!(s, IndexStage::Idle | IndexStage::Scanning { .. }))
+    {
+        return IndexStage::Scanning {
+            files_seen: stages
+                .iter()
+                .map(|s| match s {
+                    IndexStage::Scanning { files_seen } => *files_seen,
+                    _ => 0,
+                })
+                .sum(),
+        };
+    }
+    let extract = stages
+        .iter()
+        .any(|s| matches!(s, IndexStage::Extracting { .. }));
+    let mut done = 0;
+    let mut total = 0;
+    for stage in &stages {
+        match stage {
+            IndexStage::Extracting { done: d, total: t } if extract => {
+                done += d;
+                total += t;
+            }
+            IndexStage::Embedding { done: d, total: t } if !extract => {
+                done += d;
+                total += t;
+            }
+            _ => {}
+        }
+    }
+    if extract {
+        IndexStage::Extracting { done, total }
+    } else if stages
+        .iter()
+        .any(|s| matches!(s, IndexStage::Embedding { .. }))
+    {
+        IndexStage::Embedding { done, total }
+    } else {
+        IndexStage::Ready
+    }
+}
+#[test]
+fn aggregate_keeps_counts_in_the_same_stage() {
+    let stages = [
+        IndexStage::Extracting { done: 2, total: 4 },
+        IndexStage::Embedding {
+            done: 10,
+            total: 20,
+        },
+    ];
+    assert!(matches!(
+        aggregate_stage(stages.iter()),
+        IndexStage::Extracting { done: 2, total: 4 }
+    ));
+    assert!(matches!(
+        aggregate_stage([IndexStage::Ready, IndexStage::Ready].iter()),
+        IndexStage::Ready
+    ));
+}
+
+/// Convert validated UTF-8 evidence spans to Slint's coloured Markdown text.
+pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
+    fn escape(s: &str) -> String {
+        s.chars()
+            .flat_map(|c| {
+                if "\\`*_{}[]<>()#+-.!&".contains(c) {
+                    vec!['\\', c]
+                } else {
+                    vec![c]
+                }
+            })
+            .collect()
+    }
+    let mut result = String::new();
+    let mut cursor = 0;
+    for &(start, end) in spans {
+        if start < cursor
+            || end < start
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+            || end > text.len()
+        {
+            continue;
+        }
+        result.push_str(&escape(&text[cursor..start]));
+        result.push_str(if dark {
+            "<font color=\"#93a9ff\">"
+        } else {
+            "<font color=\"#2347c5\">"
+        });
+        result.push_str(&escape(&text[start..end]));
+        result.push_str("</font>");
+        cursor = end;
+    }
+    result.push_str(&escape(&text[cursor..]));
+    result
+}
+#[test]
+fn highlighting_preserves_khmer_boundaries_and_escapes_markup() {
+    assert_eq!(
+        highlight("ក<", &[(0, 3), (1, 2)], false),
+        "<font color=\"#2347c5\">ក</font>\\<"
+    );
 }
