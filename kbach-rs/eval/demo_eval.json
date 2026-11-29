@@ -1,0 +1,282 @@
+{
+ "queries": [
+  {
+   "category": "exact",
+   "query": "INV-2025-0042",
+   "want": [
+    "វិក្កយបត្រ-ខែមករា.txt"
+   ]
+  },
+  {
+   "category": "exact",
+   "query": "INV-2025-0043",
+   "want": [
+    "vendor-invoices-2025.xlsx"
+   ]
+  },
+  {
+   "category": "exact",
+   "query": "EMP-0017",
+   "want": [
+    "បញ្ជីបៀវត្ស.xlsx"
+   ]
+  },
+  {
+   "category": "exact",
+   "query": "LSE-2025-0815",
+   "want": [
+    "កិច្ចសន្យាជួលផ្ទះ.docx"
+   ]
+  },
+  {
+   "category": "exact",
+   "query": "travel-policy.txt",
+   "want": [
+    "travel-policy.txt"
+   ]
+  },
+  {
+   "category": "prefix",
+   "query": "វិក្ក",
+   "want": [
+    "វិក្កយបត្រ-ខែមករា.txt"
+   ]
+  },
+  {
+   "category": "prefix",
+   "query": "school-con",
+   "want": [
+    "school-construction-minutes.txt"
+   ]
+  },
+  {
+   "category": "prefix",
+   "query": "បញ្ជី",
+   "want": [
+    "បញ្ជីបៀវត្ស.xlsx"
+   ]
+  },
+  {
+   "category": "substring",
+   "query": "សន្យាជួល",
+   "want": [
+    "កិច្ចសន្យាជួលផ្ទះ.docx"
+   ]
+  },
+  {
+   "category": "substring",
+   "query": "ត្រេដីង",
+   "want": [
+    "វិក្កយបត្រ-ខែមករា.txt"
+   ]
+  },
+  {
+   "category": "zwsp",
+   "query": "សុខភាពសហគមន៍",
+   "want": [
+    "ផែនការសុខភាពសហគមន៍.txt"
+   ]
+  },
+  {
+   "category": "meaning_km",
+   "query": "ឯកសារឈ្នួលលំនៅដ្ឋាន",
+   "want": [
+    "កិច្ចសន្យាជួលផ្ទះ.docx"
+   ]
+  },
+  {
+   "category": "meaning_km",
+   "query": "តារាងបើកប្រាក់ឈ្នួលបុគ្គលិក",
+   "want": [
+    "បញ្ជីបៀវត្ស.xlsx"
+   ]
+  },
+  {
+   "category": "meaning_km",
+   "query": "ទឹកផឹកស្អាតសម្រាប់ប្រជាជនក្នុងភូមិ",
+   "want": [
+    "របាយការណ៍ទឹកស្អាត.pdf"
+   ]
+  },
+  {
+   "category": "en_to_km",
+   "query": "house rental agreement",
+   "want": [
+    "កិច្ចសន្យាជួលផ្ទះ.docx"
+   ]
+  },
+  {
+   "category": "en_to_km",
+   "query": "staff salary list",
+   "want": [
+    "បញ្ជីបៀវត្ស.xlsx"
+   ]
+  },
+  {
+   "category": "en_to_km",
+   "query": "clean water for villages",
+   "want": [
+    "របាយការណ៍ទឹកស្អាត.pdf"
+   ]
+  },
+  {
+   "category": "en_to_km",
+   "query": "child vaccination programme",
+   "want": [
+    "ផែនការសុខភាពសហគមន៍.txt"
+   ]
+  },
+  {
+   "category": "km_to_en",
+   "query": "ច្បាប់ឈប់សម្រាក",
+   "want": [
+    "employee-handbook.docx"
+   ]
+  },
+  {
+   "category": "km_to_en",
+   "query": "ការជួសជុលផ្លូវ",
+   "want": [
+    "road-maintenance-report.pdf"
+   ]
+  },
+  {
+   "category": "km_to_en",
+   "query": "សាលារៀនថ្មី",
+   "want": [
+    "school-construction-minutes.txt"
+   ]
+  },
+  {
+   "category": "km_to_en",
+   "query": "គោលការណ៍ធ្វើដំណើរ",
+   "want": [
+    "travel-policy.txt"
+   ]
+  },
+  {
+   "category": "absent",
+   "query": "nuclear submarine launch codes",
+   "want": []
+  },
+  {
+   "category": "absent",
+   "query": "យន្តហោះចម្បាំង",
+   "want": []
+  },
+  {
+   "category": "absent",
+   "query": "INV-2031-9999",
+   "want": []
+  }
+ ],
+ "extract_checks": [
+  {
+   "file": "វិក្កយបត្រ-ខែមករា.txt",
+   "needle": "INV-2025-0042",
+   "loc": "paragraph"
+  },
+  {
+   "file": "វិក្កយបត្រ-ខែមករា.txt",
+   "needle": "អង្គរ ត្រេដីង",
+   "loc": "paragraph"
+  },
+  {
+   "file": "ផែនការសុខភាពសហគមន៍.txt",
+   "needle": "ផែនការ",
+   "loc": "paragraph"
+  },
+  {
+   "file": "កិច្ចសន្យាជួលផ្ទះ.docx",
+   "needle": "LSE-2025-0815",
+   "loc": "paragraph"
+  },
+  {
+   "file": "កិច្ចសន្យាជួលផ្ទះ.docx",
+   "needle": "ប្រភេទ: ថ្លៃជួលប្រចាំខែ | ចំនួន: ៣៥០ ដុល្លារ",
+   "loc": "table 1 row 2"
+  },
+  {
+   "file": "កិច្ចសន្យាជួលផ្ទះ.docx",
+   "needle": "ប្រភេទ: ប្រាក់កក់ | ចំនួន: ៧០០ ដុល្លារ",
+   "loc": "table 1 row 3"
+  },
+  {
+   "file": "employee-handbook.docx",
+   "needle": "Maternity",
+   "loc": "table 1"
+  },
+  {
+   "file": "employee-handbook.docx",
+   "needle": "Leave type: Sick | Days: 10",
+   "loc": "table 1 row 3"
+  },
+  {
+   "file": "បញ្ជីបៀវត្ស.xlsx",
+   "needle": "លេខកូដបុគ្គលិក: EMP-0017 | ឈ្មោះ: សុខ ចាន់ណា",
+   "loc": "sheet 'ខែមករា' row 2"
+  },
+  {
+   "file": "បញ្ជីបៀវត្ស.xlsx",
+   "needle": "ប្រាក់ខែគោល (ដុល្លារ): 300",
+   "loc": "sheet 'ខែមករា' row 3"
+  },
+  {
+   "file": "vendor-invoices-2025.xlsx",
+   "needle": "Invoice No: INV-2025-0044 | Vendor: Phnom Penh Print | Amount: 320.5",
+   "loc": "sheet 'Invoices' row 3"
+  },
+  {
+   "file": "របាយការណ៍ទឹកស្អាត.pdf",
+   "needle": "ទឹកស្អាត",
+   "loc": "page 1"
+  },
+  {
+   "file": "របាយការណ៍ទឹកស្អាត.pdf",
+   "needle": "២៥,០០០",
+   "loc": "page 2"
+  },
+  {
+   "file": "road-maintenance-report.pdf",
+   "needle": "14 kilometres",
+   "loc": "page 1"
+  },
+  {
+   "file": "road-maintenance-report.pdf",
+   "needle": "$42,000",
+   "loc": "page 2"
+  }
+ ],
+ "python_hybrid": {
+  "lexical": {
+   "exact": 5,
+   "prefix": 3,
+   "substring": 2,
+   "zwsp": 1,
+   "meaning_km": 0,
+   "en_to_km": 0,
+   "km_to_en": 0,
+   "absent": 3
+  },
+  "gemma": {
+   "exact": 5,
+   "prefix": 3,
+   "substring": 2,
+   "zwsp": 1,
+   "meaning_km": 3,
+   "en_to_km": 4,
+   "km_to_en": 0,
+   "absent": 3
+  },
+  "dual": {
+   "exact": 5,
+   "prefix": 3,
+   "substring": 2,
+   "zwsp": 1,
+   "meaning_km": 3,
+   "en_to_km": 3,
+   "km_to_en": 1,
+   "absent": 3
+  }
+ }
+}

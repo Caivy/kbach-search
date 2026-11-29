@@ -1,0 +1,9 @@
+# CPU torch first:  pip install --index-url https://download.pytorch.org/whl/cpu torch
+sentence-transformers>=6
+transformers>=5.24
+numpy
+python-docx
+openpyxl
+pypdf
+fpdf2      # demo PDF generation only
+uharfbuzz  # Khmer shaping for demo PDFs only

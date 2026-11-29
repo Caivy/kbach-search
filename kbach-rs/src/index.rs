@@ -1,0 +1,542 @@
+//! One SQLite file per indexed folder: `files`, `passages` (float16 `vec` BLOB), `idents`, and an FTS5
+//! trigram table over normalised passage text (filename passages included). Incremental: a file is
+//! re-read only when size+mtime changed and then its sha256 changed. Vectors are reused by input hash.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use sha1::Digest as _;
+
+use crate::embed::{self, Embedder};
+use crate::extract::{self, Kind, Section, Unit};
+use crate::textnorm::{approx_words, has_words, identifiers, norm};
+
+pub const CHUNK_CHARS: usize = 1800;
+/// DigUp-style first pass: at most this many vectors per file; later passages wait as `deferred`
+/// (keyword-searchable) until `index --all-vectors`.
+pub const FIRST_PASS_VECTORS: usize = 40;
+const SCHEMA: i64 = 1;
+/// Bump when extraction or chunking output changes: every file is then re-read on the next scan
+/// (vectors of passages whose text did not change are reused).
+const EXTRACT_VERSION: &str = "4";
+
+pub fn cache_base() -> PathBuf {
+    std::env::var_os("KBACH_RS_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/kbach-rs"))
+}
+
+pub fn default_db(root: &Path) -> PathBuf {
+    let h = sha1::Sha1::digest(root.to_string_lossy().as_bytes());
+    let hex: String = h.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    cache_base().join(hex).join("index.sqlite")
+}
+
+/// Why a passage has (or lacks) a vector. Stored as text in `passages.embed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedState {
+    Pending,
+    Done,
+    /// letters < 20% of non-space characters (number tables, data dumps)
+    Numeric,
+    /// fewer than 4 words: short text collapses to the model's generic centre
+    Short,
+    /// the filename passage: the filename is already the `title:` of every passage vector
+    Filename,
+    /// beyond the first-pass budget for this file
+    Deferred,
+}
+
+impl EmbedState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmbedState::Pending => "pending",
+            EmbedState::Done => "done",
+            EmbedState::Numeric => "skip-numeric",
+            EmbedState::Short => "skip-short",
+            EmbedState::Filename => "skip-filename",
+            EmbedState::Deferred => "deferred",
+        }
+    }
+}
+
+pub fn embed_state_for(text: &str) -> EmbedState {
+    if !has_words(text) {
+        EmbedState::Numeric
+    } else if approx_words(text) < 4 {
+        EmbedState::Short
+    } else {
+        EmbedState::Pending
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Passage {
+    pub loc: String,
+    pub text: String,
+    /// One location per line of `text` (each line is one extracted unit).
+    pub unit_locs: Vec<String>,
+}
+
+/// Location label for a run of units: `sheet 'X' row 2–40`, `line 1–25`, or `a – b`.
+fn span_loc(first: &str, last: &str) -> String {
+    if first == last {
+        return first.to_string();
+    }
+    let common = first.char_indices().zip(last.chars()).take_while(|((_, a), b)| a == b).last();
+    if let Some(((i, c), _)) = common {
+        let cut = first[..i + c.len_utf8()].rfind(' ').map(|p| p + 1).unwrap_or(0);
+        if cut > 0 && first[..cut] == last[..cut] {
+            return format!("{}{}–{}", &first[..cut], &first[cut..], &last[cut..]);
+        }
+    }
+    format!("{first} – {last}")
+}
+
+fn split_long(u: &Unit) -> Vec<Unit> {
+    if u.text.chars().count() <= CHUNK_CHARS {
+        return vec![u.clone()];
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let text = u.text.replace('។', "។\n").replace(". ", ".\n");
+    for piece in text.lines() {
+        let words: Vec<&str> = if piece.chars().count() > CHUNK_CHARS { piece.split(' ').collect() } else { vec![piece] };
+        for w in words {
+            if !cur.is_empty() && cur.chars().count() + w.chars().count() + 1 > CHUNK_CHARS {
+                parts.push(std::mem::take(&mut cur));
+            }
+            if w.chars().count() > CHUNK_CHARS {
+                let cs: Vec<char> = w.chars().collect();
+                for c in cs.chunks(CHUNK_CHARS) {
+                    parts.push(c.iter().collect());
+                }
+                continue;
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(w);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    let n = parts.len();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| Unit { loc: if n > 1 { format!("{} (part {})", u.loc, i + 1) } else { u.loc.clone() }, text: t })
+        .collect()
+}
+
+/// Groups each section's units into passages of up to ~1,800 chars, the section head first in each.
+pub fn chunk(sections: &[Section]) -> Vec<Passage> {
+    let mut out = Vec::new();
+    for sec in sections {
+        let head_len = sec.head.as_ref().map(|h| h.text.chars().count() + 1).unwrap_or(0);
+        let mut cur: Vec<Unit> = Vec::new();
+        let mut len = head_len;
+        let flush = |cur: &mut Vec<Unit>, out: &mut Vec<Passage>| {
+            if cur.is_empty() {
+                return;
+            }
+            let loc = span_loc(&cur[0].loc, &cur[cur.len() - 1].loc);
+            let mut lines: Vec<&Unit> = Vec::new();
+            if let Some(h) = &sec.head {
+                lines.push(h);
+            }
+            lines.extend(cur.iter());
+            out.push(Passage {
+                loc,
+                text: lines.iter().map(|u| u.text.as_str()).collect::<Vec<_>>().join("\n"),
+                unit_locs: lines.iter().map(|u| u.loc.clone()).collect(),
+            });
+            cur.clear();
+        };
+        for u in sec.units.iter().flat_map(split_long) {
+            let ul = u.text.chars().count() + 1;
+            if !cur.is_empty() && len + ul > CHUNK_CHARS {
+                flush(&mut cur, &mut out);
+                len = head_len;
+            }
+            len += ul;
+            cur.push(u);
+        }
+        flush(&mut cur, &mut out);
+    }
+    out
+}
+
+pub struct Index {
+    pub root: PathBuf,
+    pub db_path: PathBuf,
+    pub conn: Connection,
+}
+
+#[derive(Debug, Default)]
+pub struct ScanStats {
+    pub new: usize,
+    pub changed: usize,
+    pub unchanged: usize,
+    pub removed: usize,
+    pub errors: usize,
+    pub passages_added: usize,
+    pub vectors_reused: usize,
+    /// extension -> count of files not indexed at all (images, executables, …)
+    pub skipped: BTreeMap<String, usize>,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct EmbedStats {
+    pub embedded_now: usize,
+    pub total_done: usize,
+    pub skipped_numeric: usize,
+    pub skipped_short: usize,
+    pub deferred: usize,
+    pub seconds: f64,
+}
+
+fn file_sha256(p: &Path) -> Result<String> {
+    let mut h = sha2::Sha256::new();
+    let mut f = std::fs::File::open(p)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Title used in the document prompt: the relative path without extension (folders carry meaning,
+/// e.g. `Sale Report 2018/2017/June-20211`).
+pub fn title_of(rel: &str) -> String {
+    let p = Path::new(rel);
+    match p.extension() {
+        Some(ext) => rel[..rel.len() - ext.len() - 1].to_string(),
+        None => rel.to_string(),
+    }
+}
+
+fn vkey(input: &str) -> String {
+    let h = sha1::Sha1::digest(input.as_bytes());
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Index {
+    pub fn open(root: &Path, db: Option<&Path>) -> Result<Index> {
+        let root = root.canonicalize().with_context(|| format!("folder not found: {}", root.display()))?;
+        let db_path = db.map(Path::to_path_buf).unwrap_or_else(|| default_db(&root));
+        std::fs::create_dir_all(db_path.parent().unwrap())?;
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+             PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY;",
+        )?;
+        let have: Option<i64> = conn
+            .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get::<_, String>(0))
+            .optional()
+            .unwrap_or(None)
+            .and_then(|s| s.parse().ok());
+        if have != Some(SCHEMA) {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS idents; DROP TABLE IF EXISTS passages;
+                 DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS meta;",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE IF NOT EXISTS files(
+               id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, name_norm TEXT NOT NULL, stem_norm TEXT NOT NULL,
+               kind TEXT NOT NULL, size INTEGER, mtime_ns INTEGER, sha256 TEXT,
+               status TEXT NOT NULL, error TEXT, warnings TEXT NOT NULL DEFAULT '');
+             CREATE INDEX IF NOT EXISTS files_name ON files(name_norm);
+             CREATE INDEX IF NOT EXISTS files_stem ON files(stem_norm);
+             CREATE TABLE IF NOT EXISTS passages(
+               id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+               ord INTEGER NOT NULL, loc TEXT NOT NULL, text TEXT NOT NULL, unit_locs TEXT NOT NULL,
+               embed TEXT NOT NULL, vkey TEXT, vec BLOB);
+             CREATE INDEX IF NOT EXISTS passages_file ON passages(file_id);
+             CREATE INDEX IF NOT EXISTS passages_embed ON passages(embed);
+             CREATE TABLE IF NOT EXISTS idents(ident TEXT NOT NULL, passage_id INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS idents_ident ON idents(ident);
+             CREATE INDEX IF NOT EXISTS idents_passage ON idents(passage_id);
+             CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, tokenize='trigram');",
+        )?;
+        conn.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?1)", [SCHEMA.to_string()])?;
+        conn.execute("INSERT OR REPLACE INTO meta VALUES('root', ?1)", [root.to_string_lossy()])?;
+        Ok(Index { root, db_path, conn })
+    }
+
+    pub fn meta(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    fn delete_passages(&self, file_id: i64) -> Result<HashMap<String, Vec<u8>>> {
+        let mut reuse = HashMap::new();
+        let mut st = self.conn.prepare("SELECT id, vkey, vec FROM passages WHERE file_id=?1")?;
+        let rows: Vec<(i64, Option<String>, Option<Vec<u8>>)> =
+            st.query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (id, k, v) in rows {
+            if let (Some(k), Some(v)) = (k, v) {
+                reuse.insert(k, v);
+            }
+            self.conn.execute("DELETE FROM fts WHERE rowid=?1", [id])?;
+            self.conn.execute("DELETE FROM idents WHERE passage_id=?1", [id])?;
+        }
+        self.conn.execute("DELETE FROM passages WHERE file_id=?1", [file_id])?;
+        Ok(reuse)
+    }
+
+    fn insert_passage(
+        &self,
+        file_id: i64,
+        ord: usize,
+        p: &Passage,
+        state: EmbedState,
+        title: &str,
+        reuse: &HashMap<String, Vec<u8>>,
+    ) -> Result<bool> {
+        let (key, vec) = if matches!(state, EmbedState::Pending | EmbedState::Deferred) {
+            let k = vkey(&embed::doc_prompt(title, &p.text));
+            let v = reuse.get(&k).cloned();
+            (Some(k), v)
+        } else {
+            (None, None)
+        };
+        let reused = vec.is_some();
+        let state = if reused { EmbedState::Done } else { state };
+        self.conn.execute(
+            "INSERT INTO passages(file_id, ord, loc, text, unit_locs, embed, vkey, vec) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![file_id, ord as i64, p.loc, p.text, p.unit_locs.join("\n"), state.as_str(), key, vec],
+        )?;
+        let pid = self.conn.last_insert_rowid();
+        self.conn.execute("INSERT INTO fts(rowid, body) VALUES(?1, ?2)", params![pid, norm(&p.text)])?;
+        for id in identifiers(&p.text) {
+            self.conn.execute("INSERT INTO idents(ident, passage_id) VALUES(?1, ?2)", params![id, pid])?;
+        }
+        Ok(reused)
+    }
+
+    /// Walk the folder and (re)extract changed files. Idempotent: a second run with no changes is a no-op.
+    pub fn scan(&mut self, mut progress: impl FnMut(&str)) -> Result<ScanStats> {
+        let t0 = Instant::now();
+        let mut stats = ScanStats::default();
+        let mut seen: Vec<String> = Vec::new();
+        let mut known: HashMap<String, (i64, i64, i64, String)> = HashMap::new();
+        {
+            let mut st = self.conn.prepare("SELECT path, id, size, mtime_ns, sha256 FROM files")?;
+            for r in st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?.unwrap_or_default())))
+            })? {
+                let (k, v) = r?;
+                known.insert(k, v);
+            }
+        }
+        let force = self.meta("extract_version").as_deref() != Some(EXTRACT_VERSION);
+        let walker = walkdir::WalkDir::new(&self.root).sort_by_file_name().into_iter().filter_entry(|e| {
+            e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')
+        });
+        let tx = self.conn.unchecked_transaction()?;
+        for entry in walker {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    progress(&format!("  unreadable path: {e}"));
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let rel = path.strip_prefix(&self.root).unwrap().to_string_lossy().replace('\\', "/");
+            let Some(kind) = extract::kind_of(path) else {
+                let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "(none)".into());
+                *stats.skipped.entry(ext).or_default() += 1;
+                continue;
+            };
+            seen.push(rel.clone());
+            let md = entry.metadata()?;
+            let size = md.len() as i64;
+            let mtime = md.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
+            let old = known.get(&rel).cloned();
+            if let Some((_, s, m, _)) = old.as_ref().filter(|_| !force) {
+                if *s == size && *m == mtime {
+                    stats.unchanged += 1;
+                    continue;
+                }
+            }
+            let sha = file_sha256(path)?;
+            if let Some((id, _, _, osha)) = old.as_ref().filter(|_| !force) {
+                if *osha == sha {
+                    self.conn.execute("UPDATE files SET size=?1, mtime_ns=?2 WHERE id=?3", params![size, mtime, id])?;
+                    stats.unchanged += 1;
+                    continue;
+                }
+            }
+            progress(&format!("  reading {rel}"));
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let (status, error, warnings, passages) = match extract::extract(path, kind) {
+                Ok(ex) => {
+                    let ps = chunk(&ex.sections);
+                    let status = if ps.is_empty() { "no-text" } else { "ok" };
+                    let mut w = ex.warnings;
+                    if ps.is_empty() {
+                        w.push("no text extracted; searchable by filename only".into());
+                    }
+                    (status, None, w, ps)
+                }
+                Err(e) if kind == Kind::NameOnly => ("name-only", Some(e.to_string()), vec![], vec![]),
+                Err(e) => {
+                    stats.errors += 1;
+                    ("error", Some(format!("{e:#}")), vec![], vec![])
+                }
+            };
+            let kind_s = format!("{kind:?}").to_lowercase();
+            let (file_id, reuse) = match &old {
+                Some((id, ..)) => {
+                    let reuse = self.delete_passages(*id)?;
+                    self.conn.execute(
+                        "UPDATE files SET size=?1, mtime_ns=?2, sha256=?3, status=?4, error=?5, warnings=?6, kind=?7 WHERE id=?8",
+                        params![size, mtime, sha, status, error, warnings.join("\n"), kind_s, id],
+                    )?;
+                    stats.changed += 1;
+                    (*id, reuse)
+                }
+                None => {
+                    self.conn.execute(
+                        "INSERT INTO files(path, name_norm, stem_norm, kind, size, mtime_ns, sha256, status, error, warnings)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        params![rel, norm(&name), norm(&stem), kind_s, size, mtime, sha, status, error, warnings.join("\n")],
+                    )?;
+                    stats.new += 1;
+                    (self.conn.last_insert_rowid(), HashMap::new())
+                }
+            };
+            let title = title_of(&rel);
+            let fname = Passage { loc: "filename".into(), text: rel.clone(), unit_locs: vec!["filename".into()] };
+            self.insert_passage(file_id, 0, &fname, EmbedState::Filename, &title, &reuse)?;
+            let mut budget = FIRST_PASS_VECTORS;
+            for (i, p) in passages.iter().enumerate() {
+                let mut state = embed_state_for(&p.text);
+                if state == EmbedState::Pending {
+                    if budget == 0 {
+                        state = EmbedState::Deferred;
+                    } else {
+                        budget -= 1;
+                    }
+                }
+                stats.vectors_reused += self.insert_passage(file_id, i + 1, p, state, &title, &reuse)? as usize;
+                stats.passages_added += 1;
+            }
+        }
+        let seen_set: std::collections::HashSet<&String> = seen.iter().collect();
+        for (rel, (id, ..)) in &known {
+            if !seen_set.contains(rel) {
+                self.delete_passages(*id)?;
+                self.conn.execute("DELETE FROM files WHERE id=?1", [id])?;
+                stats.removed += 1;
+            }
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES('skipped', ?1)",
+            [serde_json::to_string(&stats.skipped)?],
+        )?;
+        self.conn.execute("INSERT OR REPLACE INTO meta VALUES('extract_version', ?1)", [EXTRACT_VERSION])?;
+        tx.commit()?;
+        stats.seconds = t0.elapsed().as_secs_f64();
+        Ok(stats)
+    }
+
+    /// Embed every pending passage (and deferred ones with `all`). Vectors from another model
+    /// fingerprint are reset first. Commits every batch, so an interrupted run resumes where it stopped.
+    pub fn embed_pending(&mut self, emb: &mut Embedder, all: bool, mut progress: impl FnMut(usize, usize)) -> Result<EmbedStats> {
+        let t0 = Instant::now();
+        if self.meta("fingerprint").as_deref() != Some(emb.fingerprint.as_str()) {
+            self.conn.execute("UPDATE passages SET embed='pending', vec=NULL WHERE embed='done'", [])?;
+            self.conn.execute("INSERT OR REPLACE INTO meta VALUES('fingerprint', ?1)", [&emb.fingerprint])?;
+        }
+        let todo: Vec<(i64, i64, String)> = {
+            let mut st = self.conn.prepare(
+                "SELECT p.id, p.ord, f.path, p.text FROM passages p JOIN files f ON f.id=p.file_id
+                 WHERE p.embed='pending' OR (?1 AND p.embed='deferred')",
+            )?;
+            let rows = st.query_map([all], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            })?;
+            let mut v = Vec::new();
+            for r in rows {
+                let (id, ord, path, text) = r?;
+                v.push((id, ord, embed::doc_prompt(&title_of(&path), &text)));
+            }
+            v
+        };
+        // Every file's first passages go first (the folder becomes meaning-searchable early); within a
+        // band, length-sorted batches waste less padding.
+        let mut order: Vec<usize> = (0..todo.len()).collect();
+        order.sort_by_key(|&i| ((todo[i].1 - 1) / 8, todo[i].2.len()));
+        let mut done = 0;
+        for group in order.chunks(64) {
+            let inputs: Vec<String> = group.iter().map(|&i| todo[i].2.clone()).collect();
+            let vecs = emb.embed(&inputs)?;
+            let tx = self.conn.unchecked_transaction()?;
+            for (&i, v) in group.iter().zip(&vecs) {
+                self.conn.execute(
+                    "UPDATE passages SET embed='done', vec=?1 WHERE id=?2",
+                    params![embed::to_f16_bytes(v), todo[i].0],
+                )?;
+            }
+            tx.commit()?;
+            done += group.len();
+            progress(done, todo.len());
+        }
+        let count = |s: &str| -> Result<usize> {
+            Ok(self.conn.query_row("SELECT count(*) FROM passages WHERE embed=?1", [s], |r| r.get::<_, i64>(0))? as usize)
+        };
+        Ok(EmbedStats {
+            embedded_now: todo.len(),
+            total_done: count("done")?,
+            skipped_numeric: count("skip-numeric")?,
+            skipped_short: count("skip-short")?,
+            deferred: count("deferred")?,
+            seconds: t0.elapsed().as_secs_f64(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_locations() {
+        assert_eq!(span_loc("sheet 'ខែមករា' row 2", "sheet 'ខែមករា' row 4"), "sheet 'ខែមករា' row 2–4");
+        assert_eq!(span_loc("line 1", "line 25"), "line 1–25");
+        assert_eq!(span_loc("page 3", "page 3"), "page 3");
+        assert_eq!(span_loc("paragraph 2", "table 1 row 3"), "paragraph 2 – table 1 row 3");
+    }
+
+    #[test]
+    fn chunks_repeat_head_and_respect_limit() {
+        let head = Unit { loc: "sheet 'S' header".into(), text: "Sheet: S | A | B".into() };
+        let units: Vec<Unit> =
+            (2..400).map(|i| Unit { loc: format!("sheet 'S' row {i}"), text: format!("A: item {i} | B: {i}") }).collect();
+        let ps = chunk(&[Section { head: Some(head), units }]);
+        assert!(ps.len() > 1);
+        for p in &ps {
+            assert!(p.text.starts_with("Sheet: S | A | B\n"));
+            assert!(p.text.chars().count() <= CHUNK_CHARS);
+            assert_eq!(p.text.lines().count(), p.unit_locs.len());
+        }
+        assert_eq!(ps[0].loc.split('–').next().unwrap(), "sheet 'S' row 2");
+    }
+}

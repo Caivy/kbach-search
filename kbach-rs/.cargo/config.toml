@@ -1,0 +1,4 @@
+# Build for the CPU that compiles it: llama.cpp then uses AVX2/FMA/AVX-VNNI (GGML_NATIVE=ON).
+# The binary may not run on an older CPU; delete this file for a portable build (slower embeddings).
+[build]
+rustflags = ["-C", "target-cpu=native"]
