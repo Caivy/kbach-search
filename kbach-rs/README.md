@@ -30,6 +30,22 @@ target/release/kbach-rs search ../testing-document "direct debit consent" --top 
 target/release/kbach-rs live ../testing-document
 ```
 
+Drive-scale APIs live in `location`, `scan`, `config`, and `locations`. `locations::index`
+runs a worker that publishes per-location `IndexStage` events over a channel and accepts
+an `AtomicBool` cancellation flag. All search locations get filenames before extraction;
+meaning passages follow newest files first across locations. `locations::search_with_cpu`
+merges connected search locations and returns a match source and absolute path per result.
+On Windows volumes are resolved by serial each time; `SearchLocation::refresh` also updates
+picker state. Linux volume enumeration provides `/` for development; folder search works normally.
+
+`index-locations [--no-embed]` and `search-locations QUERY [--no-meaning]` use
+`config.toml` in `$XDG_CONFIG_HOME/kbach-search` (default `~/.config/kbach-search`),
+or `%APPDATA%\kbach-search`. The `Config` API loads/saves search locations,
+editable excluded folders, `force_cpu` and `start_with_windows`. Indexes use volume
+serials or folder path hashes under `%LOCALAPPDATA%\kbach-search` on Windows;
+Linux retains the cache base above. `bench-names` measures one million resident
+normalized Khmer/English filenames (table construction excluded).
+
 Other subcommands: `report`, `extract`, `eval-extract`, `serve`.
 Search supports `--no-meaning`, `--rank digup|rrf`, `--gate` (default 1.5), `--top`, `--json`.
 Global `--without-filename` is a fingerprinted evaluation control.

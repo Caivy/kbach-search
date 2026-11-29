@@ -1,0 +1,4 @@
+invoice: median 8.95 ms, max 11.09 ms
+របាយការណ៍: median 9.05 ms, max 9.99 ms
+999999: median 4.87 ms, max 6.36 ms
+absent: median 4.54 ms, max 4.94 ms

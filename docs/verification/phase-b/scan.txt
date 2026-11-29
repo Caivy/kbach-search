@@ -1,0 +1,6 @@
+scan-first
+scan   : new=8838 changed=0 unchanged=0 removed=0 errors=0 passages_added=12672 vectors_reused=0 in 11.22s
+files=8838 errors=0 passages=12672 vectors=0 pending=1118 skipped(numeric)=0 skipped(short)=0 deferred=11554
+rescan
+scan   : new=0 changed=0 unchanged=8838 removed=0 errors=0 passages_added=0 vectors_reused=0 in 0.23s
+files=8838 errors=0 passages=12672 vectors=0 pending=1118 skipped(numeric)=0 skipped(short)=0 deferred=11554
