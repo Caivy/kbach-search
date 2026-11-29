@@ -11,7 +11,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::embed::{self, Embedder, DIM};
+use crate::embed::{self, model_spec, Embedder, ModelSpec, DEFAULT_MODEL_ID};
 use crate::index::Index;
 use crate::textnorm::{clip, is_id_like, is_identifier_query, norm, snippet_around, terms};
 
@@ -82,6 +82,8 @@ pub struct Searcher {
     row_file: Vec<usize>,
     files_with_vec: usize,
     model_path: std::path::PathBuf,
+    spec: &'static ModelSpec,
+    include_filename: bool,
     /// Fingerprint of the model that produced the stored vectors (None before the first embed).
     index_fingerprint: Option<String>,
     embedder: Option<Embedder>,
@@ -96,6 +98,15 @@ fn fts_phrase(t: &str) -> String {
 
 impl Searcher {
     pub fn open(idx: Index, model_path: &Path) -> Result<Searcher> {
+        Self::open_spec(idx, model_path, model_spec(DEFAULT_MODEL_ID)?, true)
+    }
+
+    pub fn open_spec(
+        idx: Index,
+        model_path: &Path,
+        spec: &'static ModelSpec,
+        include_filename: bool,
+    ) -> Result<Searcher> {
         let t0 = Instant::now();
         let index_fingerprint = idx.meta("fingerprint");
         let conn = idx.conn;
@@ -126,7 +137,7 @@ impl Searcher {
                     name_pids.insert(pid);
                 }
                 if let Some(b) = r.get_ref(3)?.as_blob_or_null()? {
-                    if b.len() == DIM * 2 {
+                    if b.len() == spec.dim * 2 {
                         embed::from_f16_bytes(b, &mut mat);
                         row_pid.push(pid);
                         row_file.push(fi);
@@ -137,6 +148,8 @@ impl Searcher {
         let files_with_vec = row_file.iter().collect::<HashSet<_>>().len();
         Ok(Searcher {
             conn,
+            spec,
+            include_filename,
             files,
             pid_file,
             name_pids,
@@ -169,7 +182,8 @@ impl Searcher {
     pub fn load_model(&mut self) -> Result<()> {
         if self.embedder.is_none() {
             let t0 = Instant::now();
-            let emb = Embedder::load(&self.model_path)?;
+            let emb =
+                Embedder::load_spec(&self.model_path, false, self.spec, self.include_filename)?;
             if let Some(fp) = self.index_fingerprint.as_deref() {
                 anyhow::ensure!(
                     fp == emb.fingerprint,
@@ -193,7 +207,7 @@ impl Searcher {
             .embedder
             .as_mut()
             .unwrap()
-            .embed_one(&embed::query_prompt(query))?;
+            .embed_one(&self.spec.query_prompt(query))?;
         self.qcache.insert(query.to_string(), v.clone());
         Ok((v, false))
     }
@@ -326,7 +340,7 @@ impl Searcher {
     /// Best cosine per file (and which passage), for files that have vectors.
     fn semantic(&self, qv: &[f32]) -> HashMap<usize, (f32, i64)> {
         let mut best: HashMap<usize, (f32, i64)> = HashMap::new();
-        for (row, v) in self.mat.chunks_exact(DIM).enumerate() {
+        for (row, v) in self.mat.chunks_exact(self.spec.dim).enumerate() {
             let s: f32 = v.iter().zip(qv).map(|(a, b)| a * b).sum();
             let e = best.entry(self.row_file[row]).or_insert((f32::MIN, 0));
             if s > e.0 {

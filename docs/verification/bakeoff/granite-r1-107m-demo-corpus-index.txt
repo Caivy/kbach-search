@@ -1,0 +1,27 @@
+  reading employee-handbook.docx
+  reading road-maintenance-report.pdf
+  reading school-construction-minutes.txt
+  reading travel-policy.txt
+  reading vendor-invoices-2025.xlsx
+  reading កិច្ចសន្យាជួលផ្ទះ.docx
+  reading បញ្ជីបៀវត្ស.xlsx
+  reading ផែនការសុខភាពសហគមន៍.txt
+  reading របាយការណ៍ទឹកស្អាត.pdf
+  reading វិក្កយបត្រ-ខែមករា.txt
+scan   : new=10 changed=0 unchanged=0 removed=0 errors=0 passages_added=12 vectors_reused=0 in 0.02s
+Meaning device: Cpu; threads: 16; model: granite-r1-107m
+  embedded 12/12
+embed  : model load 1.06s; embedded now=12 in 0.07s (171.1/s); vectors total=12 skipped numeric=0 short=0 deferred=0
+folder : /home/nang/Documents/personal/proj/kbach-search/demo/corpus
+index  : /tmp/kbach-bakeoff-0hn25flz/granite-r1-107m-demo-corpus.sqlite
+  [ok     ] employee-handbook.docx  (docx) passages=2 vectors=2 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] road-maintenance-report.pdf  (pdf) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] school-construction-minutes.txt  (text) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] travel-policy.txt  (text) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] vendor-invoices-2025.xlsx  (sheet) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] កិច្ចសន្យាជួលផ្ទះ.docx  (docx) passages=2 vectors=2 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] បញ្ជីបៀវត្ស.xlsx  (sheet) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] ផែនការសុខភាពសហគមន៍.txt  (text) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] របាយការណ៍ទឹកស្អាត.pdf  (pdf) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+  [ok     ] វិក្កយបត្រ-ខែមករា.txt  (text) passages=1 vectors=1 pending=0 skip-numeric=0 skip-short=0 deferred=0
+files=10 errors=0 passages=12 vectors=12 pending=0 skipped(numeric)=0 skipped(short)=0 deferred=0

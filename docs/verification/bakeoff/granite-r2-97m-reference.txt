@@ -1,0 +1,33 @@
+Loading weights:   0%|          | 0/74 [00:00<?, ?it/s]Loading weights:   3%|▎         | 2/74 [00:00<00:04, 17.87it/s]Loading weights: 100%|██████████| 74/74 [00:00<00:00, 428.33it/s]
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+wrote /home/nang/Documents/personal/proj/kbach-search/docs/verification/bakeoff/granite-r2-97m-ref-vectors.json: 7 vectors, dim 384
+warning: unused variable: `external_hash`
+   --> kbach-core/src/embed.rs:270:13
+    |
+270 |         let external_hash = spec
+    |             ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_external_hash`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `kbach-core` (lib) generated 1 warning (run `cargo fix --lib -p kbach-core` to apply 1 suggestion)
+   Compiling kbach-core v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-core)
+    Finished `release` profile [optimized] target(s) in 7.41s
+     Running tests/ref_vectors.rs (target/release/build/kbach-core/0851f673573eabfa/out/ref_vectors-0851f673573eabfa)
+
+running 1 test
+Meaning device: Cpu; threads: 16; model: granite-r2-97m
+cos batched=1.00000 single=1.00000  house rental agreement
+cos batched=1.00000 single=1.00000  សន្យាជួល
+cos batched=1.00000 single=1.00000  ការអនុញ្ញាតឱ្យកាត់ប្រាក់ពីគណនី
+cos batched=1.00000 single=1.00000  INV-2025-0042
+cos batched=1.00000 single=1.00000  កិច្ចសន្យាជួលផ្ទះ
+កិច្ចសន្យានេះធ្វើឡើងរវាងម្ចាស់ផ្ទះ និងអ្នកជួល សម្រាប់ផ្ទះមួយខ្នងស្ថិតនៅក្រុងសៀមរាប។ រយៈពេលជួលគឺ ១២ ខែ។
+cos batched=1.00000 single=1.00000  travel-policy
+Business travel must be approved by a manager in advance. Economy class only.
+cos batched=1.00000 single=1.00000  Eula
+Sysinternals Software License Terms. These license terms are an agreement between Sysinternals and you.
+worst cosine 1.00000
+test onnx_matches_sentence_transformers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.07s
+

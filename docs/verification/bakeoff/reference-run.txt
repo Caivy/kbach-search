@@ -1,0 +1,4 @@
+granite-r2-97m 0
+granite-r2-311m 0
+granite-r1-107m 1
+gemma 0

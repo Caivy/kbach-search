@@ -1,0 +1,5 @@
+{
+  "platform": "Linux-7.2.15-4-omarchy-x86_64-with-glibc2.44",
+  "cpu": "\t: 12th Gen Intel(R) Core(TM) i5-12500H",
+  "available_threads": 16
+}

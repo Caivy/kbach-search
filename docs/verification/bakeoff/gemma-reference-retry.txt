@@ -1,0 +1,19 @@
+   Compiling kbach-core v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-core)
+    Finished `release` profile [optimized] target(s) in 5.55s
+     Running tests/ref_vectors.rs (target/release/build/kbach-core/0851f673573eabfa/out/ref_vectors-0851f673573eabfa)
+
+running 1 test
+
+thread 'onnx_matches_sentence_transformers' (364927) panicked at kbach-core/tests/ref_vectors.rs:19:62:
+load model: External data path validation failed for initializer: model.rotary_emb.full_attention_inv_freq. Error: External data path: "model.onnx_data" (resolved path: "/home/nang/.cache/huggingface/hub/models--onnx-community--embeddinggemma-2-ONNX/blobs/9fd452bfc6916e5a92f080f8dada35598ca4512b21c65897d4c5974d5f9630a2") escapes both model directory: "/home/nang/.cache/kbach-rs/models/gemma" and real model directory: "/home/nang/.cache/kbach-rs/models/gemma"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test onnx_matches_sentence_transformers ... FAILED
+
+failures:
+
+failures:
+    onnx_matches_sentence_transformers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.93s
+
+error: test failed, to rerun pass `-p kbach-core --test ref_vectors`

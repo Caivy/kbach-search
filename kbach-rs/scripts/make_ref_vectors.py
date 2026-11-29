@@ -1,11 +1,16 @@
-"""Regenerate Granite R2 fp32 sentence-transformers reference vectors."""
+"""Regenerate fp32 sentence-transformers reference vectors."""
 import json
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("--repo", default="ibm-granite/granite-embedding-107m-multilingual")
+parser.add_argument("--output", type=str)
+args = parser.parse_args()
 import torch
 from pathlib import Path
 from sentence_transformers import SentenceTransformer
 
 def document(title, text):
-    return text
+    return f"{title}\n{text}"
 
 inputs = [
     ("house rental agreement"),
@@ -17,9 +22,10 @@ inputs = [
     document("Eula", "Sysinternals Software License Terms. These license terms are an agreement between Sysinternals and you."),
 ]
 
-model = SentenceTransformer("ibm-granite/granite-embedding-97m-multilingual-r2", device="cpu", model_kwargs={"torch_dtype": torch.float32})
+model = SentenceTransformer(args.repo, device="cpu", model_kwargs={"torch_dtype": torch.float32})
 model.max_seq_length = 512
 vecs = model.encode(inputs, normalize_embeddings=True)
 out = Path(__file__).resolve().parents[1] / "kbach-core/tests/data/ref_vectors.json"
+if args.output: out = Path(args.output)
 out.write_text(json.dumps([{"text": t, "vec": v.tolist()} for t, v in zip(inputs, vecs)], ensure_ascii=False))
 print(f"wrote {out}: {len(inputs)} vectors, dim {vecs.shape[1]}")

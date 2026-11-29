@@ -358,7 +358,7 @@ impl Index {
         reuse: &HashMap<String, Vec<u8>>,
     ) -> Result<bool> {
         let (key, vec) = if matches!(state, EmbedState::Pending | EmbedState::Deferred) {
-            let k = vkey(&embed::doc_prompt(title, &p.text));
+            let k = vkey(&format!("{title}\n{}", p.text));
             let v = reuse.get(&k).cloned();
             (Some(k), v)
         } else {
@@ -589,7 +589,19 @@ impl Index {
             let mut v = Vec::new();
             for r in rows {
                 let (id, ord, path, text) = r?;
-                v.push((id, ord, embed::doc_prompt(&title_of(&path), &text)));
+                v.push((
+                    id,
+                    ord,
+                    emb.spec.doc_prompt(
+                        Path::new(&path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&path),
+                        &text,
+                        ord == 0,
+                        emb.include_filename,
+                    ),
+                ));
             }
             v
         };

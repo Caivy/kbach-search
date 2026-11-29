@@ -1,0 +1,34 @@
+  reading 1.txt
+  reading Autorun/Eula.txt
+  reading Autoruns/Eula.txt
+  reading Book1.xlsx
+  reading Sale Report 2018/2017/April-20171.xlsx
+  reading Sale Report 2018/2017/June-20211.xlsx
+  reading Sale Report 2018/2018/April-2018 (1).xls
+  reading Sale Report 2018/2018/August-2018 (1).xls
+  reading Sale Report 2018/2018/December-2018 (1).xls
+  reading Sale Report 2018/2018/February-2018 (1).xls
+  reading Sale Report 2018/2018/January-2018 (1).xls
+  reading Sale Report 2018/2018/July-2018 (1).xls
+  reading Sale Report 2018/2018/June-2018 (2).xls
+  reading Sale Report 2018/2018/March-2018 (1).xls
+  reading Sale Report 2018/2018/May-2018 (1).xls
+  reading Sale Report 2018/2018/November-2018 (1).xls
+  reading Sale Report 2018/2018/October-2018 (1).xls
+  reading Sale Report 2018/2018/September-2018 (1).xls
+  reading Sale Report 2018/2019/April-2019 (1).xls
+  reading Sale Report 2018/2019/August-2019 (1).xls
+  reading Sale Report 2018/2019/December-2019 (1).xls
+  reading Sale Report 2018/2019/February-2019 (1).xls
+  reading Sale Report 2018/2019/January-2019 (1).xls
+  reading Sale Report 2018/2019/July-2019.xls
+  reading Sale Report 2018/2019/June-2019 (1).xls
+  reading Sale Report 2018/2019/March-2019 (1).xls
+  reading Sale Report 2018/2019/May-2019 (1).xls
+  reading Sale Report 2018/2019/November-2019 (1).xls
+  reading Sale Report 2018/2019/October-2019 (1).xls
+  reading Sale Report 2018/2019/September-2019 (1).xls
+  reading factory use ABA.xlsx
+  reading កហង្.txt
+scan   : new=32 changed=0 unchanged=0 removed=0 errors=0 passages_added=12672 vectors_reused=0 in 8.95s
+Meaning device: Cpu; threads: 16; model: granite-r2-311m

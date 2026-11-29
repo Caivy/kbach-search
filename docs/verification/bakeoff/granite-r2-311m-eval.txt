@@ -1,0 +1,28 @@
+Meaning device: Cpu; threads: 16; model: granite-r2-311m
+gate z >= 1.5; top-1 correct / n (absent: correct = empty result). Python columns: README hybrid numbers.
+category      n  keyword    digup      rrfpy:lexical  py:gemma   py:dual
+exact         5      5/5      5/5      5/5       5/5       5/5       5/5
+prefix        3      3/3      3/3      3/3       3/3       3/3       3/3
+substring     2      2/2      2/2      2/2       2/2       2/2       2/2
+zwsp          1      1/1      1/1      1/1       1/1       1/1       1/1
+meaning_km    3      0/3      3/3      3/3       0/3       3/3       3/3
+en_to_km      4      0/4      4/4      4/4       0/4       4/4       3/4
+km_to_en      4      0/4      4/4      4/4       0/4       0/4       1/4
+absent        3      3/3      2/3      1/3       3/3       3/3       3/3
+TOTAL        25    14/25    24/25    23/25     14/25     21/25     21/25
+MRR (non-absent): keyword=0.500, digup=1.000, rrf=1.000
+meaning query latency (uncached embed, in-process): median 14.9 ms, max 2371.3 ms over 30 queries
+FAIL keyword  meaning_km "ឯកសារឈ្នួលលំនៅដ្ឋាន" -> []
+FAIL keyword  meaning_km "តារាងបើកប្រាក់ឈ្នួលបុគ្គលិក" -> []
+FAIL keyword  meaning_km "ទឹកផឹកស្អាតសម្រាប់ប្រជាជនក្នុងភូមិ" -> []
+FAIL keyword  en_to_km   "house rental agreement" -> []
+FAIL keyword  en_to_km   "staff salary list" -> []
+FAIL keyword  en_to_km   "clean water for villages" -> []
+FAIL keyword  en_to_km   "child vaccination programme" -> []
+FAIL keyword  km_to_en   "ច្បាប់ឈប់សម្រាក" -> []
+FAIL keyword  km_to_en   "ការជួសជុលផ្លូវ" -> []
+FAIL keyword  km_to_en   "សាលារៀនថ្មី" -> []
+FAIL keyword  km_to_en   "គោលការណ៍ធ្វើដំណើរ" -> []
+FAIL digup    absent     "nuclear submarine launch codes" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=2.11]]
+FAIL rrf      absent     "nuclear submarine launch codes" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=2.11], បញ្ជីបៀវត្ស.xlsx [meaning z=1.20]]
+FAIL rrf      absent     "យន្តហោះចម្បាំង" -> [vendor-invoices-2025.xlsx [meaning z=1.66], បញ្ជីបៀវត្ស.xlsx [meaning z=1.15]]

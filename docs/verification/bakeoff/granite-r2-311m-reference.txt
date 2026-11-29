@@ -1,0 +1,23 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Loading weights:   0%|          | 0/134 [00:00<?, ?it/s]Loading weights:  86%|████████▌ | 115/134 [00:00<00:00, 1126.91it/s]Loading weights: 100%|██████████| 134/134 [00:00<00:00, 1212.69it/s]
+wrote /home/nang/Documents/personal/proj/kbach-search/docs/verification/bakeoff/granite-r2-311m-ref-vectors.json: 7 vectors, dim 768
+    Finished `release` profile [optimized] target(s) in 0.33s
+     Running tests/ref_vectors.rs (target/release/build/kbach-core/0851f673573eabfa/out/ref_vectors-0851f673573eabfa)
+
+running 1 test
+Meaning device: Cpu; threads: 16; model: granite-r2-311m
+cos batched=1.00000 single=1.00000  house rental agreement
+cos batched=1.00000 single=1.00000  សន្យាជួល
+cos batched=1.00000 single=1.00000  ការអនុញ្ញាតឱ្យកាត់ប្រាក់ពីគណនី
+cos batched=1.00000 single=1.00000  INV-2025-0042
+cos batched=1.00000 single=1.00000  កិច្ចសន្យាជួលផ្ទះ
+កិច្ចសន្យានេះធ្វើឡើងរវាងម្ចាស់ផ្ទះ និងអ្នកជួល សម្រាប់ផ្ទះមួយខ្នងស្ថិតនៅក្រុងសៀមរាប។ រយៈពេលជួលគឺ ១២ ខែ។
+cos batched=1.00000 single=1.00000  travel-policy
+Business travel must be approved by a manager in advance. Economy class only.
+cos batched=1.00000 single=1.00000  Eula
+Sysinternals Software License Terms. These license terms are an agreement between Sysinternals and you.
+worst cosine 1.00000
+test onnx_matches_sentence_transformers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.99s
+

@@ -1,28 +1,141 @@
-//! Granite R2 embeddings using IBM's fp32 ONNX model, CLS pooling and unit vectors.
+//! Configurable fp32 ONNX embeddings with model-specific prompts and pooling.
 use anyhow::{bail, Context, Result};
 use ort::{session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokenizers::{Tokenizer, TruncationParams};
 
-pub const DIM: usize = 384;
-pub const MAX_TOKENS: usize = 512;
-pub const MODEL_FILE: &str = "model.onnx";
-pub const MODEL_URL: &str = "https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2/resolve/main/onnx/model.onnx";
-const TOKENIZER_URL: &str = "https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2/resolve/main/tokenizer.json";
-
-// IBM config_sentence_transformers.json specifies empty query and document prompts.
-pub fn query_prompt(q: &str) -> String {
-    q.to_owned()
+#[derive(Debug, Clone, Copy)]
+pub enum Pooling {
+    Cls,
+    Mean,
 }
-pub fn doc_prompt(_title: &str, text: &str) -> String {
-    text.to_owned()
+
+#[derive(Debug)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub repo: &'static str,
+    pub onnx: &'static str,
+    pub tokenizer: &'static str,
+    pub pooling: Pooling,
+    pub query: &'static str,
+    pub document: &'static str,
+    pub dim: usize,
+    pub max_tokens: usize,
+    pub output: Option<&'static str>,
+    pub empty_features: &'static [(&'static str, usize)],
+    pub external_data: Option<&'static str>,
+}
+pub const DEFAULT_MODEL_ID: &str = "granite-r1-107m";
+pub static MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        id: "granite-r1-107m",
+        repo: "gety-ai/granite-embedding-107m-multilingual-onnx",
+        onnx: "onnx/model.onnx",
+        tokenizer: "tokenizer.json",
+        pooling: Pooling::Cls,
+        query: "{q}",
+        document: "{filename}\n{text}",
+        dim: 384,
+        max_tokens: 512,
+        output: None,
+        empty_features: &[],
+        external_data: None,
+    },
+    ModelSpec {
+        id: "granite-r2-97m",
+        repo: "ibm-granite/granite-embedding-97m-multilingual-r2",
+        onnx: "onnx/model.onnx",
+        tokenizer: "tokenizer.json",
+        pooling: Pooling::Cls,
+        query: "{q}",
+        document: "{filename}\n{text}",
+        dim: 384,
+        max_tokens: 512,
+        output: None,
+        empty_features: &[],
+        external_data: None,
+    },
+    ModelSpec {
+        id: "granite-r2-311m",
+        repo: "ibm-granite/granite-embedding-311m-multilingual-r2",
+        onnx: "onnx/model.onnx",
+        tokenizer: "tokenizer.json",
+        pooling: Pooling::Cls,
+        query: "{q}",
+        document: "{filename}\n{text}",
+        dim: 768,
+        max_tokens: 512,
+        output: None,
+        empty_features: &[],
+        external_data: None,
+    },
+    ModelSpec {
+        id: "gemma",
+        repo: "onnx-community/embeddinggemma-2-ONNX",
+        onnx: "onnx/model.onnx",
+        tokenizer: "tokenizer.json",
+        pooling: Pooling::Mean,
+        query: "task: search result | query: {q}",
+        document: "title: {filename} | text: {text}",
+        dim: 768,
+        max_tokens: 512,
+        output: Some("sentence_embedding"),
+        empty_features: &[
+            ("image_features", 512),
+            ("video_features", 512),
+            ("audio_features", 512),
+        ],
+        external_data: Some("model.onnx_data"),
+    },
+];
+pub fn model_spec(id: &str) -> Result<&'static ModelSpec> {
+    MODELS
+        .iter()
+        .find(|s| s.id == id)
+        .with_context(|| format!("unknown model id: {id}"))
+}
+impl ModelSpec {
+    pub fn query_prompt(&self, q: &str) -> String {
+        self.query.replace("{q}", q)
+    }
+    pub fn doc_prompt(
+        &self,
+        filename: &str,
+        text: &str,
+        filename_only: bool,
+        include_filename: bool,
+    ) -> String {
+        if !include_filename {
+            return text.to_owned();
+        }
+        if filename_only {
+            return filename.to_owned();
+        }
+        self.document
+            .replace("{filename}", filename)
+            .replace("{text}", text)
+    }
+    pub fn default_path(&self) -> PathBuf {
+        if let Some(p) = std::env::var_os("KBACH_MODEL") {
+            return p.into();
+        }
+        model_cache_base()
+            .join("models")
+            .join(if self.id == "granite-r2-97m" {
+                "granite-r2"
+            } else {
+                self.id
+            })
+            .join("model.onnx")
+    }
 }
 
 pub fn default_model_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("KBACH_MODEL") {
-        return p.into();
-    }
+    MODELS[0].default_path()
+}
+
+fn model_cache_base() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -30,7 +143,7 @@ pub fn default_model_path() -> PathBuf {
         .join("kbach-search");
     #[cfg(not(windows))]
     let base = crate::index::cache_base();
-    base.join("models/granite-r2").join(MODEL_FILE)
+    base
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +153,8 @@ pub enum Device {
 }
 
 pub struct Embedder {
+    pub spec: &'static ModelSpec,
+    pub include_filename: bool,
     session: Session,
     tokenizer: Tokenizer,
     pub fingerprint: String,
@@ -53,15 +168,38 @@ impl Embedder {
 
     /// Force CPU even when a DirectML provider is available.
     pub fn load_with_cpu(path: &Path, force_cpu: bool) -> Result<Self> {
+        Self::load_spec(path, force_cpu, model_spec(DEFAULT_MODEL_ID)?, true)
+    }
+
+    pub fn load_spec(
+        path: &Path,
+        force_cpu: bool,
+        spec: &'static ModelSpec,
+        include_filename: bool,
+    ) -> Result<Self> {
+        let model_url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            spec.repo, spec.onnx
+        );
+        let tokenizer_url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            spec.repo, spec.tokenizer
+        );
         let tokenizer_path = path.with_file_name("tokenizer.json");
         if !path.exists() || !tokenizer_path.exists() {
-            bail!("model/tokenizer missing. Download once:\nmkdir -p '{dir}'\ncurl -fL '{MODEL_URL}' -o '{model}'\ncurl -fL '{TOKENIZER_URL}' -o '{tok}'",
+            bail!("model/tokenizer missing. Download once:\nmkdir -p '{dir}'\ncurl -fL '{model_url}' -o '{model}'\ncurl -fL '{tokenizer_url}' -o '{tok}'",
                 dir=path.parent().context("model parent")?.display(), model=path.display(), tok=tokenizer_path.display());
+        }
+        if let Some(file) = spec.external_data {
+            let data_path = path.with_file_name(file);
+            if !data_path.exists() {
+                bail!("external ONNX weights missing. Download: curl -fL 'https://huggingface.co/{}/resolve/main/onnx/{file}' -o '{}'", spec.repo, data_path.display());
+            }
         }
         let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
         tokenizer
             .with_truncation(Some(TruncationParams {
-                max_length: MAX_TOKENS,
+                max_length: spec.max_tokens,
                 ..Default::default()
             }))
             .map_err(anyhow::Error::msg)?;
@@ -69,7 +207,11 @@ impl Embedder {
         let threads = std::env::var("KBACH_THREADS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(4);
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+            });
         let cpu = || -> Result<Session> {
             Ok(Session::builder()?
                 .with_intra_threads(threads)
@@ -130,13 +272,35 @@ impl Embedder {
             }
             Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
         }
+        let external_hash = spec
+            .external_data
+            .map(|f| hash_file(&path.with_file_name(f)))
+            .transpose()?
+            .unwrap_or_default();
         let fingerprint = format!(
-            "granite-r2-97m|sha256:{}|tokenizer:{}|cls|l2|dim384|maxtok512|prompts-empty",
+            "{}|sha256:{}|tokenizer:{}|{:?}|l2|dim{}|maxtok{}|query:{}|document:{}|filename:{}",
+            spec.id,
             hash_file(path)?,
-            hash_file(&tokenizer_path)?
+            hash_file(&tokenizer_path)?,
+            spec.pooling,
+            spec.dim,
+            spec.max_tokens,
+            spec.query,
+            spec.document,
+            include_filename
         );
-        eprintln!("Meaning device: {device:?}");
+        let fingerprint = if external_hash.is_empty() {
+            fingerprint
+        } else {
+            format!("{fingerprint}|external:{external_hash}")
+        };
+        eprintln!(
+            "Meaning device: {device:?}; threads: {threads}; model: {}",
+            spec.id
+        );
         Ok(Self {
+            spec,
+            include_filename,
             session,
             tokenizer,
             fingerprint,
@@ -165,16 +329,40 @@ impl Embedder {
                 .map(|&x| i64::from(x))
                 .collect();
             let n = ids.len();
-            let outputs = self.session.run(ort::inputs![
+            let mut inputs = ort::inputs![
                 "input_ids" => Tensor::from_array(([1usize, n], ids))?,
                 "attention_mask" => Tensor::from_array(([1usize, n], mask))?,
-            ])?;
-            let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+            ];
+            for &(name, width) in self.spec.empty_features {
+                inputs.push((
+                    name.into(),
+                    Tensor::<f32>::new(&ort::memory::Allocator::default(), [0usize, width])?.into(),
+                ));
+            }
+            let outputs = self.session.run(inputs)?;
+            let output = self
+                .spec
+                .output
+                .map(|name| &outputs[name])
+                .unwrap_or(&outputs[0]);
+            let (shape, data) = output.try_extract_tensor::<f32>()?;
             anyhow::ensure!(
-                shape.last().copied() == Some(DIM as i64) && data.len() >= DIM,
+                shape.last().copied() == Some(self.spec.dim as i64) && data.len() >= self.spec.dim,
                 "unexpected ONNX output shape: {shape:?}"
             );
-            vectors.push(normalize(&data[..DIM]));
+            let dim = self.spec.dim;
+            let pooled = if shape.len() == 2 || matches!(self.spec.pooling, Pooling::Cls) {
+                data[..dim].to_vec()
+            } else {
+                let mut mean = vec![0.0; dim];
+                for token in data.chunks_exact(dim) {
+                    for (a, x) in mean.iter_mut().zip(token) {
+                        *a += x / n as f32;
+                    }
+                }
+                mean
+            };
+            vectors.push(normalize(&pooled));
         }
         Ok(vectors)
     }
@@ -196,4 +384,29 @@ pub fn from_f16_bytes(b: &[u8], out: &mut Vec<f32>) {
         b.chunks_exact(2)
             .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn candidates_keep_filenames_and_apply_their_own_prompts() {
+        for spec in MODELS {
+            let document = spec.doc_prompt("report.txt", "passage", false, true);
+            assert!(document.contains("report.txt") && document.contains("passage"));
+            assert_eq!(
+                spec.doc_prompt("report.txt", "stem", true, true),
+                "report.txt"
+            );
+            assert_eq!(
+                spec.doc_prompt("report.txt", "passage", false, false),
+                "passage"
+            );
+        }
+        assert_eq!(MODELS[0].id, DEFAULT_MODEL_ID);
+    }
+    #[test]
+    fn unknown_model_reports_an_error() {
+        assert!(model_spec("missing").is_err());
+    }
 }

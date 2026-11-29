@@ -1,0 +1,7 @@
+granite-r2-311m onnx/model.onnx
+granite-r2-311m tokenizer.json
+granite-r1-107m onnx/model.onnx
+granite-r1-107m tokenizer.json
+gemma onnx/model.onnx
+gemma tokenizer.json
+gemma onnx/model.onnx_data

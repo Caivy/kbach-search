@@ -1,0 +1,41 @@
+Meaning device: Cpu; threads: 16; model: granite-r2-97m
+gate z >= 1.5; top-1 correct / n (absent: correct = empty result). Python columns: README hybrid numbers.
+category      n  keyword    digup      rrfpy:lexical  py:gemma   py:dual
+exact         5      5/5      5/5      5/5       5/5       5/5       5/5
+prefix        3      3/3      3/3      3/3       3/3       3/3       3/3
+substring     2      2/2      2/2      2/2       2/2       2/2       2/2
+zwsp          1      1/1      1/1      1/1       1/1       1/1       1/1
+meaning_km    3      0/3      2/3      2/3       0/3       3/3       3/3
+en_to_km      4      0/4      1/4      1/4       0/4       4/4       3/4
+km_to_en      4      0/4      1/4      1/4       0/4       0/4       1/4
+absent        3      3/3      2/3      2/3       3/3       3/3       3/3
+TOTAL        25    14/25    17/25    17/25     14/25     21/25     21/25
+MRR (non-absent): keyword=0.500, digup=0.682, rrf=0.765
+meaning query latency (uncached embed, in-process): median 5.3 ms, max 1009.7 ms over 30 queries
+FAIL keyword  meaning_km "ឯកសារឈ្នួលលំនៅដ្ឋាន" -> []
+FAIL digup    meaning_km "ឯកសារឈ្នួលលំនៅដ្ឋាន" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=2.02]]
+FAIL rrf      meaning_km "ឯកសារឈ្នួលលំនៅដ្ឋាន" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=2.02], កិច្ចសន្យាជួលផ្ទះ.docx [meaning z=1.14]]
+FAIL keyword  meaning_km "តារាងបើកប្រាក់ឈ្នួលបុគ្គលិក" -> []
+FAIL keyword  meaning_km "ទឹកផឹកស្អាតសម្រាប់ប្រជាជនក្នុងភូមិ" -> []
+FAIL keyword  en_to_km   "house rental agreement" -> []
+FAIL digup    en_to_km   "house rental agreement" -> [travel-policy.txt [meaning z=2.28]]
+FAIL rrf      en_to_km   "house rental agreement" -> [travel-policy.txt [meaning z=2.28], កិច្ចសន្យាជួលផ្ទះ.docx [meaning z=0.98]]
+FAIL keyword  en_to_km   "staff salary list" -> []
+FAIL digup    en_to_km   "staff salary list" -> [employee-handbook.docx [meaning z=1.84]]
+FAIL rrf      en_to_km   "staff salary list" -> [employee-handbook.docx [meaning z=1.84], vendor-invoices-2025.xlsx [meaning z=1.36]]
+FAIL keyword  en_to_km   "clean water for villages" -> []
+FAIL digup    en_to_km   "clean water for villages" -> [road-maintenance-report.pdf [meaning z=1.95]]
+FAIL rrf      en_to_km   "clean water for villages" -> [road-maintenance-report.pdf [meaning z=1.95], របាយការណ៍ទឹកស្អាត.pdf [meaning z=1.43]]
+FAIL keyword  en_to_km   "child vaccination programme" -> []
+FAIL keyword  km_to_en   "ច្បាប់ឈប់សម្រាក" -> []
+FAIL keyword  km_to_en   "ការជួសជុលផ្លូវ" -> []
+FAIL digup    km_to_en   "ការជួសជុលផ្លូវ" -> [កិច្ចសន្យាជួលផ្ទះ.docx [meaning z=1.92], ផែនការសុខភាពសហគមន៍.txt [meaning z=1.60]]
+FAIL rrf      km_to_en   "ការជួសជុលផ្លូវ" -> [កិច្ចសន្យាជួលផ្ទះ.docx [meaning z=1.92], ផែនការសុខភាពសហគមន៍.txt [meaning z=1.60]]
+FAIL keyword  km_to_en   "សាលារៀនថ្មី" -> []
+FAIL digup    km_to_en   "សាលារៀនថ្មី" -> []
+FAIL rrf      km_to_en   "សាលារៀនថ្មី" -> []
+FAIL keyword  km_to_en   "គោលការណ៍ធ្វើដំណើរ" -> []
+FAIL digup    km_to_en   "គោលការណ៍ធ្វើដំណើរ" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=2.09]]
+FAIL rrf      km_to_en   "គោលការណ៍ធ្វើដំណើរ" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=2.09], ផែនការសុខភាពសហគមន៍.txt [meaning z=1.48]]
+FAIL digup    absent     "nuclear submarine launch codes" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=1.63]]
+FAIL rrf      absent     "nuclear submarine launch codes" -> [របាយការណ៍ទឹកស្អាត.pdf [meaning z=1.63], វិក្កយបត្រ-ខែមករា.txt [meaning z=1.21]]

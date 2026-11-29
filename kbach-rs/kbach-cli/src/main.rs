@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use kbach_core::embed::{default_model_path, Embedder};
+use kbach_core::embed::{model_spec, Embedder, DEFAULT_MODEL_ID};
 use kbach_core::eval;
 use kbach_core::index::Index;
 use kbach_core::search::{Opts, Rank, Searcher, DEFAULT_GATE};
@@ -19,9 +19,14 @@ struct Cli {
     /// Index database (default ~/.cache/kbach-rs/<hash-of-folder>/index.sqlite; base dir: KBACH_RS_CACHE)
     #[arg(long, global = true)]
     db: Option<PathBuf>,
-    /// Granite R2 ONNX model (or KBACH_MODEL)
+    /// ONNX model path (or KBACH_MODEL); use --model-id to select its contract
     #[arg(long, global = true)]
     model: Option<PathBuf>,
+    #[arg(long, global = true, default_value = DEFAULT_MODEL_ID)]
+    model_id: String,
+    /// Evaluation control: omit filenames from meaning documents.
+    #[arg(long, global = true)]
+    without_filename: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -113,8 +118,11 @@ enum Cmd {
     },
 }
 
-fn model_path(cli: &Cli) -> PathBuf {
-    cli.model.clone().unwrap_or_else(default_model_path)
+fn model_path(cli: &Cli) -> Result<PathBuf> {
+    Ok(match &cli.model {
+        Some(path) => path.clone(),
+        None => model_spec(&cli.model_id)?.default_path(),
+    })
 }
 
 fn open(cli: &Cli, folder: &Path) -> Result<Index> {
@@ -132,7 +140,12 @@ fn open_searcher(cli: &Cli, folder: &Path) -> Result<Searcher> {
             folder.display()
         );
     }
-    Searcher::open(idx, &model_path(cli))
+    Searcher::open_spec(
+        idx,
+        &model_path(cli)?,
+        model_spec(&cli.model_id)?,
+        !cli.without_filename,
+    )
 }
 
 fn print_report(idx: &Index) -> Result<()> {
@@ -239,6 +252,7 @@ fn print_hits(hits: &[kbach_core::search::Hit]) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    model_spec(&cli.model_id)?;
     match &cli.cmd {
         Cmd::Index {
             folder,
@@ -253,7 +267,12 @@ fn main() -> Result<()> {
             );
             if !no_embed {
                 let t0 = Instant::now();
-                match Embedder::load(&model_path(&cli)) {
+                match Embedder::load_spec(
+                    &model_path(&cli)?,
+                    false,
+                    model_spec(&cli.model_id)?,
+                    !cli.without_filename,
+                ) {
                     Ok(mut emb) => {
                         let load = t0.elapsed().as_secs_f64();
                         let es = idx.embed_pending(&mut emb, *all_vectors, |d, n| {

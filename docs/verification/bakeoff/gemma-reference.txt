@@ -1,0 +1,21 @@
+Loading weights:   0%|          | 0/1376 [00:00<?, ?it/s]Loading weights:   9%|▉         | 127/1376 [00:00<00:01, 1207.74it/s]Loading weights:  18%|█▊        | 248/1376 [00:00<00:01, 1076.13it/s]Loading weights:  26%|██▌       | 360/1376 [00:00<00:00, 1090.84it/s]Loading weights:  34%|███▍      | 470/1376 [00:00<00:00, 1059.95it/s]Loading weights:  42%|████▏     | 577/1376 [00:00<00:00, 1056.20it/s]Loading weights:  50%|████▉     | 685/1376 [00:00<00:00, 1016.12it/s]Loading weights:  57%|█████▋    | 787/1376 [00:01<00:01, 553.10it/s] Loading weights:  68%|██████▊   | 942/1376 [00:01<00:00, 737.41it/s]Loading weights:  76%|███████▌  | 1042/1376 [00:01<00:00, 749.97it/s]Loading weights:  82%|████████▏ | 1135/1376 [00:01<00:00, 719.84it/s]Loading weights:  89%|████████▊ | 1220/1376 [00:01<00:00, 652.19it/s]Loading weights:  94%|█████████▍| 1295/1376 [00:01<00:00, 610.34it/s]Loading weights:  99%|█████████▉| 1363/1376 [00:01<00:00, 544.26it/s]Loading weights: 100%|██████████| 1376/1376 [00:01<00:00, 715.48it/s]
+wrote /home/nang/Documents/personal/proj/kbach-search/docs/verification/bakeoff/gemma-ref-vectors.json: 7 vectors, dim 768
+    Finished `release` profile [optimized] target(s) in 0.25s
+     Running tests/ref_vectors.rs (target/release/build/kbach-core/0851f673573eabfa/out/ref_vectors-0851f673573eabfa)
+
+running 1 test
+Meaning device: Cpu; threads: 16; model: gemma
+
+thread 'onnx_matches_sentence_transformers' (361699) panicked at kbach-core/tests/ref_vectors.rs:24:35:
+called `Result::unwrap()` on an `Err` value: Invalid dimension #1; all dimensions must be >= 1 when creating a tensor from raw data
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test onnx_matches_sentence_transformers ... FAILED
+
+failures:
+
+failures:
+    onnx_matches_sentence_transformers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.67s
+
+error: test failed, to rerun pass `-p kbach-core --test ref_vectors`

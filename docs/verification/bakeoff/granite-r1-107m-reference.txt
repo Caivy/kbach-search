@@ -1,0 +1,40 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Traceback (most recent call last):
+  File "/home/nang/Documents/personal/proj/kbach-search/kbach-rs/scripts/make_ref_vectors.py", line 25, in <module>
+    model = SentenceTransformer(args.repo, device="cpu", model_kwargs={"torch_dtype": torch.float32})
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/util/decorators.py", line 46, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/sentence_transformer/model.py", line 207, in __init__
+    super().__init__(
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/base/model.py", line 290, in __init__
+    modules, self.module_kwargs = self._load_modules(
+                                  ^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/base/model.py", line 1253, in _load_modules
+    return self._load_config_modules(model_name_or_path, **load_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/base/model.py", line 1473, in _load_config_modules
+    module = module_class.load(
+             ^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/base/modules/transformer.py", line 2687, in load
+    return cls(model_name_or_path=model_name_or_path, **init_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/util/decorators.py", line 92, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/base/modules/transformer.py", line 899, in __init__
+    self.model = self._load_model(
+                 ^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/sentence_transformers/base/modules/transformer.py", line 2389, in _load_model
+    return model_cls.from_pretrained(model_name_or_path, config=config, **model_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/transformers/models/auto/auto_factory.py", line 406, in from_pretrained
+    return model_class.from_pretrained(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/transformers/modeling_utils.py", line 4331, in from_pretrained
+    checkpoint_files, sharded_metadata = _get_resolved_checkpoint_files(
+                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/nang/Documents/personal/proj/kbach-search/.venv/lib/python3.12/site-packages/transformers/modeling_utils.py", line 742, in _get_resolved_checkpoint_files
+    raise OSError(
+OSError: gety-ai/granite-embedding-107m-multilingual-onnx does not appear to have a file named pytorch_model.bin or model.safetensors.

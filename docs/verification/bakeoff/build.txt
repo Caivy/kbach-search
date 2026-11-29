@@ -1,0 +1,2 @@
+   Compiling kbach-cli v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-cli)
+    Finished `release` profile [optimized] target(s) in 7.68s
