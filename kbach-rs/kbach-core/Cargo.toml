@@ -1,0 +1,27 @@
+[package]
+name = "kbach-core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+directml = ["ort/directml"]
+
+[dependencies]
+anyhow = "1"
+calamine = { version = "0.38", default-features = false, features = ["dates"] }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+clap = { version = "4.6", features = ["derive"] }
+half = "2.7"
+quick-xml = "0.42"
+regex = "1.13"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+unicode-normalization = "0.1"
+walkdir = "2.5"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+ort = "=2.0.0-rc.12"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }

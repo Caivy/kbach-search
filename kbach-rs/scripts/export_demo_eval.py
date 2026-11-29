@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from kbach import demo  # noqa: E402
 
-out = Path(__file__).resolve().parents[1] / "eval" / "demo_eval.json"
+out = Path(__file__).resolve().parents[1] / "kbach-core" / "eval" / "demo_eval.json"
 out.write_text(json.dumps({
     "queries": [{"category": c, "query": q, "want": sorted(w)} for c, q, w in demo.Q],
     "extract_checks": [{"file": f, "needle": n, "loc": loc} for f, checks in demo.EXTRACT_CHECKS.items()

@@ -1,0 +1,16 @@
+[package]
+name = "kbach-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "kbach-rs"
+path = "src/main.rs"
+
+[dependencies]
+kbach-core = { path = "../kbach-core" }
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+serde_json = "1"
+unicode-width = "0.2"
