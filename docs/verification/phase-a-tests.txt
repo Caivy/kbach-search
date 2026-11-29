@@ -1,0 +1,42 @@
+    Blocking waiting for file lock on build directory
+   Compiling kbach-core v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-core)
+    Finished `release` profile [optimized] target(s) in 1m 00s
+     Running unittests src/main.rs (kbach-rs/target/release/build/kbach-cli/1e9057a2d5f0609a/out/kbach_rs-1e9057a2d5f0609a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (kbach-rs/target/release/build/kbach-core/24762fcbdee95f6b/out/kbach_core-24762fcbdee95f6b)
+
+running 5 tests
+test index::tests::span_locations ... ok
+test textnorm::tests::skip_rules ... ok
+test textnorm::tests::norm_matches_python ... ok
+test textnorm::tests::identifiers_and_queries ... ok
+test index::tests::chunks_repeat_head_and_respect_limit ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/ref_vectors.rs (kbach-rs/target/release/build/kbach-core/2f8f6c158da1249c/out/ref_vectors-2f8f6c158da1249c)
+
+running 1 test
+Meaning device: Cpu
+cos batched=1.00000 single=1.00000  house rental agreement
+cos batched=1.00000 single=1.00000  សន្យាជួល
+cos batched=1.00000 single=1.00000  ការអនុញ្ញាតឱ្យកាត់ប្រាក់ពីគណនី
+cos batched=1.00000 single=1.00000  INV-2025-0042
+cos batched=1.00000 single=1.00000  កិច្ចសន្យានេះធ្វើឡើងរវាងម្ចាស់ផ្ទះ និងអ្នកជួល សម្រាប់ផ្ទះមួយខ្នងស្ថិតនៅក្រុងសៀមរាប។ រយៈពេលជួលគឺ ១២ ខែ។
+cos batched=1.00000 single=1.00000  Business travel must be approved by a manager in advance. Economy class only.
+cos batched=1.00000 single=1.00000  Sysinternals Software License Terms. These license terms are an agreement between Sysinternals and you.
+worst cosine 1.00000
+test onnx_matches_sentence_transformers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.98s
+
+   Doc-tests kbach_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
