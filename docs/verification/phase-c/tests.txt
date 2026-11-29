@@ -1,0 +1,74 @@
+    Blocking waiting for file lock on build directory
+   Compiling kbach-search v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-search)
+warning: use of deprecated constant `_::WARNING`: 'slint!' has no '#[edition]', so the language behavior changes up to 1.19 don't apply: review them at https://slint.dev/releases/1.19.1/docs/slint/guide/language/concepts/editions/#behavior-changes, then add '#[edition = "1.19"]'
+  --> kbach-search/src/main.rs:17:5
+   |
+17 |     import "../fonts/Inter.ttf";
+   |     ^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+
+warning: `kbach-search` (bin "kbach-search" test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 55.39s
+     Running unittests src/main.rs (target/release/build/kbach-cli/1309b18005c05c63/out/kbach_rs-1309b18005c05c63)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/kbach-core/0ea5419c5b4b0680/out/kbach_core-0ea5419c5b4b0680)
+
+running 7 tests
+test textnorm::tests::skip_rules ... ok
+test embed::tests::candidates_keep_filenames_and_apply_their_own_prompts ... ok
+test index::tests::chunks_repeat_head_and_respect_limit ... ok
+test textnorm::tests::identifiers_and_queries ... ok
+test embed::tests::unknown_model_reports_an_error ... ok
+test textnorm::tests::norm_matches_python ... ok
+test index::tests::span_locations ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/locations.rs (target/release/build/kbach-core/f2c6db4d21cbd5a1/out/locations-f2c6db4d21cbd5a1)
+
+running 4 tests
+test cancelled_scan_preserves_existing_index ... ok
+test scanner_excludes_hidden_and_reuses_directories_but_detects_file_edits ... ok
+test volume_identity_survives_remount_and_disconnect ... ok
+test config_roundtrip_and_merged_ranking ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/ref_vectors.rs (target/release/build/kbach-core/4c5c76ce3a6fe132/out/ref_vectors-4c5c76ce3a6fe132)
+
+running 1 test
+test onnx_matches_sentence_transformers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+     Running unittests src/lib.rs (target/release/build/kbach-search/7039fb8658cd61a1/out/kbach_search-7039fb8658cd61a1)
+
+running 2 tests
+test tests::selection_survives_merge_and_stale_results_are_dropped ... ok
+test tests::summon_requires_release_and_no_intervening_key ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/release/build/kbach-search/5bc3d3447cc5f696/out/kbach_search-5bc3d3447cc5f696)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kbach_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kbach_search
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

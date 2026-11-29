@@ -1,0 +1,14 @@
+    Blocking waiting for file lock on build directory
+   Compiling windows v0.61.3
+   Compiling kbach-core v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-core)
+   Compiling kbach-search v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-search)
+warning: use of deprecated constant `_::WARNING`: 'slint!' has no '#[edition]', so the language behavior changes up to 1.19 don't apply: review them at https://slint.dev/releases/1.19.1/docs/slint/guide/language/concepts/editions/#behavior-changes, then add '#[edition = "1.19"]'
+  --> kbach-search/src/main.rs:17:5
+   |
+17 |     import "../fonts/Inter.ttf";
+   |     ^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+
+warning: `kbach-search` (bin "kbach-search") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 48.64s

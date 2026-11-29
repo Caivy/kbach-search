@@ -63,3 +63,11 @@ The model comparison runs when the downloaded model is present and requires cosi
 Phase A's 97m model missed the 19/25 bar. The subsequent model bakeoff selected
 R1 107m; R2 311m remains available for higher accuracy at substantially lower CPU
 throughput. No Phase B or C work is included. Windows DirectML remains unverified.
+
+Windows launcher preview: `cargo xwin build --release -p kbach-search --target
+x86_64-pc-windows-msvc`; from the repository root run
+`scripts/package-windows.sh` for the portable archive. Bundled Granite R1 model,
+DirectML-enabled ONNX Runtime and OFL fonts accompany the executable. Set
+`SLINT_BACKEND=winit-software` if the default renderer fails. See
+[Windows checks](../docs/windows-run-checklist.md) and
+[Phase C status](../docs/verification/phase-c.md) for verification and preview gaps.

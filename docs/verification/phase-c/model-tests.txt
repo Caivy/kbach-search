@@ -1,0 +1,52 @@
+    Blocking waiting for file lock on build directory
+   Compiling rustix v1.1.6
+   Compiling derive_more v2.1.1
+   Compiling kbach-core v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-core)
+   Compiling i-slint-common v1.19.1
+   Compiling i-slint-core v1.19.1
+   Compiling wayland-backend v0.3.17
+   Compiling polling v3.11.0
+   Compiling gethostname v1.1.0
+   Compiling x11rb v0.13.2
+   Compiling async-io v2.6.0
+   Compiling calloop v0.13.0
+   Compiling calloop v0.14.5
+   Compiling async-signal v0.2.14
+   Compiling async-net v2.0.0
+   Compiling async-process v2.5.0
+   Compiling wayland-client v0.31.15
+   Compiling wayland-csd-frame v0.3.0
+   Compiling zbus v5.19.0
+   Compiling arboard v3.7.0
+   Compiling wayland-protocols v0.32.13
+   Compiling wayland-cursor v0.31.14
+   Compiling calloop-wayland-source v0.3.0
+   Compiling calloop-wayland-source v0.4.1
+   Compiling softbuffer v0.4.8
+   Compiling i-slint-renderer-software v1.19.1
+   Compiling i-slint-renderer-femtovg v1.19.1
+   Compiling wayland-protocols-wlr v0.3.12
+   Compiling wayland-protocols-misc v0.3.12
+   Compiling wayland-protocols-experimental v20250721.0.1
+   Compiling wayland-protocols-plasma v0.3.12
+   Compiling ashpd v0.11.1
+   Compiling smithay-client-toolkit v0.19.2
+   Compiling smithay-client-toolkit v0.20.0
+   Compiling sctk-adwaita v0.10.1
+   Compiling smithay-clipboard v0.7.3
+   Compiling winit v0.30.13
+   Compiling rfd v0.15.4
+   Compiling glutin-winit v0.5.0
+   Compiling i-slint-backend-winit v1.19.1
+   Compiling i-slint-backend-selector v1.19.1
+   Compiling slint v1.19.1
+   Compiling kbach-search v0.1.0 (/home/nang/Documents/personal/proj/kbach-search/kbach-rs/kbach-search)
+    Finished `release` profile [optimized] target(s) in 46.33s
+     Running unittests src/lib.rs (target/release/build/kbach-search/316beed81f38029c/out/kbach_search-316beed81f38029c)
+
+running 2 tests
+test tests::selection_survives_merge_and_stale_results_are_dropped ... ok
+test tests::summon_requires_release_and_no_intervening_key ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
