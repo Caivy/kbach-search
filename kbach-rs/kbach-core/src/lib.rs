@@ -1,6 +1,11 @@
+pub mod config;
 pub mod embed;
 pub mod eval;
 pub mod extract;
 pub mod index;
+pub mod location;
+pub mod locations;
+pub mod names;
+pub mod scan;
 pub mod search;
 pub mod textnorm;

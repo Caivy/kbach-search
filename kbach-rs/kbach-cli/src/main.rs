@@ -58,6 +58,19 @@ impl SearchArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Measure parallel filename scan over one million Khmer/English filenames.
+    BenchNames,
+    /// Index all search locations from config.toml.
+    IndexLocations {
+        #[arg(long)]
+        no_embed: bool,
+    },
+    /// Search all connected search locations from config.toml.
+    SearchLocations {
+        query: String,
+        #[command(flatten)]
+        args: SearchArgs,
+    },
     /// Scan + extract changed files, then embed new passages
     Index {
         folder: PathBuf,
@@ -254,6 +267,67 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     model_spec(&cli.model_id)?;
     match &cli.cmd {
+        Cmd::BenchNames => {
+            let table = kbach_core::names::FilenameTable::new(
+                (0..1_000_000).map(|i| format!("របាយការណ៍ sales invoice project {i}.xlsx")),
+            );
+            for query in ["invoice", "របាយការណ៍", "999999", "absent"] {
+                let mut times = Vec::new();
+                for _ in 0..12 {
+                    let t = Instant::now();
+                    let hits = std::hint::black_box(table.search(query));
+                    times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    std::hint::black_box(hits);
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "{query}: median {:.2} ms, max {:.2} ms",
+                    times[6], times[11]
+                );
+            }
+        }
+        Cmd::IndexLocations { no_embed } => {
+            let config = kbach_core::config::Config::load(&kbach_core::config::Config::path())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| -> Result<()> {
+                scope.spawn(move || {
+                    for event in rx {
+                        eprintln!("{event:?}");
+                    }
+                });
+                let mut emb = if *no_embed {
+                    None
+                } else {
+                    Some(Embedder::load_spec(
+                        &model_path(&cli)?,
+                        config.force_cpu,
+                        model_spec(&cli.model_id)?,
+                        !cli.without_filename,
+                    )?)
+                };
+                kbach_core::locations::index(
+                    &config.locations,
+                    emb.as_mut(),
+                    &tx,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )?;
+                drop(tx);
+                Ok(())
+            })?;
+        }
+        Cmd::SearchLocations { query, args } => {
+            let config = kbach_core::config::Config::load(&kbach_core::config::Config::path())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&kbach_core::locations::search_with_cpu(
+                    &config.locations,
+                    &model_path(&cli)?,
+                    query,
+                    args.opts(),
+                    config.force_cpu
+                )?)?
+            );
+        }
         Cmd::Index {
             folder,
             no_embed,

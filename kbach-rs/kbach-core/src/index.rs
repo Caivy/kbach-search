@@ -21,13 +21,21 @@ pub const FIRST_PASS_VECTORS: usize = 40;
 const SCHEMA: i64 = 1;
 /// Bump when extraction or chunking output changes: every file is then re-read on the next scan
 /// (vectors of passages whose text did not change are reused).
-const EXTRACT_VERSION: &str = "4";
+const EXTRACT_VERSION: &str = "5";
 
 pub fn cache_base() -> PathBuf {
     std::env::var_os("KBACH_RS_CACHE")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/kbach-rs")
+            #[cfg(windows)]
+            {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                    .join("kbach-search")
+            }
+            #[cfg(not(windows))]
+            {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/kbach-rs")
+            }
         })
 }
 
@@ -217,6 +225,8 @@ pub struct ScanStats {
     /// extension -> count of files not indexed at all (images, executables, …)
     pub skipped: BTreeMap<String, usize>,
     pub seconds: f64,
+    pub directories_read: usize,
+    pub directories_reused: usize,
 }
 
 #[derive(Debug, Default)]
@@ -384,8 +394,54 @@ impl Index {
         Ok(reused)
     }
 
+    /// Persist all filenames before any extraction, retaining cached directory listings.
+    pub fn scan_names(
+        &mut self,
+        excluded: &[PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::scan::ScanReport> {
+        let mut cache: crate::scan::DirectoryCache = self
+            .meta("directories")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let report = cache.walk(&self.root, excluded, cancel)?;
+        let tx = self.conn.unchecked_transaction()?;
+        for path in &report.files {
+            anyhow::ensure!(
+                !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                "indexing cancelled"
+            );
+            let rel = path
+                .strip_prefix(&self.root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let md = path.metadata()?;
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            self.conn.execute("INSERT OR IGNORE INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status) VALUES(?1,?2,?3,'nameonly',?4,0,'','pending')", params![rel,norm(&name),norm(&stem),md.len() as i64])?;
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES('directories',?1)",
+            [serde_json::to_string(&cache)?],
+        )?;
+        tx.commit()?;
+        Ok(report)
+    }
+
     /// Walk the folder and (re)extract changed files. Idempotent: a second run with no changes is a no-op.
-    pub fn scan(&mut self, mut progress: impl FnMut(&str)) -> Result<ScanStats> {
+    pub fn scan(&mut self, progress: impl FnMut(&str)) -> Result<ScanStats> {
+        self.scan_with(
+            &crate::config::default_excluded(),
+            &std::sync::atomic::AtomicBool::new(false),
+            progress,
+        )
+    }
+    pub fn scan_with(
+        &mut self,
+        excluded: &[PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+        mut progress: impl FnMut(&str),
+    ) -> Result<ScanStats> {
         let t0 = Instant::now();
         let mut stats = ScanStats::default();
         let mut seen: Vec<String> = Vec::new();
@@ -410,38 +466,22 @@ impl Index {
             }
         }
         let force = self.meta("extract_version").as_deref() != Some(EXTRACT_VERSION);
-        let walker = walkdir::WalkDir::new(&self.root)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
+        let report = self.scan_names(excluded, cancel)?;
+        stats.directories_read = report.directories_read;
+        stats.directories_reused = report.directories_reused;
         let tx = self.conn.unchecked_transaction()?;
-        for entry in walker {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    progress(&format!("  unreadable path: {e}"));
-                    continue;
-                }
-            };
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
+        for path in &report.files {
+            anyhow::ensure!(
+                !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                "indexing cancelled"
+            );
             let rel = path
-                .strip_prefix(&self.root)
-                .unwrap()
+                .strip_prefix(&self.root)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let Some(kind) = extract::kind_of(path) else {
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .unwrap_or_else(|| "(none)".into());
-                *stats.skipped.entry(ext).or_default() += 1;
-                continue;
-            };
+            let kind = content_kind(path);
             seen.push(rel.clone());
-            let md = entry.metadata()?;
+            let md = path.metadata()?;
             let size = md.len() as i64;
             let mtime = md
                 .modified()?
@@ -450,12 +490,16 @@ impl Index {
                 .unwrap_or(0);
             let old = known.get(&rel).cloned();
             if let Some((_, s, m, _)) = old.as_ref().filter(|_| !force) {
-                if *s == size && *m == mtime {
+                if *s == size && *m == mtime && old.as_ref().is_some_and(|o| !o.3.is_empty()) {
                     stats.unchanged += 1;
                     continue;
                 }
             }
-            let sha = file_sha256(path)?;
+            let sha = if kind == Kind::NameOnly {
+                format!("name-{size}-{mtime}")
+            } else {
+                file_sha256(path)?
+            };
             if let Some((id, _, _, osha)) = old.as_ref().filter(|_| !force) {
                 if *osha == sha {
                     self.conn.execute(
@@ -472,12 +516,25 @@ impl Index {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let (status, error, warnings, passages) = match extract::extract(path, kind) {
+            let (status, error, warnings, passages) = match if kind == Kind::NameOnly {
+                Ok(extract::Extraction {
+                    sections: vec![],
+                    warnings: vec![],
+                })
+            } else {
+                extract::extract(path, kind)
+            } {
                 Ok(ex) => {
                     let ps = chunk(&ex.sections);
-                    let status = if ps.is_empty() { "no-text" } else { "ok" };
+                    let status = if kind == Kind::NameOnly {
+                        "name-only"
+                    } else if ps.is_empty() {
+                        "no-text"
+                    } else {
+                        "ok"
+                    };
                     let mut w = ex.warnings;
-                    if ps.is_empty() {
+                    if ps.is_empty() && kind != Kind::NameOnly {
                         w.push("no text extracted; searchable by filename only".into());
                     }
                     (status, None, w, ps)
@@ -503,7 +560,7 @@ impl Index {
                 }
                 None => {
                     self.conn.execute(
-                        "INSERT INTO files(path, name_norm, stem_norm, kind, size, mtime_ns, sha256, status, error, warnings)
+                        "INSERT OR REPLACE INTO files(path, name_norm, stem_norm, kind, size, mtime_ns, sha256, status, error, warnings)
                          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![rel, norm(&name), norm(&stem), kind_s, size, mtime, sha, status, error, warnings.join("\n")],
                     )?;
@@ -560,9 +617,16 @@ impl Index {
         &mut self,
         emb: &mut Embedder,
         all: bool,
-        mut progress: impl FnMut(usize, usize),
+        progress: impl FnMut(usize, usize),
     ) -> Result<EmbedStats> {
-        let t0 = Instant::now();
+        self.embed_pending_cancel(
+            emb,
+            all,
+            &std::sync::atomic::AtomicBool::new(false),
+            progress,
+        )
+    }
+    pub fn prepare_embedding(&self, emb: &Embedder) -> Result<()> {
         if self.meta("fingerprint").as_deref() != Some(emb.fingerprint.as_str()) {
             self.conn.execute(
                 "UPDATE passages SET embed='pending', vec=NULL WHERE embed='done'",
@@ -573,10 +637,21 @@ impl Index {
                 [&emb.fingerprint],
             )?;
         }
+        Ok(())
+    }
+    pub fn embed_pending_cancel(
+        &mut self,
+        emb: &mut Embedder,
+        all: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<EmbedStats> {
+        let t0 = Instant::now();
+        self.prepare_embedding(emb)?;
         let todo: Vec<(i64, i64, String)> = {
             let mut st = self.conn.prepare(
                 "SELECT p.id, p.ord, f.path, p.text FROM passages p JOIN files f ON f.id=p.file_id
-                 WHERE p.embed='pending' OR (?1 AND p.embed='deferred')",
+                 WHERE p.embed='pending' OR (?1 AND p.embed='deferred') ORDER BY f.mtime_ns DESC, p.ord",
             )?;
             let rows = st.query_map([all], |r| {
                 Ok((
@@ -607,10 +682,14 @@ impl Index {
         };
         // Every file's first passages go first (the folder becomes meaning-searchable early); within a
         // band, length-sorted batches waste less padding.
-        let mut order: Vec<usize> = (0..todo.len()).collect();
-        order.sort_by_key(|&i| ((todo[i].1 - 1) / 8, todo[i].2.len()));
+        let order: Vec<usize> = (0..todo.len()).collect();
+        // Preserve most recently modified file order from SQLite.
         let mut done = 0;
         for group in order.chunks(64) {
+            anyhow::ensure!(
+                !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                "indexing cancelled"
+            );
             let inputs: Vec<String> = group.iter().map(|&i| todo[i].2.clone()).collect();
             let vecs = emb.embed(&inputs)?;
             let tx = self.conn.unchecked_transaction()?;
@@ -684,4 +763,43 @@ mod tests {
         }
         assert_eq!(ps[0].loc.split('–').next().unwrap(), "sheet 'S' row 2");
     }
+}
+
+fn content_kind(path: &Path) -> Kind {
+    if path
+        .metadata()
+        .map(|m| m.len() > 20 * 1024 * 1024)
+        .unwrap_or(true)
+    {
+        return Kind::NameOnly;
+    }
+    #[cfg(windows)]
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        return Kind::NameOnly;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "xls" || ext == "xml" {
+        use std::io::Read;
+        let mut lead = [0u8; 512];
+        if let Ok(mut file) = std::fs::File::open(path) {
+            if let Ok(n) = file.read(&mut lead) {
+                let text = String::from_utf8_lossy(&lead[..n]);
+                if text.contains("urn:schemas-microsoft-com:office:spreadsheet") {
+                    return Kind::Sheet;
+                }
+            }
+        }
+        return Kind::NameOnly;
+    }
+    if ext == "xlsm" {
+        return Kind::NameOnly;
+    }
+    extract::kind_of(path).unwrap_or(Kind::NameOnly)
 }

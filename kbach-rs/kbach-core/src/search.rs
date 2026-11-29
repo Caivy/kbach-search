@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
+use rayon::prelude::*;
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -87,6 +88,7 @@ pub struct Searcher {
     /// Fingerprint of the model that produced the stored vectors (None before the first embed).
     index_fingerprint: Option<String>,
     embedder: Option<Embedder>,
+    force_cpu: bool,
     qcache: HashMap<String, Vec<f32>>,
     pub open_ms: f64,
     pub model_ms: f64,
@@ -97,6 +99,13 @@ fn fts_phrase(t: &str) -> String {
 }
 
 impl Searcher {
+    pub fn set_force_cpu(&mut self, force_cpu: bool) {
+        if self.force_cpu != force_cpu {
+            self.embedder = None;
+        }
+        self.force_cpu = force_cpu;
+    }
+
     pub fn open(idx: Index, model_path: &Path) -> Result<Searcher> {
         Self::open_spec(idx, model_path, model_spec(DEFAULT_MODEL_ID)?, true)
     }
@@ -160,6 +169,7 @@ impl Searcher {
             model_path: model_path.to_path_buf(),
             index_fingerprint,
             embedder: None,
+            force_cpu: false,
             qcache: HashMap::new(),
             open_ms: t0.elapsed().as_secs_f64() * 1e3,
             model_ms: 0.0,
@@ -182,8 +192,12 @@ impl Searcher {
     pub fn load_model(&mut self) -> Result<()> {
         if self.embedder.is_none() {
             let t0 = Instant::now();
-            let emb =
-                Embedder::load_spec(&self.model_path, false, self.spec, self.include_filename)?;
+            let emb = Embedder::load_spec(
+                &self.model_path,
+                self.force_cpu,
+                self.spec,
+                self.include_filename,
+            )?;
             if let Some(fp) = self.index_fingerprint.as_deref() {
                 anyhow::ensure!(
                     fp == emb.fingerprint,
@@ -273,7 +287,13 @@ impl Searcher {
         if qlen < 2 {
             return Ok(());
         }
-        for (fi, f) in self.files.iter().enumerate() {
+        let names: Vec<_> = self
+            .files
+            .par_iter()
+            .enumerate()
+            .filter(|(_, f)| f.name.contains(q) || f.stem == q)
+            .collect();
+        for (fi, f) in names {
             if f.name == q || f.stem == q {
                 Self::put(hits, fi, &f.path, 5, "exact filename", None, None);
             } else if f.name.starts_with(q) || f.stem.starts_with(q) {
