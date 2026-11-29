@@ -21,3 +21,18 @@ This is a preview. Record failures alongside `%LOCALAPPDATA%\kbach-search\logs\l
 17. On multiple monitors, summon from each monitor. Expect centering, rounded corners, shadow, and always-on-top behavior while shown.
 
 See `docs/verification/phase-c.md` for known gaps before treating an unchecked item as implemented.
+
+Phase C follow-up checks:
+
+- Normal startup must show the launcher; `kbach-search.exe --background` must
+  leave it hidden with a tray icon. The Run value must include `--background`.
+- Add/remove excluded-folder rows and confirm immediate list updates, then reindex.
+- Switch the GPU checkbox while a query is visible; the search worker must reload
+  for the new device without restarting the application.
+- Reindex twice quickly. Confirm cancellation/restart without two simultaneous
+  writers, document counts rather than passage counts, and refreshed results.
+- Confirm drive choices show the mount letter, volume label and total GB.
+- Compare accent filename/Text spans, extension tiles, shortcut alignment and
+  Meaning chips/underline with `docs/plan/launcher-mockup.html`.
+- Test automatic software retry on a machine where femtovg creation fails; inspect
+  launcher.log for both the failed startup and selected retry renderer.

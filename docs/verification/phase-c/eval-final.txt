@@ -1,0 +1,14 @@
+Meaning device: Cpu; threads: 16; model: granite-r1-107m
+gate z >= 1.5; top-1 correct / n (absent: correct = empty result). Python columns: README hybrid numbers.
+category      n  keyword    digup      rrfpy:lexical  py:gemma   py:dual
+exact         5      5/5      5/5      5/5       5/5       5/5       5/5
+prefix        3      3/3      3/3      3/3       3/3       3/3       3/3
+substring     2      2/2      2/2      2/2       2/2       2/2       2/2
+zwsp          1      1/1      1/1      1/1       1/1       1/1       1/1
+meaning_km    3      0/3      2/3      2/3       0/3       3/3       3/3
+en_to_km      4      0/4      4/4      4/4       0/4       4/4       3/4
+km_to_en      4      0/4      3/4      3/4       0/4       0/4       1/4
+absent        3      3/3      2/3      2/3       3/3       3/3       3/3
+TOTAL        25    14/25    22/25    22/25     14/25     21/25     21/25
+MRR (non-absent): keyword=0.500, digup=0.909, rrf=0.909
+meaning query latency (uncached embed, in-process): median 2.9 ms, max 2040.8 ms over 30 queries
