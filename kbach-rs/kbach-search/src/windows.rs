@@ -1,0 +1,183 @@
+//! Native summon hook and single-instance lifetime.
+use kbach_search::{KeyEvent, SummonDetector};
+use std::{
+    sync::{mpsc::Sender, Mutex, OnceLock},
+    time::Instant,
+};
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        System::Threading::*,
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+};
+static DETECTOR: OnceLock<Mutex<SummonDetector>> = OnceLock::new();
+static EVENTS: OnceLock<Sender<()>> = OnceLock::new();
+unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let ctrl = [
+            VK_CONTROL.0 as u32,
+            VK_LCONTROL.0 as u32,
+            VK_RCONTROL.0 as u32,
+        ]
+        .contains(&key.vkCode);
+        let event = if !ctrl {
+            KeyEvent::Other
+        } else if wparam.0 == WM_KEYUP as usize || wparam.0 == WM_SYSKEYUP as usize {
+            KeyEvent::CtrlUp
+        } else {
+            KeyEvent::CtrlDown
+        };
+        if let Some(d) = DETECTOR.get() {
+            if let Ok(mut d) = d.lock() {
+                if d.on_key(event, Instant::now()) {
+                    if let Some(tx) = EVENTS.get() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+pub fn start(tx: Sender<()>) -> anyhow::Result<HANDLE> {
+    let mutex = unsafe { CreateMutexW(None, false, w!("Local\\kbach-search-instance"))? };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if let Ok(window) = unsafe { FindWindowW(None, w!("kbach-search")) } {
+            unsafe {
+                let _ = ShowWindow(window, SW_SHOW);
+                let _ = SetForegroundWindow(window);
+            }
+        }
+        std::process::exit(0);
+    }
+    let _ = EVENTS.set(tx);
+    let _ = DETECTOR.set(Mutex::new(SummonDetector::default()));
+    std::thread::spawn(|| unsafe {
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0) {
+            Ok(hook) => {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            Err(e) => super::log(&format!("keyboard hook: {e}")),
+        }
+    });
+    Ok(mutex)
+}
+pub fn dark() -> bool {
+    use windows::Win32::System::Registry::*;
+    let mut value = 1u32;
+    let mut size = 4;
+    unsafe {
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        );
+    }
+    value == 0
+}
+
+pub fn tray() -> anyhow::Result<(tray_icon::TrayIcon, Vec<tray_icon::menu::MenuId>)> {
+    use tray_icon::{
+        menu::{Menu, MenuItem},
+        Icon, TrayIconBuilder,
+    };
+    let menu = Menu::new();
+    let mut ids = Vec::new();
+    for label in ["Open", "Settings", "Reindex", "Quit"] {
+        let item = MenuItem::new(label, true, None);
+        ids.push(item.id().clone());
+        menu.append(&item)?;
+    }
+    let mut pixels = vec![0u8; 32 * 32 * 4];
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[35, 71, 197, 255]);
+    }
+    let icon = Icon::from_rgba(pixels, 32, 32)?;
+    Ok((
+        TrayIconBuilder::new()
+            .with_tooltip("kbach-search")
+            .with_icon(icon)
+            .with_menu(Box::new(menu))
+            .build()?,
+        ids,
+    ))
+}
+pub fn autostart(enabled: bool) -> anyhow::Result<()> {
+    use windows::Win32::System::Registry::*;
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()?;
+        let result = if enabled {
+            let value: Vec<u16> = format!("\"{}\"", std::env::current_exe()?.display())
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let bytes = std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len() * 2);
+            RegSetValueExW(key, w!("kbach-search"), Some(0), REG_SZ, Some(bytes)).ok()
+        } else {
+            let result = RegDeleteValueW(key, w!("kbach-search"));
+            if result == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                result.ok()
+            }
+        };
+        let _ = RegCloseKey(key);
+        result?;
+    }
+    Ok(())
+}
+
+pub fn position() {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        if let Ok(window) = FindWindowW(None, w!("kbach-search")) {
+            let mut point = POINT::default();
+            let _ = GetCursorPos(&mut point);
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(window, &mut rect);
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                let area = info.rcWork;
+                let _ = SetWindowPos(
+                    window,
+                    Some(HWND_TOPMOST),
+                    area.left + (area.right - area.left - width) / 2,
+                    area.top + (area.bottom - area.top - height) / 2,
+                    width,
+                    height,
+                    SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(window);
+            }
+        }
+    }
+}
+pub fn focused() -> bool {
+    unsafe { FindWindowW(None, w!("kbach-search")).is_ok_and(|w| w == GetForegroundWindow()) }
+}

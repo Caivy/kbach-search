@@ -224,11 +224,13 @@ impl Embedder {
         #[cfg(all(windows, feature = "directml"))]
         {
             use ort::{ep, session::builder::GraphOptimizationLevel};
+            let (adapter_id, adapter_name) =
+                directml_adapter().unwrap_or((0, String::from("Unknown GPU")));
             let gpu = if force_cpu {
                 None
             } else {
                 let load_gpu = || -> Result<Session> {
-                    let builder = Session::builder()?
+                    let mut builder = Session::builder()?
                         .with_parallel_execution(false)
                         .map_err(|e| anyhow::anyhow!("{e}"))?
                         .with_memory_pattern(false)
@@ -236,7 +238,7 @@ impl Embedder {
                         .with_optimization_level(GraphOptimizationLevel::Level3)
                         .map_err(|e| anyhow::anyhow!("{e}"))?
                         .with_execution_providers([ep::DirectML::default()
-                            .with_device_id(0)
+                            .with_device_id(adapter_id)
                             .build()
                             .error_on_failure()])
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -246,7 +248,7 @@ impl Embedder {
             };
             session = if let Some(s) = gpu {
                 device = Device::DirectMl {
-                    adapter: "DirectML adapter 0".into(),
+                    adapter: adapter_name,
                 };
                 s
             } else {
@@ -409,4 +411,40 @@ mod tests {
     fn unknown_model_reports_an_error() {
         assert!(model_spec("missing").is_err());
     }
+}
+
+/// Select the largest dedicated-memory hardware adapter, retaining its DXGI index
+/// because DirectML's device_id uses EnumAdapters1 ordering.
+#[cfg(all(windows, feature = "directml"))]
+fn directml_adapter() -> Result<(i32, String)> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let mut candidates = Vec::new();
+    for index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        let desc = unsafe { adapter.GetDesc1()? };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let end = desc
+            .Description
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(desc.Description.len());
+        candidates.push((
+            desc.DedicatedVideoMemory,
+            index as i32,
+            String::from_utf16_lossy(&desc.Description[..end]),
+        ));
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, i, n)| (i, n))
+        .context("no hardware DXGI adapter")
 }
