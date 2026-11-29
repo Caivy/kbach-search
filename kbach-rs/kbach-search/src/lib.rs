@@ -310,3 +310,22 @@ fn highlighting_preserves_khmer_boundaries_and_escapes_markup() {
         "<font color=\"#2347c5\">ក</font>\\<"
     );
 }
+
+/// Normalize Windows verbatim paths for presentation only.
+pub fn display_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+#[test]
+fn display_paths_hide_verbatim_prefixes() {
+    assert_eq!(display_path(r"\\?\C:\Users\file.txt"), r"C:\Users\file.txt");
+    assert_eq!(
+        display_path(r"\\?\UNC\server\share\file"),
+        r"\\server\share\file"
+    );
+    assert_eq!(display_path("/tmp/file"), "/tmp/file");
+}

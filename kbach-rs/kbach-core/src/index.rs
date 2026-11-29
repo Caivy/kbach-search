@@ -415,7 +415,9 @@ impl Index {
                 .strip_prefix(&self.root)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let md = path.metadata()?;
+            let Ok(md) = path.metadata() else {
+                continue;
+            };
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             self.conn.execute("INSERT OR IGNORE INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status) VALUES(?1,?2,?3,'nameonly',?4,0,'','pending')", params![rel,norm(&name),norm(&stem),md.len() as i64])?;
@@ -442,6 +444,17 @@ impl Index {
         cancel: &std::sync::atomic::AtomicBool,
         mut progress: impl FnMut(&str),
     ) -> Result<ScanStats> {
+        let report = self.scan_names(excluded, cancel)?;
+        self.scan_report(report, cancel, &mut progress, |_| Ok(()))
+    }
+
+    pub fn scan_report(
+        &mut self,
+        report: crate::scan::ScanReport,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut progress: impl FnMut(&str),
+        mut batch_ready: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<ScanStats> {
         let t0 = Instant::now();
         let mut stats = ScanStats::default();
         let mut seen: Vec<String> = Vec::new();
@@ -466,11 +479,15 @@ impl Index {
             }
         }
         let force = self.meta("extract_version").as_deref() != Some(EXTRACT_VERSION);
-        let report = self.scan_names(excluded, cancel)?;
         stats.directories_read = report.directories_read;
         stats.directories_reused = report.directories_reused;
-        let tx = self.conn.unchecked_transaction()?;
-        for path in &report.files {
+        let mut tx = self.conn.unchecked_transaction()?;
+        for (visited, path) in report.files.iter().enumerate() {
+            if visited > 0 && visited % 64 == 0 {
+                tx.commit()?;
+                batch_ready(self)?;
+                tx = self.conn.unchecked_transaction()?;
+            }
             anyhow::ensure!(
                 !cancel.load(std::sync::atomic::Ordering::Relaxed),
                 "indexing cancelled"
@@ -481,10 +498,25 @@ impl Index {
                 .replace('\\', "/");
             let kind = content_kind(path);
             seen.push(rel.clone());
-            let md = path.metadata()?;
+            progress(&format!("  reading {rel}"));
+            let metadata = (|| -> Result<_> {
+                let md = path.metadata()?;
+                let modified = md.modified()?;
+                Ok((md, modified))
+            })();
+            let (md, modified) = match metadata {
+                Ok(value) => value,
+                Err(error) => {
+                    stats.errors += 1;
+                    self.conn.execute(
+                        "UPDATE files SET status='error', sha256='', error=?1 WHERE path=?2",
+                        params![format!("{error:#}"), rel],
+                    )?;
+                    continue;
+                }
+            };
             let size = md.len() as i64;
-            let mtime = md
-                .modified()?
+            let mtime = modified
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as i64)
                 .unwrap_or(0);
@@ -498,7 +530,17 @@ impl Index {
             let sha = if kind == Kind::NameOnly {
                 format!("name-{size}-{mtime}")
             } else {
-                file_sha256(path)?
+                match file_sha256(path) {
+                    Ok(sha) => sha,
+                    Err(error) => {
+                        stats.errors += 1;
+                        self.conn.execute(
+                            "UPDATE files SET status='error', sha256='', error=?1 WHERE path=?2",
+                            params![format!("{error:#}"), rel],
+                        )?;
+                        continue;
+                    }
+                }
             };
             if let Some((id, _, _, osha)) = old.as_ref().filter(|_| !force) {
                 if *osha == sha {
@@ -510,7 +552,6 @@ impl Index {
                     continue;
                 }
             }
-            progress(&format!("  reading {rel}"));
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             let stem = path
                 .file_stem()
@@ -607,6 +648,7 @@ impl Index {
             [EXTRACT_VERSION],
         )?;
         tx.commit()?;
+        batch_ready(self)?;
         stats.seconds = t0.elapsed().as_secs_f64();
         Ok(stats)
     }

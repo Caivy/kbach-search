@@ -189,15 +189,28 @@ fn run() -> anyhow::Result<()> {
         ui.invoke_theme(ui.get_dark());
     }
     #[cfg(windows)]
+    {
+        let weak = ui.as_weak();
+        ui.window().on_close_requested(move || {
+            if let Some(ui) = weak.upgrade() {
+                log("close: hiding to tray");
+                let _ = ui.hide();
+            }
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+    }
+    #[cfg(windows)]
     let _instance = {
         let summon = ui.as_weak();
         let instance = native::start(move || {
             let weak = summon.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    if ui.window().is_visible() {
+                    if ui.window().is_visible() && native::focused() {
+                        log("summon: hiding foreground launcher");
                         let _ = ui.hide();
                     } else {
+                        log("summon: showing launcher");
                         let _ = ui.show();
                         native::position();
                     }
@@ -549,7 +562,7 @@ fn run() -> anyhow::Result<()> {
                                 .map(|r| ResultRow {
                                     extension: extension(&r.name).into(),
                                     name: styled(&r.name, &r.name_spans, ui.get_dark()),
-                                    path: r.path.clone().into(),
+                                    path: kbach_search::display_path(&r.path).into(),
                                     source: r.source.clone().into(),
                                     passage: styled(&r.passage, &r.passage_spans, ui.get_dark()),
                                 })
@@ -663,7 +676,7 @@ fn run() -> anyhow::Result<()> {
                                 })
                                 .collect::<Vec<_>>(),
                         )));
-                    ui.set_has_locations(!c.locations.is_empty());
+                        ui.set_has_locations(!c.locations.is_empty());
                     }
                     if let Err(e) = c.save(&Config::path()) {
                         log(&format!("save: {e:#}"));
@@ -867,14 +880,24 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             .iter()
             .map(|l| l.id.clone())
             .collect::<Vec<_>>();
-        std::thread::spawn(move || {
+        let progress_thread = std::thread::spawn(move || {
             let mut stages = std::collections::BTreeMap::new();
             for id in ids {
                 stages.insert(id, kbach_core::scan::IndexStage::Idle);
             }
+            let mut last_update = std::time::Instant::now() - Duration::from_secs(1);
             for (id, stage) in rx {
                 stages.insert(id, stage);
                 let stage = kbach_search::aggregate_stage(stages.values());
+                if matches!(stage,
+                    kbach_core::scan::IndexStage::Extracting { done, total }
+                    | kbach_core::scan::IndexStage::Embedding { done, total }
+                    if done > 0 && done < total)
+                    && last_update.elapsed() < Duration::from_millis(100)
+                {
+                    continue;
+                }
+                last_update = std::time::Instant::now();
                 let text = match stage {
                     kbach_core::scan::IndexStage::Scanning { files_seen } => {
                         format!("Found {files_seen} files")
@@ -894,7 +917,15 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 });
             }
         });
-        let mut emb = embed::Embedder::load_with_cpu(&model_path(), config.force_cpu).ok();
+        let mut emb = match embed::Embedder::load_with_cpu(&model_path(), config.force_cpu) {
+            Ok(emb) => Some(emb),
+            Err(e) => {
+                log(&format!("meaning search unavailable: {e:#}"));
+                let label = format!("Meaning search unavailable: {e:#}");
+                let _ = weak.upgrade_in_event_loop(move |ui| ui.set_device(label.into()));
+                None
+            }
+        };
         if let Some(e) = &emb {
             let label = match &e.device {
                 embed::Device::Cpu => "Meaning search on CPU".to_string(),
@@ -906,6 +937,11 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             kbach_core::locations::index(&config.locations, emb.as_mut(), &events, &cancel)
         {
             log(&format!("index: {e:#}"));
+            drop(events);
+            // Queue the terminal status after the progress consumer has drained.
+            progress_thread.join().ok();
+            let message = format!("Indexing stopped: {e:#}");
+            let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
         }
     });
 }

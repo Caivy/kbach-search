@@ -134,3 +134,38 @@ fn cancelled_scan_preserves_existing_index() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn extraction_counts_unchanged_files_and_survives_disappearing_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "searchable alpha content")?;
+    std::fs::write(dir.path().join("b.txt"), "searchable beta content")?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    index.scan(|_| {})?;
+    let cancel = AtomicBool::new(false);
+    let report = index.scan_names(&[], &cancel)?;
+    std::fs::remove_file(dir.path().join("a.txt"))?;
+    let mut visited = 0;
+    let mut committed = false;
+    let stats = index.scan_report(
+        report,
+        &cancel,
+        |_| visited += 1,
+        |_| {
+            committed = true;
+            Ok(())
+        },
+    )?;
+    assert_eq!(visited, 2);
+    assert_eq!(stats.unchanged, 1);
+    assert_eq!(stats.errors, 1);
+    assert!(committed);
+    let status: String =
+        index
+            .conn
+            .query_row("SELECT status FROM files WHERE path='a.txt'", [], |r| {
+                r.get(0)
+            })?;
+    assert_eq!(status, "error");
+    Ok(())
+}

@@ -55,9 +55,16 @@ pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> 
     }
     let _ = EVENTS.set(Box::new(tx));
     let _ = DETECTOR.set(Mutex::new(SummonDetector::default()));
-    std::thread::spawn(|| unsafe {
-        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0) {
+    let (ready, installed) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || unsafe {
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None);
+        let hook = module.and_then(|module| {
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(module.into()), 0)
+        });
+        match hook {
             Ok(hook) => {
+                super::log("summon: keyboard hook installed");
+                let _ = ready.send(Ok(()));
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -65,9 +72,13 @@ pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> 
                 }
                 let _ = UnhookWindowsHookEx(hook);
             }
-            Err(e) => super::log(&format!("keyboard hook: {e}")),
+            Err(e) => {
+                super::log(&format!("keyboard hook: {e}"));
+                let _ = ready.send(Err(anyhow::anyhow!("keyboard hook: {e}")));
+            }
         }
     });
+    installed.recv()??;
     Ok(Instance(mutex))
 }
 pub fn dark() -> bool {
@@ -174,8 +185,25 @@ pub fn position() {
                     height,
                     SWP_SHOWWINDOW,
                 );
-                let _ = SetForegroundWindow(window);
+                let foreground = GetForegroundWindow();
+                let foreground_thread = GetWindowThreadProcessId(foreground, None);
+                let current_thread = GetCurrentThreadId();
+                let attached = foreground_thread != 0
+                    && foreground_thread != current_thread
+                    && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+                let _ = ShowWindow(window, SW_SHOW);
+                let _ = BringWindowToTop(window);
+                let activated = SetForegroundWindow(window).as_bool();
+                if attached {
+                    let _ = AttachThreadInput(current_thread, foreground_thread, false);
+                }
+                super::log(&format!(
+                    "summon: activation={activated}, foreground={}",
+                    GetForegroundWindow() == window
+                ));
             }
+        } else {
+            super::log("summon: native window not found");
         }
     }
 }

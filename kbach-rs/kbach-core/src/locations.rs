@@ -151,22 +151,30 @@ fn index_worker(
                 files_seen: report.files.len(),
             },
         ));
-        indexes.push((location, index));
+        indexes.push((location, index, Some(report)));
     }
-    for (location, index) in &mut indexes {
-        let total = index
-            .conn
-            .query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))?
-            as usize;
+    for (location, index, report) in &mut indexes {
+        let report = report.take().unwrap();
+        let total = report.files.len();
         let _ = events.send((
             location.id.clone(),
             IndexStage::Extracting { done: 0, total },
         ));
         let mut done = 0;
-        index.scan_with(&location.excluded, cancel, |_| {
-            done += 1;
-            let _ = events.send((location.id.clone(), IndexStage::Extracting { done, total }));
-        })?;
+        index.scan_report(
+            report,
+            cancel,
+            |_| {
+                done += 1;
+                let _ = events.send((location.id.clone(), IndexStage::Extracting { done, total }));
+            },
+            |index| {
+                if let Some(emb) = embedder.as_mut() {
+                    index.embed_pending_cancel(emb, false, cancel, |_, _| {})?;
+                }
+                Ok(())
+            },
+        )?;
         let _ = events.send((
             location.id.clone(),
             IndexStage::Extracting { done: total, total },
@@ -176,7 +184,7 @@ fn index_worker(
         lower_priority();
         let mut queue = Vec::new();
 
-        for (i, (_, index)) in indexes.iter().enumerate() {
+        for (i, (_, index, _)) in indexes.iter().enumerate() {
             index.prepare_embedding(emb)?;
             let mut stmt = index.conn.prepare("SELECT p.id,f.mtime_ns,p.ord,f.path,p.text FROM passages p JOIN files f ON f.id=p.file_id WHERE p.embed='pending'")?;
             let rows = stmt.query_map([], |r| {
@@ -211,7 +219,7 @@ fn index_worker(
                 "indexing cancelled"
             );
             let vectors = emb.embed(&batch.iter().map(|r| r.4.clone()).collect::<Vec<_>>())?;
-            for (i, (location, index)) in indexes.iter_mut().enumerate() {
+            for (i, (location, index, _)) in indexes.iter_mut().enumerate() {
                 let tx = index.conn.unchecked_transaction()?;
                 for (row, vector) in batch.iter().zip(&vectors).filter(|(row, _)| row.2 == i) {
                     index.conn.execute(
@@ -227,7 +235,7 @@ fn index_worker(
             }
         }
     }
-    for (location, _) in indexes {
+    for (location, _, _) in indexes {
         let _ = events.send((location.id.clone(), IndexStage::Ready));
     }
     Ok(())
