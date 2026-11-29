@@ -217,6 +217,9 @@ fn run() -> anyhow::Result<()> {
                 }
             });
         })?;
+        if !instance.1 {
+            ui.set_status("Keyboard shortcut unavailable; use the tray icon".into());
+        }
         let weak = ui.as_weak();
         let timer = Box::leak(Box::new(slint::Timer::default()));
         let had_focus = std::cell::Cell::new(false);
@@ -880,12 +883,13 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             .iter()
             .map(|l| l.id.clone())
             .collect::<Vec<_>>();
+        let progress_cancel = cancel.clone();
         let progress_thread = std::thread::spawn(move || {
             let mut stages = std::collections::BTreeMap::new();
             for id in ids {
                 stages.insert(id, kbach_core::scan::IndexStage::Idle);
             }
-            let mut last_update = std::time::Instant::now() - Duration::from_secs(1);
+            let mut last_update: Option<std::time::Instant> = None;
             for (id, stage) in rx {
                 stages.insert(id, stage);
                 let stage = kbach_search::aggregate_stage(stages.values());
@@ -893,11 +897,11 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                     kbach_core::scan::IndexStage::Extracting { done, total }
                     | kbach_core::scan::IndexStage::Embedding { done, total }
                     if done > 0 && done < total)
-                    && last_update.elapsed() < Duration::from_millis(100)
+                    && last_update.is_some_and(|last| last.elapsed() < Duration::from_millis(100))
                 {
                     continue;
                 }
-                last_update = std::time::Instant::now();
+                last_update = Some(std::time::Instant::now());
                 let text = match stage {
                     kbach_core::scan::IndexStage::Scanning { files_seen } => {
                         format!("Found {files_seen} files")
@@ -911,7 +915,11 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                     kbach_core::scan::IndexStage::Ready => "Ready".into(),
                     _ => "Idle".into(),
                 };
+                let cancel = progress_cancel.clone();
                 let _ = progress.upgrade_in_event_loop(move |ui| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     ui.set_status(text.into());
                     ui.invoke_search(ui.get_query());
                 });
@@ -922,7 +930,12 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             Err(e) => {
                 log(&format!("meaning search unavailable: {e:#}"));
                 let label = format!("Meaning search unavailable: {e:#}");
-                let _ = weak.upgrade_in_event_loop(move |ui| ui.set_device(label.into()));
+                let device_cancel = cancel.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if !device_cancel.load(Ordering::Relaxed) {
+                        ui.set_device(label.into());
+                    }
+                });
                 None
             }
         };
@@ -931,17 +944,29 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 embed::Device::Cpu => "Meaning search on CPU".to_string(),
                 embed::Device::DirectMl { adapter } => format!("Meaning search on {adapter}"),
             };
-            let _ = weak.upgrade_in_event_loop(move |ui| ui.set_device(label.into()));
+            let device_cancel = cancel.clone();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if !device_cancel.load(Ordering::Relaxed) {
+                    ui.set_device(label.into());
+                }
+            });
         }
         if let Err(e) =
             kbach_core::locations::index(&config.locations, emb.as_mut(), &events, &cancel)
         {
+            if e.is::<kbach_core::scan::Cancelled>() {
+                return;
+            }
             log(&format!("index: {e:#}"));
             drop(events);
             // Queue the terminal status after the progress consumer has drained.
             progress_thread.join().ok();
             let message = format!("Indexing stopped: {e:#}");
-            let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if !cancel.load(Ordering::Relaxed) {
+                    ui.set_status(message.into());
+                }
+            });
         }
     });
 }

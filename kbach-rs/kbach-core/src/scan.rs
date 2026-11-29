@@ -8,6 +8,21 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::UNIX_EPOCH,
 };
+/// Cooperative cancellation, distinct from an indexing failure.
+#[derive(Debug)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("indexing cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+pub fn check_cancel(cancel: &AtomicBool) -> anyhow::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled.into());
+    }
+    Ok(())
+}
 #[derive(Debug, Clone, Serialize)]
 pub enum IndexStage {
     Idle,
@@ -56,7 +71,7 @@ impl DirectoryCache {
         let mut frontier = vec![root.to_path_buf()];
         let mut next_cache = BTreeMap::new();
         while !frontier.is_empty() {
-            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "indexing cancelled");
+            check_cancel(cancel)?;
             let listings: Vec<_> = frontier
                 .par_iter()
                 .map(|dir| -> Result<_> {

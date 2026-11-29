@@ -170,7 +170,16 @@ fn index_worker(
             },
             |index| {
                 if let Some(emb) = embedder.as_mut() {
-                    index.embed_pending_cancel(emb, false, cancel, |_, _| {})?;
+                    lower_priority();
+                    if let Err(error) =
+                        index.embed_pending_cancel(emb, false, cancel, |done, total| {
+                            let _ = events
+                                .send((location.id.clone(), IndexStage::Embedding { done, total }));
+                        })
+                    {
+                        crate::scan::check_cancel(cancel)?;
+                        eprintln!("embedding: {error:#}");
+                    }
                 }
                 Ok(())
             },
@@ -179,61 +188,6 @@ fn index_worker(
             location.id.clone(),
             IndexStage::Extracting { done: total, total },
         ));
-    }
-    if let Some(emb) = embedder.as_mut() {
-        lower_priority();
-        let mut queue = Vec::new();
-
-        for (i, (_, index, _)) in indexes.iter().enumerate() {
-            index.prepare_embedding(emb)?;
-            let mut stmt = index.conn.prepare("SELECT p.id,f.mtime_ns,p.ord,f.path,p.text FROM passages p JOIN files f ON f.id=p.file_id WHERE p.embed='pending'")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
-            for row in rows {
-                let (pid, mtime, ord, path, text) = row?;
-                let name = Path::new(&path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&path);
-                queue.push((
-                    mtime,
-                    ord,
-                    i,
-                    pid,
-                    emb.spec
-                        .doc_prompt(name, &text, ord == 0, emb.include_filename),
-                ));
-            }
-        }
-        queue.sort_by_key(|(mtime, ord, i, pid, _)| (std::cmp::Reverse(*mtime), *ord, *i, *pid));
-        for batch in queue.chunks(64) {
-            anyhow::ensure!(
-                !cancel.load(std::sync::atomic::Ordering::Relaxed),
-                "indexing cancelled"
-            );
-            let vectors = emb.embed(&batch.iter().map(|r| r.4.clone()).collect::<Vec<_>>())?;
-            for (i, (location, index, _)) in indexes.iter_mut().enumerate() {
-                let tx = index.conn.unchecked_transaction()?;
-                for (row, vector) in batch.iter().zip(&vectors).filter(|(row, _)| row.2 == i) {
-                    index.conn.execute(
-                        "UPDATE passages SET embed='done',vec=?1 WHERE id=?2",
-                        rusqlite::params![crate::embed::to_f16_bytes(vector), row.3],
-                    )?;
-                }
-                tx.commit()?;
-                let (done, total) = index.conn.query_row(
-                    "SELECT count(CASE WHEN NOT EXISTS (SELECT 1 FROM passages pending WHERE pending.file_id=f.id AND pending.embed!='done') THEN 1 END),count(*) FROM files f WHERE EXISTS (SELECT 1 FROM passages p WHERE p.file_id=f.id)", [],
-                    |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)))?;
-                let _ = events.send((location.id.clone(), IndexStage::Embedding { done, total }));
-            }
-        }
     }
     for (location, _, _) in indexes {
         let _ = events.send((location.id.clone(), IndexStage::Ready));

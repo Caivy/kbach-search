@@ -78,8 +78,14 @@ pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> 
             }
         }
     });
-    installed.recv()??;
-    Ok(Instance(mutex))
+    let hook_available = match installed.recv() {
+        Ok(Ok(())) => true,
+        result => {
+            super::log(&format!("summon unavailable; use the tray: {result:?}"));
+            false
+        }
+    };
+    Ok(Instance(mutex, hook_available))
 }
 pub fn dark() -> bool {
     use windows::Win32::System::Registry::*;
@@ -229,7 +235,7 @@ pub fn volume_size(path: &std::path::Path) -> u64 {
     total
 }
 
-pub struct Instance(HANDLE);
+pub struct Instance(HANDLE, pub bool);
 impl Drop for Instance {
     fn drop(&mut self) {
         unsafe {

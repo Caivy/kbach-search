@@ -169,3 +169,99 @@ fn extraction_counts_unchanged_files_and_survives_disappearing_file() -> anyhow:
     assert_eq!(status, "error");
     Ok(())
 }
+
+#[test]
+fn new_file_metadata_failure_is_persisted() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    let report = kbach_core::scan::ScanReport {
+        files: vec![dir.path().join("vanished.txt")],
+        ..Default::default()
+    };
+    let stats = index.scan_report(report, &AtomicBool::new(false), |_| {}, |_| Ok(()))?;
+    assert_eq!(stats.errors, 1);
+    let (status, error): (String, String) = index.conn.query_row(
+        "SELECT status,error FROM files WHERE path='vanished.txt'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(status, "error");
+    assert!(!error.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancelled_extraction_keeps_committed_batches_and_does_not_prune() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("old.txt"), "existing searchable content")?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    index.scan(|_| {})?;
+    std::fs::remove_file(dir.path().join("old.txt"))?;
+    let files = (0..130)
+        .map(|i| {
+            let path = dir.path().join(format!("new{i}.txt"));
+            std::fs::write(&path, "new searchable content").unwrap();
+            path
+        })
+        .collect();
+    let cancel = AtomicBool::new(false);
+    let mut visited = 0;
+    let error = index
+        .scan_report(
+            kbach_core::scan::ScanReport {
+                files,
+                ..Default::default()
+            },
+            &cancel,
+            |_| {
+                visited += 1;
+                if visited == 65 {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert!(error.is::<kbach_core::scan::Cancelled>());
+    let count: i64 = index
+        .conn
+        .query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+    assert_eq!(count, 65); // Original file plus one complete batch; unfinished work rolled back.
+    let old: i64 =
+        index
+            .conn
+            .query_row("SELECT count(*) FROM files WHERE path='old.txt'", [], |r| {
+                r.get(0)
+            })?;
+    assert_eq!(old, 1);
+    Ok(())
+}
+
+#[test]
+fn parallel_batch_matches_single_file_scans() -> anyhow::Result<()> {
+    let parallel_dir = tempfile::tempdir()?;
+    let sequential_dir = tempfile::tempdir()?;
+    let mut parallel = Index::open(
+        parallel_dir.path(),
+        Some(&parallel_dir.path().join(".index.sqlite")),
+    )?;
+    let mut sequential = Index::open(
+        sequential_dir.path(),
+        Some(&sequential_dir.path().join(".index.sqlite")),
+    )?;
+    for i in 0..70 {
+        let name = format!("file{i}.txt");
+        let text = format!("document {i} with searchable unique content");
+        std::fs::write(parallel_dir.path().join(&name), &text)?;
+        std::fs::write(sequential_dir.path().join(&name), &text)?;
+        sequential.scan(|_| {})?;
+    }
+    parallel.scan(|_| {})?;
+    fn contents(index: &Index) -> anyhow::Result<Vec<(String, String, String)>> {
+        let mut stmt = index.conn.prepare("SELECT f.path,f.sha256,p.text FROM files f JOIN passages p ON p.file_id=f.id ORDER BY f.path,p.ord")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    assert_eq!(contents(&parallel)?, contents(&sequential)?);
+    Ok(())
+}

@@ -18,6 +18,7 @@ pub const CHUNK_CHARS: usize = 1800;
 /// DigUp-style first pass: at most this many vectors per file; later passages wait as `deferred`
 /// (keyword-searchable) until `index --all-vectors`.
 pub const FIRST_PASS_VECTORS: usize = 40;
+const EXTRACTION_BATCH_SIZE: usize = 64;
 const SCHEMA: i64 = 1;
 /// Bump when extraction or chunking output changes: every file is then re-read on the next scan
 /// (vectors of passages whose text did not change are reused).
@@ -407,10 +408,7 @@ impl Index {
         let report = cache.walk(&self.root, excluded, cancel)?;
         let tx = self.conn.unchecked_transaction()?;
         for path in &report.files {
-            anyhow::ensure!(
-                !cancel.load(std::sync::atomic::Ordering::Relaxed),
-                "indexing cancelled"
-            );
+            crate::scan::check_cancel(cancel)?;
             let rel = path
                 .strip_prefix(&self.root)?
                 .to_string_lossy()
@@ -482,155 +480,173 @@ impl Index {
         stats.directories_read = report.directories_read;
         stats.directories_reused = report.directories_reused;
         let mut tx = self.conn.unchecked_transaction()?;
-        for (visited, path) in report.files.iter().enumerate() {
-            if visited > 0 && visited % 64 == 0 {
-                tx.commit()?;
-                batch_ready(self)?;
-                tx = self.conn.unchecked_transaction()?;
-            }
-            anyhow::ensure!(
-                !cancel.load(std::sync::atomic::Ordering::Relaxed),
-                "indexing cancelled"
-            );
-            let rel = path
-                .strip_prefix(&self.root)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let kind = content_kind(path);
-            seen.push(rel.clone());
-            progress(&format!("  reading {rel}"));
-            let metadata = (|| -> Result<_> {
-                let md = path.metadata()?;
-                let modified = md.modified()?;
-                Ok((md, modified))
-            })();
-            let (md, modified) = match metadata {
-                Ok(value) => value,
-                Err(error) => {
-                    stats.errors += 1;
-                    self.conn.execute(
-                        "UPDATE files SET status='error', sha256='', error=?1 WHERE path=?2",
-                        params![format!("{error:#}"), rel],
-                    )?;
-                    continue;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().saturating_sub(1).max(1)),
+            )
+            .build()?;
+        for paths in report.files.chunks(EXTRACTION_BATCH_SIZE) {
+            crate::scan::check_cancel(cancel)?;
+            let (send, receive) = std::sync::mpsc::channel();
+            // A batch bounds extracted text in memory. Only this thread touches SQLite.
+            pool.scope(|scope| {
+                for path in paths {
+                    let send = send.clone();
+                    let known = &known;
+                    let root = &self.root;
+                    scope.spawn(move |_| {
+                        let result = (|| -> Result<_> {
+                            crate::scan::check_cancel(cancel)?;
+                            let md = path.metadata()?;
+                            let mtime = md
+                                .modified()?
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as i64)
+                                .unwrap_or(0);
+                            let size = md.len() as i64;
+                            let rel = path
+                                .strip_prefix(root)?
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            let old = known.get(&rel).filter(|_| !force);
+                            if old.is_some_and(|o| o.1 == size && o.2 == mtime && !o.3.is_empty()) {
+                                return Ok((size, mtime, None, None));
+                            }
+                            let kind = content_kind(path);
+                            let sha = if kind == Kind::NameOnly {
+                                format!("name-{size}-{mtime}")
+                            } else {
+                                file_sha256(path)?
+                            };
+                            let extraction = if old.is_some_and(|o| o.3 == sha) {
+                                None
+                            } else if kind == Kind::NameOnly {
+                                Some(Ok(extract::Extraction {
+                                    sections: vec![],
+                                    warnings: vec![],
+                                }))
+                            } else {
+                                Some(extract::extract(path, kind))
+                            };
+                            Ok((size, mtime, Some(sha), extraction))
+                        })();
+                        let _ = send.send((path, result));
+                    });
                 }
-            };
-            let size = md.len() as i64;
-            let mtime = modified
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            let old = known.get(&rel).cloned();
-            if let Some((_, s, m, _)) = old.as_ref().filter(|_| !force) {
-                if *s == size && *m == mtime && old.as_ref().is_some_and(|o| !o.3.is_empty()) {
-                    stats.unchanged += 1;
-                    continue;
-                }
-            }
-            let sha = if kind == Kind::NameOnly {
-                format!("name-{size}-{mtime}")
-            } else {
-                match file_sha256(path) {
-                    Ok(sha) => sha,
+            });
+            drop(send);
+            for (path, prepared) in receive {
+                crate::scan::check_cancel(cancel)?;
+                let rel = path
+                    .strip_prefix(&self.root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let kind = content_kind(path);
+                seen.push(rel.clone());
+                progress(&format!("  reading {rel}"));
+                let (size, mtime, sha, extraction) = match prepared {
+                    Ok(value) => value,
                     Err(error) => {
                         stats.errors += 1;
+                        self.record_file_error(&rel, &error)?;
+                        continue;
+                    }
+                };
+                let old = known.get(&rel).cloned();
+                let Some(sha) = sha else {
+                    stats.unchanged += 1;
+                    continue;
+                };
+                if let Some((id, _, _, osha)) = old.as_ref().filter(|_| !force) {
+                    if *osha == sha {
                         self.conn.execute(
-                            "UPDATE files SET status='error', sha256='', error=?1 WHERE path=?2",
-                            params![format!("{error:#}"), rel],
+                            "UPDATE files SET size=?1, mtime_ns=?2 WHERE id=?3",
+                            params![size, mtime, id],
                         )?;
+                        stats.unchanged += 1;
                         continue;
                     }
                 }
-            };
-            if let Some((id, _, _, osha)) = old.as_ref().filter(|_| !force) {
-                if *osha == sha {
-                    self.conn.execute(
-                        "UPDATE files SET size=?1, mtime_ns=?2 WHERE id=?3",
-                        params![size, mtime, id],
-                    )?;
-                    stats.unchanged += 1;
-                    continue;
-                }
-            }
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let (status, error, warnings, passages) = match if kind == Kind::NameOnly {
-                Ok(extract::Extraction {
-                    sections: vec![],
-                    warnings: vec![],
-                })
-            } else {
-                extract::extract(path, kind)
-            } {
-                Ok(ex) => {
-                    let ps = chunk(&ex.sections);
-                    let status = if kind == Kind::NameOnly {
-                        "name-only"
-                    } else if ps.is_empty() {
-                        "no-text"
-                    } else {
-                        "ok"
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let (status, error, warnings, passages) =
+                    match extraction.expect("changed files have extraction results") {
+                        Ok(ex) => {
+                            let ps = chunk(&ex.sections);
+                            let status = if kind == Kind::NameOnly {
+                                "name-only"
+                            } else if ps.is_empty() {
+                                "no-text"
+                            } else {
+                                "ok"
+                            };
+                            let mut w = ex.warnings;
+                            if ps.is_empty() && kind != Kind::NameOnly {
+                                w.push("no text extracted; searchable by filename only".into());
+                            }
+                            (status, None, w, ps)
+                        }
+                        Err(e) if kind == Kind::NameOnly => {
+                            ("name-only", Some(e.to_string()), vec![], vec![])
+                        }
+                        Err(e) => {
+                            stats.errors += 1;
+                            ("error", Some(format!("{e:#}")), vec![], vec![])
+                        }
                     };
-                    let mut w = ex.warnings;
-                    if ps.is_empty() && kind != Kind::NameOnly {
-                        w.push("no text extracted; searchable by filename only".into());
-                    }
-                    (status, None, w, ps)
-                }
-                Err(e) if kind == Kind::NameOnly => {
-                    ("name-only", Some(e.to_string()), vec![], vec![])
-                }
-                Err(e) => {
-                    stats.errors += 1;
-                    ("error", Some(format!("{e:#}")), vec![], vec![])
-                }
-            };
-            let kind_s = format!("{kind:?}").to_lowercase();
-            let (file_id, reuse) = match &old {
-                Some((id, ..)) => {
-                    let reuse = self.delete_passages(*id)?;
-                    self.conn.execute(
+                let kind_s = format!("{kind:?}").to_lowercase();
+                let (file_id, reuse) = match &old {
+                    Some((id, ..)) => {
+                        let reuse = self.delete_passages(*id)?;
+                        self.conn.execute(
                         "UPDATE files SET size=?1, mtime_ns=?2, sha256=?3, status=?4, error=?5, warnings=?6, kind=?7 WHERE id=?8",
                         params![size, mtime, sha, status, error, warnings.join("\n"), kind_s, id],
                     )?;
-                    stats.changed += 1;
-                    (*id, reuse)
-                }
-                None => {
-                    self.conn.execute(
+                        stats.changed += 1;
+                        (*id, reuse)
+                    }
+                    None => {
+                        self.conn.execute(
                         "INSERT OR REPLACE INTO files(path, name_norm, stem_norm, kind, size, mtime_ns, sha256, status, error, warnings)
                          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![rel, norm(&name), norm(&stem), kind_s, size, mtime, sha, status, error, warnings.join("\n")],
                     )?;
-                    stats.new += 1;
-                    (self.conn.last_insert_rowid(), HashMap::new())
-                }
-            };
-            let title = title_of(&rel);
-            let fname = Passage {
-                loc: "filename".into(),
-                text: rel.clone(),
-                unit_locs: vec!["filename".into()],
-            };
-            self.insert_passage(file_id, 0, &fname, EmbedState::Filename, &title, &reuse)?;
-            let mut budget = FIRST_PASS_VECTORS;
-            for (i, p) in passages.iter().enumerate() {
-                let mut state = embed_state_for(&p.text);
-                if state == EmbedState::Pending {
-                    if budget == 0 {
-                        state = EmbedState::Deferred;
-                    } else {
-                        budget -= 1;
+                        stats.new += 1;
+                        (self.conn.last_insert_rowid(), HashMap::new())
                     }
+                };
+                let title = title_of(&rel);
+                let fname = Passage {
+                    loc: "filename".into(),
+                    text: rel.clone(),
+                    unit_locs: vec!["filename".into()],
+                };
+                self.insert_passage(file_id, 0, &fname, EmbedState::Filename, &title, &reuse)?;
+                let mut budget = FIRST_PASS_VECTORS;
+                for (i, p) in passages.iter().enumerate() {
+                    let mut state = embed_state_for(&p.text);
+                    if state == EmbedState::Pending {
+                        if budget == 0 {
+                            state = EmbedState::Deferred;
+                        } else {
+                            budget -= 1;
+                        }
+                    }
+                    stats.vectors_reused +=
+                        self.insert_passage(file_id, i + 1, p, state, &title, &reuse)? as usize;
+                    stats.passages_added += 1;
                 }
-                stats.vectors_reused +=
-                    self.insert_passage(file_id, i + 1, p, state, &title, &reuse)? as usize;
-                stats.passages_added += 1;
             }
+            crate::scan::check_cancel(cancel)?;
+            tx.commit()?;
+            batch_ready(self)?;
+            tx = self.conn.unchecked_transaction()?;
         }
+        crate::scan::check_cancel(cancel)?;
         let seen_set: std::collections::HashSet<&String> = seen.iter().collect();
         for (rel, (id, ..)) in &known {
             if !seen_set.contains(rel) {
@@ -651,6 +667,16 @@ impl Index {
         batch_ready(self)?;
         stats.seconds = t0.elapsed().as_secs_f64();
         Ok(stats)
+    }
+
+    fn record_file_error(&self, rel: &str, error: &anyhow::Error) -> Result<()> {
+        eprintln!("index {rel}: {error:#}");
+        let path = Path::new(rel);
+        self.conn.execute(
+            "INSERT INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status,error) VALUES(?1,?2,?3,'nameonly',0,0,'','error',?4) ON CONFLICT(path) DO UPDATE SET status='error',sha256='',error=excluded.error",
+            params![rel, norm(&path.file_name().unwrap_or_default().to_string_lossy()), norm(&path.file_stem().unwrap_or_default().to_string_lossy()), format!("{error:#}")],
+        )?;
+        Ok(())
     }
 
     /// Embed every pending passage (and deferred ones with `all`). Vectors from another model
@@ -728,10 +754,7 @@ impl Index {
         // Preserve most recently modified file order from SQLite.
         let mut done = 0;
         for group in order.chunks(64) {
-            anyhow::ensure!(
-                !cancel.load(std::sync::atomic::Ordering::Relaxed),
-                "indexing cancelled"
-            );
+            crate::scan::check_cancel(cancel)?;
             let inputs: Vec<String> = group.iter().map(|&i| todo[i].2.clone()).collect();
             let vecs = emb.embed(&inputs)?;
             let tx = self.conn.unchecked_transaction()?;
