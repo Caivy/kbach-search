@@ -1,7 +1,7 @@
 //! Native summon hook and single-instance lifetime.
 use kbach_search::{KeyEvent, SummonDetector};
 use std::{
-    sync::{mpsc::Sender, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     time::Instant,
 };
 use windows::{
@@ -13,7 +13,7 @@ use windows::{
     },
 };
 static DETECTOR: OnceLock<Mutex<SummonDetector>> = OnceLock::new();
-static EVENTS: OnceLock<Sender<()>> = OnceLock::new();
+static EVENTS: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -34,7 +34,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             if let Ok(mut d) = d.lock() {
                 if d.on_key(event, Instant::now()) {
                     if let Some(tx) = EVENTS.get() {
-                        let _ = tx.send(());
+                        tx();
                     }
                 }
             }
@@ -42,7 +42,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
-pub fn start(tx: Sender<()>) -> anyhow::Result<HANDLE> {
+pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> {
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\kbach-search-instance"))? };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if let Ok(window) = unsafe { FindWindowW(None, w!("kbach-search")) } {
@@ -53,7 +53,7 @@ pub fn start(tx: Sender<()>) -> anyhow::Result<HANDLE> {
         }
         std::process::exit(0);
     }
-    let _ = EVENTS.set(tx);
+    let _ = EVENTS.set(Box::new(tx));
     let _ = DETECTOR.set(Mutex::new(SummonDetector::default()));
     std::thread::spawn(|| unsafe {
         match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0) {
@@ -68,7 +68,7 @@ pub fn start(tx: Sender<()>) -> anyhow::Result<HANDLE> {
             Err(e) => super::log(&format!("keyboard hook: {e}")),
         }
     });
-    Ok(mutex)
+    Ok(Instance(mutex))
 }
 pub fn dark() -> bool {
     use windows::Win32::System::Registry::*;
@@ -127,10 +127,11 @@ pub fn autostart(enabled: bool) -> anyhow::Result<()> {
         )
         .ok()?;
         let result = if enabled {
-            let value: Vec<u16> = format!("\"{}\"", std::env::current_exe()?.display())
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
+            let value: Vec<u16> =
+                format!("\"{}\" --background", std::env::current_exe()?.display())
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
             let bytes = std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len() * 2);
             RegSetValueExW(key, w!("kbach-search"), Some(0), REG_SZ, Some(bytes)).ok()
         } else {
@@ -180,4 +181,31 @@ pub fn position() {
 }
 pub fn focused() -> bool {
     unsafe { FindWindowW(None, w!("kbach-search")).is_ok_and(|w| w == GetForegroundWindow()) }
+}
+
+pub fn volume_size(path: &std::path::Path) -> u64 {
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut total = 0;
+    unsafe {
+        let _ = windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            Some(&mut total),
+            None,
+        );
+    }
+    total
+}
+
+pub struct Instance(HANDLE);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
 }

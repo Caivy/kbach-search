@@ -16,17 +16,22 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 slint::slint! {
     import "../fonts/Inter.ttf";
     import "../fonts/NotoSansKhmer.ttf";
-    import { LineEdit, Button, ScrollView, CheckBox } from "std-widgets.slint";
+    import { LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
     export struct LocationChoice { label: string, checked: bool }
-    export struct ResultRow { name: string, path: string, source: string, passage: string }
+    export struct ResultRow { name: styled-text, path: string, source: string, passage: styled-text, extension: string }
     export component Launcher inherits Window {
         title: "kbach-search"; width: 640px; height: 420px; no-frame: true;
         in property <bool> dark: false;
+        callback theme(bool);
+        theme(dark) => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+        init => { Palette.color-scheme = ColorScheme.light; }
         property <color> surface: dark ? #1f2229 : #fcfcfd;
         property <color> rule: dark ? #30353f : #e4e7ec;
         property <color> ink: dark ? #e7e9ec : #1a1d23;
         property <color> sub: dark ? #9aa1ac : #6b7280;
-        background: surface; default-font-family: "Inter";
+        background: transparent; default-font-family: root.latin-font;
+        in property <string> latin-font: "Inter";
+        in property <string> installed-font: "Noto Sans Khmer";
         in property <[ResultRow]> rows;
         in property <int> selected: 0;
         in-out property <bool> settings: false;
@@ -34,6 +39,10 @@ slint::slint! {
         in-out property <bool> gpu: true;
         in-out property <bool> autostart: false;
         in-out property <string> exclusions;
+        in property <[string]> excluded-folders;
+        callback edit-excluded(int, string);
+        callback remove-excluded(int);
+        callback add-excluded();
         callback choose-location(int, bool);
         callback save-settings(bool, bool, string);
         callback reindex();
@@ -44,6 +53,7 @@ slint::slint! {
         callback action(string);
         forward-focus: keys;
         callback search(string); callback add-folder(); callback open(int);
+        Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius:14px; clip:true; background:root.surface; border-width:1px; border-color:root.rule; drop-shadow-blur:12px; drop-shadow-offset-y:4px; drop-shadow-color:#14203c40;
         keys := FocusScope { key-pressed(event) => {
             if event.text == Key.Escape {root.action("hide");return accept;}
             if event.text == Key.UpArrow {root.action("up");return accept;}
@@ -54,8 +64,9 @@ slint::slint! {
         }
         VerticalLayout { spacing: 0px;
             Rectangle { height: 73px; border-width: 1px; border-color: root.rule;
+                if root.query == "": Text {x:22px;y:20px;text:"Search your files";font-size:23px;color:root.dark ? #6a717c : #a3a9b3;}
                 HorizontalLayout { padding-left:22px; padding-right:22px;
-                    TextInput { text <=> root.query; color:root.ink; font-size:23px; edited => { root.search(self.text); } }
+                    TextInput { text <=> root.query; font-family:root.installed-font; vertical-alignment:center; color:root.ink; font-size:23px; edited => { root.search(self.text); } }
                 }
             }
             if root.settings: ScrollView { VerticalLayout { padding:22px; spacing:12px;
@@ -63,9 +74,13 @@ slint::slint! {
                 for location[i] in root.locations: CheckBox {text:location.label;checked:location.checked;toggled => {root.choose-location(i,self.checked);} }
                 Button {text:"Add a folder";clicked => {root.add-folder();}}
                 Text {text:"Excluded folders (one per line)";font-size:14px;}
-                LineEdit {text <=> root.exclusions;}
-                CheckBox {text:"Use GPU for meaning search";checked <=> root.gpu;}
-                CheckBox {text:"Start with Windows";checked <=> root.autostart;}
+                for folder[i] in root.excluded-folders: HorizontalLayout {
+                    LineEdit {text:folder;edited => {root.edit-excluded(i,self.text);} }
+                    Button {text:"Remove";clicked => {root.remove-excluded(i);} }
+                }
+                Button {text:"Add excluded folder";clicked => {root.add-excluded();}}
+                CheckBox {text:"Use GPU for meaning search";checked <=> root.gpu;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.search(root.query);}}
+                CheckBox {text:"Start with Windows";checked <=> root.autostart;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);}}
                 Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.reindex();}}
                 Button {text:"Back to search";clicked => {root.settings=false;}}
             } }
@@ -74,39 +89,114 @@ slint::slint! {
                     VerticalLayout { padding:22px; spacing:10px;
                         Text { text:"No folders to search yet"; font-size:16px; font-weight:600; color:root.ink; }
                         Text { text:"Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English."; wrap:word-wrap; font-size:14px; color:root.sub; }
-                        Button { text:"Add a folder    Ctrl+O"; clicked => { root.add-folder(); } }
+                        Rectangle {width:190px;height:36px;horizontal-stretch:0;border-radius:7px;background:root.dark ? #93a9ff : #2347c5;
+                            Text {text:"Add a folder    Ctrl+O";font-size:14px;color:root.surface;horizontal-alignment:center;vertical-alignment:center;}
+                            TouchArea {clicked => {root.add-folder();}}
+                        }
                     }
                 }
                 for row[i] in root.rows: Rectangle { height: row.source == "" ? 65px : 95px;
                     background: i == root.selected ? (root.dark ? #2a2f39 : #edf0f6) : root.surface;
                     HorizontalLayout { padding-top:10px; padding-bottom:10px; padding-left:22px; padding-right:22px; spacing:14px;
-                        Rectangle { width:30px; height:34px; border-radius:5px; background:#f1f3f6; border-width:1px; border-color:root.rule; Text {text:"FILE"; font-size:8px; color:#2347c5; horizontal-alignment:center;vertical-alignment:center;} }
-                        VerticalLayout { spacing:3px;
-                            Text {text:row.name; font-size:15.5px; font-weight:500; color:root.ink; overflow:elide;}
+                        Rectangle { width:30px; height:34px; border-radius:5px; background:root.dark ? #2a2e36 : #f1f3f6; border-width:1px; border-color:root.rule; Rectangle {x:6px;y:5px;width:18px;height:3px;background:row.extension == "XLSX" ? #1e8a4c : #2b5fc2;} Text {text:row.extension; font-size:8px; color:#2347c5; horizontal-alignment:center;vertical-alignment:bottom;y:18px;height:12px;} }
+                        VerticalLayout { horizontal-stretch:1; min-width:0px; spacing:3px;
+                            StyledText {default-font-family:root.installed-font;text:row.name; default-font-size:15.5px; default-color:root.ink; max-lines:1;}
                             Text {text:row.path; font-size:12.5px; color:root.sub; overflow:elide;}
-                            if row.source != "": Text {text:row.source + "  " + row.passage; font-size:13px; color:row.source == "Meaning" ? #0e7f73 : #6b7280; overflow:elide;}
+                            if row.source != "": HorizontalLayout { spacing:8px;
+                                Rectangle { width:row.source == "Meaning" ? 58px : 34px; height:20px; border-radius:4px; background:row.source == "Meaning" ? (root.dark ? #1f3833 : #e3f3f0) : (root.dark ? #2a2e36 : #f1f3f6); Text {text:row.source;font-size:11px;horizontal-alignment:center;vertical-alignment:center;color:row.source == "Meaning" ? (root.dark ? #5ccbb9 : #0e7f73) : root.sub;} }
+                                Rectangle {horizontal-stretch:1;
+                                    StyledText {text:row.passage;default-font-family:root.installed-font;default-font-size:13px;default-color:root.sub;max-lines:1;}
+                                    if row.source == "Meaning": HorizontalLayout {y:19px;height:1px;spacing:3px;for dot in 65: Rectangle {width:2px;height:1px;background:root.dark ? #5ccbb9 : #0e7f73;} }
+                                }
+                            }
                         }
-                        Text {text:i < 5 ? "Ctrl+" + (i+1) : ""; font-size:12.5px; color:#a3a9b3;}
+                        Text {width:44px;horizontal-alignment:right;text:i < 5 ? "Ctrl+" + (i+1) : ""; font-size:12.5px; color:#a3a9b3;}
                     }
                     TouchArea { clicked => {root.open(i);} }
                 }
             } }
             Rectangle { height:36px; border-width:1px; border-color:root.rule;
-                HorizontalLayout {padding-left:22px;padding-right:22px; Text {text:root.status;font-size:12px;color:root.sub;} Text{text:root.device;font-size:12px;color:root.sub;} Button{text:"Settings";clicked=>{root.settings=true;}} }
+                HorizontalLayout {spacing:8px;padding-left:22px;padding-right:22px; Text {text:root.status;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {horizontal-stretch:1;} Text{text:root.device;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {width:44px; Text{text:"Settings";font-size:11px;color:root.sub;vertical-alignment:center;} TouchArea{clicked=>{root.settings=true;}}} }
             }
+        }
         }
         }
     }
 }
 fn main() -> anyhow::Result<()> {
-    log("starting kbach-search");
+    match run() {
+        Ok(()) => Ok(()),
+        Err(error) if std::env::var("SLINT_BACKEND").as_deref() != Ok("winit-software") => {
+            log(&format!(
+                "launcher failed: {error:#}; retrying winit-software"
+            ));
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(std::env::args_os().skip(1))
+                .env("SLINT_BACKEND", "winit-software")
+                .status()?;
+            anyhow::ensure!(status.success(), "software renderer retry failed");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+fn run() -> anyhow::Result<()> {
+    log(&format!(
+        "starting kbach-search, renderer {}",
+        std::env::var("SLINT_BACKEND").unwrap_or_else(|_| "winit-femtovg".into())
+    ));
+    if std::env::var_os("SLINT_BACKEND").is_none() {
+        std::env::set_var("SLINT_BACKEND", "winit-femtovg");
+    }
     let ui = Launcher::new()?;
     #[cfg(windows)]
-    ui.set_dark(native::dark());
+    {
+        for base in [
+            std::env::var_os("WINDIR").map(|p| std::path::PathBuf::from(p).join("Fonts")),
+            std::env::var_os("LOCALAPPDATA")
+                .map(|p| std::path::PathBuf::from(p).join("Microsoft/Windows/Fonts")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(files) = std::fs::read_dir(base) {
+                for file in files.flatten() {
+                    let name = file.file_name().to_string_lossy().to_lowercase();
+                    if name.starts_with("misans")
+                        && (name.ends_with(".ttf") || name.ends_with(".otf"))
+                    {
+                        if name.contains("latin") {
+                            ui.set_latin_font("MiSans Latin".into());
+                        }
+                        if name.contains("khmer") {
+                            ui.set_installed_font("MiSans Khmer".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        ui.set_dark(native::dark());
+        ui.invoke_theme(ui.get_dark());
+    }
     #[cfg(windows)]
     let _instance = {
-        let (tx, rx) = mpsc::channel();
-        let instance = native::start(tx)?;
+        let summon = ui.as_weak();
+        let instance = native::start(move || {
+            let weak = summon.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    if ui.window().is_visible() {
+                        let _ = ui.hide();
+                    } else {
+                        let _ = ui.show();
+                        native::position();
+                    }
+                }
+            });
+        })?;
         let weak = ui.as_weak();
         let timer = Box::leak(Box::new(slint::Timer::default()));
         let had_focus = std::cell::Cell::new(false);
@@ -120,16 +210,6 @@ fn main() -> anyhow::Result<()> {
                         let _ = ui.hide();
                     }
                     had_focus.set(focused);
-                }
-                if rx.try_recv().is_ok() {
-                    if let Some(ui) = weak.upgrade() {
-                        if ui.window().is_visible() {
-                            let _ = ui.hide();
-                        } else {
-                            let _ = ui.show();
-                            native::position();
-                        }
-                    }
                 }
             },
         );
@@ -218,13 +298,7 @@ fn main() -> anyhow::Result<()> {
                         choices
                             .iter()
                             .map(|l| LocationChoice {
-                                label: format!(
-                                    "{}",
-                                    l.mount()
-                                        .unwrap_or(std::path::Path::new("Disconnected"))
-                                        .display()
-                                )
-                                .into(),
+                                label: location_label(l).into(),
                                 checked: c.locations.iter().any(|x| x.id == l.id),
                             })
                             .collect::<Vec<_>>(),
@@ -233,6 +307,56 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    let exclusions = Arc::new(Mutex::new(
+        config
+            .lock()
+            .ok()
+            .and_then(|c| c.locations.first().map(|l| l.excluded.clone()))
+            .unwrap_or_else(kbach_core::config::default_excluded),
+    ));
+    refresh_exclusions(&ui, &exclusions);
+    for remove in [false, true] {
+        let items = exclusions.clone();
+        let weak = ui.as_weak();
+        if remove {
+            ui.on_remove_excluded(move |i| {
+                if let Ok(mut rows) = items.lock() {
+                    if (i as usize) < rows.len() {
+                        rows.remove(i as usize);
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    refresh_exclusions(&ui, &items);
+                    ui.invoke_save_settings(ui.get_gpu(), ui.get_autostart(), ui.get_exclusions());
+                }
+            });
+        } else {
+            ui.on_edit_excluded(move |i, text| {
+                if let Ok(mut rows) = items.lock() {
+                    if let Some(row) = rows.get_mut(i as usize) {
+                        *row = std::path::PathBuf::from(text.as_str());
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    refresh_exclusions(&ui, &items);
+                    ui.invoke_save_settings(ui.get_gpu(), ui.get_autostart(), ui.get_exclusions());
+                }
+            });
+        }
+    }
+    let items = exclusions.clone();
+    let ew = ui.as_weak();
+    ui.on_add_excluded(move || {
+        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            if let Ok(mut rows) = items.lock() {
+                rows.push(folder);
+            }
+            if let Some(ui) = ew.upgrade() {
+                refresh_exclusions(&ui, &items);
+                ui.invoke_save_settings(ui.get_gpu(), ui.get_autostart(), ui.get_exclusions());
+            }
+        }
+    });
     let cc = config.clone();
     let ch = choices.clone();
     ui.on_choose_location(move |i, checked| {
@@ -348,8 +472,26 @@ fn main() -> anyhow::Result<()> {
                     ) {
                         Ok((hits, _)) => {
                             for h in hits {
+                                let source = kbach_core::locations::match_source(&h, &query);
+                                let (name_spans, passage_spans) = match source {
+                                    kbach_core::locations::MatchSource::Filename { spans } => {
+                                        (spans, vec![])
+                                    }
+                                    kbach_core::locations::MatchSource::Text { spans, .. } => (
+                                        vec![],
+                                        spans
+                                            .into_iter()
+                                            .map(|(a, b)| {
+                                                (a + h.loc.len() + 2, b + h.loc.len() + 2)
+                                            })
+                                            .collect(),
+                                    ),
+                                    _ => (vec![], vec![]),
+                                };
                                 let path = root.join(&h.path);
                                 rows.push(Row {
+                                    name_spans,
+                                    passage_spans,
                                     id: path.to_string_lossy().into(),
                                     name: path
                                         .file_name()
@@ -357,13 +499,12 @@ fn main() -> anyhow::Result<()> {
                                         .to_string_lossy()
                                         .into(),
                                     path: path.to_string_lossy().into(),
-                                    source: if h.loc == "filename" || h.reason.contains("filename")
-                                    {
-                                        ""
-                                    } else if h.tier > 0 || !h.reason.contains("meaning") {
-                                        "Text"
-                                    } else {
-                                        "Meaning"
+                                    source: match kbach_core::locations::match_source(&h, &query) {
+                                        kbach_core::locations::MatchSource::Filename { .. } => "",
+                                        kbach_core::locations::MatchSource::Text { .. } => "Text",
+                                        kbach_core::locations::MatchSource::Meaning { .. } => {
+                                            "Meaning"
+                                        }
                                     }
                                     .into(),
                                     passage: format!("{}  {}", h.loc, h.snippet),
@@ -394,10 +535,11 @@ fn main() -> anyhow::Result<()> {
                             m.rows
                                 .iter()
                                 .map(|r| ResultRow {
-                                    name: r.name.clone().into(),
+                                    extension: extension(&r.name).into(),
+                                    name: styled(&r.name, &r.name_spans, ui.get_dark()),
                                     path: r.path.clone().into(),
                                     source: r.source.clone().into(),
-                                    passage: r.passage.clone().into(),
+                                    passage: styled(&r.passage, &r.passage_spans, ui.get_dark()),
                                 })
                                 .collect::<Vec<_>>(),
                         )));
@@ -482,54 +624,127 @@ fn main() -> anyhow::Result<()> {
             }
         }
     });
+    let fw = ui.as_weak();
+    let fc = choices.clone();
     ui.on_add_folder(move || {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             if let Ok(location) = kbach_core::location::SearchLocation::folder(&folder) {
                 if let Ok(mut c) = config.lock() {
-                    c.locations.push(location);
+                    if !c.locations.iter().any(|l| l.id == location.id) {
+                        c.locations.push(location.clone());
+                    }
+                    if let (Some(ui), Ok(mut choices)) = (fw.upgrade(), fc.lock()) {
+                        if !choices.iter().any(|l| l.id == location.id) {
+                            choices.push(location);
+                        }
+                        ui.set_locations(ModelRc::new(VecModel::from(
+                            choices
+                                .iter()
+                                .map(|l| LocationChoice {
+                                    label: l
+                                        .mount()
+                                        .unwrap_or(std::path::Path::new("Disconnected"))
+                                        .display()
+                                        .to_string()
+                                        .into(),
+                                    checked: c.locations.iter().any(|x| x.id == l.id),
+                                })
+                                .collect::<Vec<_>>(),
+                        )));
+                    }
                     if let Err(e) = c.save(&Config::path()) {
                         log(&format!("save: {e:#}"));
                     }
                     let c = c.clone();
-                    std::thread::spawn(move || {
-                        let (events, _rx) = mpsc::channel();
-                        let mut emb =
-                            embed::Embedder::load_with_cpu(&model_path(), c.force_cpu).ok();
-                        if let Err(e) = kbach_core::locations::index(
-                            &c.locations,
-                            emb.as_mut(),
-                            &events,
-                            &std::sync::atomic::AtomicBool::new(false),
-                        ) {
-                            log(&format!("index: {e:#}"));
-                        }
-                    });
+                    start_index(c, fw.clone());
                 }
             }
         }
     });
     if std::env::args().any(|a| a == "--demo-screenshot") {
-        ui.set_query("សន្យាជួល".into());
-        ui.set_rows(ModelRc::new(VecModel::from(vec![
-            ResultRow {
-                name: "សន្យាជួលផ្ទះ_ទួលគោក_2025.docx".into(),
-                path: "D:\\Documents\\Contracts\\2025".into(),
-                source: "".into(),
-                passage: "".into(),
+        let location =
+            kbach_core::location::SearchLocation::folder(std::path::Path::new("../demo/corpus"))?;
+        let mut emb = embed::Embedder::load_with_cpu(&model_path(), true)?;
+        let (events, _rx) = mpsc::channel();
+        kbach_core::locations::index(
+            std::slice::from_ref(&location),
+            Some(&mut emb),
+            &events,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
+        let query = "ការ";
+        let hits = kbach_core::locations::search_with_cpu(
+            &[location],
+            &model_path(),
+            query,
+            Opts {
+                meaning: true,
+                rank: Rank::Digup,
+                top: 4,
+                gate: 1.5,
             },
-            ResultRow {
-                name: "Tenants 2025.xlsx".into(),
-                path: "D:\\Documents\\Property".into(),
-                source: "Text".into(),
-                passage: "sheet 'Rent' row 14  កិច្ចសន្យាជួលផុតកំណត់ ខែមីនា".into(),
-            },
-            ResultRow {
-                name: "Lease agreement – Toul Kork.docx".into(),
-                path: "D:\\Documents\\Contracts\\English".into(),
-                source: "Meaning".into(),
-                passage: "This lease is made between the landlord and the tenant".into(),
-            },
-        ])));
+            true,
+        )?;
+        ui.set_query(query.into());
+        ui.set_dark(std::env::var_os("KBACH_DARK").is_some());
+        ui.invoke_theme(ui.get_dark());
+        ui.set_settings(std::env::var_os("KBACH_SETTINGS").is_some());
+        if std::env::var_os("KBACH_EMPTY").is_some() {
+            ui.set_query("".into());
+        }
+        if std::env::var_os("KBACH_EMPTY").is_none() {
+            ui.set_rows(ModelRc::new(VecModel::from(
+                hits.into_iter()
+                    .map(|h| {
+                        let name = h
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let (source, passage, name_spans, passage_spans) = match h.match_source {
+                            kbach_core::locations::MatchSource::Filename { spans } => {
+                                ("", String::new(), spans, vec![])
+                            }
+                            kbach_core::locations::MatchSource::Text {
+                                location,
+                                snippet,
+                                spans,
+                            } => {
+                                let offset = location.len() + 2;
+                                (
+                                    "Text",
+                                    format!("{location}  {snippet}"),
+                                    vec![],
+                                    spans
+                                        .into_iter()
+                                        .map(|(a, b)| (a + offset, b + offset))
+                                        .collect(),
+                                )
+                            }
+                            kbach_core::locations::MatchSource::Meaning {
+                                location,
+                                passage,
+                                ..
+                            } => ("Meaning", format!("{location}  {passage}"), vec![], vec![]),
+                        };
+                        ResultRow {
+                            extension: extension(&name).into(),
+                            name: styled(&name, &name_spans, ui.get_dark()),
+                            path: h
+                                .path
+                                .parent()
+                                .unwrap_or(std::path::Path::new(""))
+                                .display()
+                                .to_string()
+                                .into(),
+                            source: source.into(),
+                            passage: styled(&passage, &passage_spans, ui.get_dark()),
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )));
+        }
     }
     let screenshot_timer = slint::Timer::default();
     if std::env::args().any(|a| a == "--demo-screenshot") {
@@ -561,9 +776,11 @@ fn main() -> anyhow::Result<()> {
             },
         );
     }
-    ui.show()?;
-    #[cfg(windows)]
-    native::position();
+    if !std::env::args().any(|a| a == "--background") {
+        ui.show()?;
+        #[cfg(windows)]
+        native::position();
+    }
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
@@ -613,11 +830,38 @@ fn log(message: &str) {
 }
 
 fn start_index(config: Config, weak: slint::Weak<Launcher>) {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    };
+    static CURRENT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut current) = CURRENT.get_or_init(|| Mutex::new(None)).lock() {
+        if let Some(old) = current.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+    }
     std::thread::spawn(move || {
+        let Ok(_serial) = SERIAL.lock() else { return };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let (events, rx) = mpsc::channel();
         let progress = weak.clone();
+        let ids = config
+            .locations
+            .iter()
+            .map(|l| l.id.clone())
+            .collect::<Vec<_>>();
         std::thread::spawn(move || {
-            for (_, stage) in rx {
+            let mut stages = std::collections::BTreeMap::new();
+            for id in ids {
+                stages.insert(id, kbach_core::scan::IndexStage::Idle);
+            }
+            for (id, stage) in rx {
+                stages.insert(id, stage);
+                let stage = kbach_search::aggregate_stage(stages.values());
                 let text = match stage {
                     kbach_core::scan::IndexStage::Scanning { files_seen } => {
                         format!("Found {files_seen} files")
@@ -626,7 +870,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                         format!("Indexing {done} of {total} files")
                     }
                     kbach_core::scan::IndexStage::Embedding { done, total } => {
-                        format!("Meaning search ready for {done} of {total} passages")
+                        format!("Meaning search ready for {done} of {total} documents")
                     }
                     kbach_core::scan::IndexStage::Ready => "Ready".into(),
                     _ => "Idle".into(),
@@ -645,12 +889,9 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             };
             let _ = weak.upgrade_in_event_loop(move |ui| ui.set_device(label.into()));
         }
-        if let Err(e) = kbach_core::locations::index(
-            &config.locations,
-            emb.as_mut(),
-            &events,
-            &std::sync::atomic::AtomicBool::new(false),
-        ) {
+        if let Err(e) =
+            kbach_core::locations::index(&config.locations, emb.as_mut(), &events, &cancel)
+        {
             log(&format!("index: {e:#}"));
         }
     });
@@ -665,4 +906,57 @@ fn model_path() -> std::path::PathBuf {
         })
         .filter(|p| p.exists())
         .unwrap_or_else(embed::default_model_path)
+}
+
+fn extension(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("FILE")
+        .to_uppercase()
+}
+
+fn styled(text: &str, spans: &[(usize, usize)], dark: bool) -> slint::StyledText {
+    slint::StyledText::from_markdown(&kbach_search::highlight(text, spans, dark))
+        .unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
+}
+
+fn refresh_exclusions(ui: &Launcher, items: &Mutex<Vec<std::path::PathBuf>>) {
+    if let Ok(rows) = items.lock() {
+        let strings = rows
+            .iter()
+            .map(|p| slint::SharedString::from(p.to_string_lossy().as_ref()))
+            .collect::<Vec<_>>();
+        ui.set_exclusions(
+            strings
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into(),
+        );
+        ui.set_excluded_folders(ModelRc::new(VecModel::from(strings)));
+    }
+}
+
+fn location_label(location: &kbach_core::location::SearchLocation) -> String {
+    let mount = location
+        .mount()
+        .unwrap_or(std::path::Path::new("Disconnected"));
+    match &location.root {
+        kbach_core::location::Root::Volume { label, .. } => {
+            #[cfg(windows)]
+            {
+                return format!(
+                    "{}  {}  {:.1} GB",
+                    mount.display(),
+                    label,
+                    native::volume_size(mount) as f64 / 1_000_000_000.0
+                );
+            }
+            #[cfg(not(windows))]
+            format!("{}  {}", mount.display(), label)
+        }
+        _ => mount.display().to_string(),
+    }
 }

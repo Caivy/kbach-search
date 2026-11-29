@@ -8,7 +8,7 @@ stage="$repo/dist/kbach-search-windows-x64"
 mkdir -p "$stage/models/granite-r1-107m"
 cp target/x86_64-pc-windows-msvc/release/kbach-search.exe "$stage/"
 model=${KBACH_MODEL:-$HOME/.cache/kbach-rs/models/granite-r1-107m/model.onnx}
-cp "$model" "$stage/models/granite-r1-107m/model.onnx"
+ln -f "$model" "$stage/models/granite-r1-107m/model.onnx" 2>/dev/null || cp "$model" "$stage/models/granite-r1-107m/model.onnx"
 cp "$(dirname "$model")/tokenizer.json" "$stage/models/granite-r1-107m/"
 cp -r kbach-search/fonts "$stage/"
 runtime_cache="${XDG_CACHE_HOME:-$HOME/.cache}/kbach-search/ort-1.24.4"
