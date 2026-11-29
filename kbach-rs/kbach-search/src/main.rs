@@ -36,6 +36,7 @@ slint::slint! {
         in property <int> selected: 0;
         in-out property <bool> settings: false;
         in property <[LocationChoice]> locations;
+        in property <bool> has-locations: false;
         in-out property <bool> gpu: true;
         in-out property <bool> autostart: false;
         in-out property <string> exclusions;
@@ -85,7 +86,13 @@ slint::slint! {
                 Button {text:"Back to search";clicked => {root.settings=false;}}
             } }
             if !root.settings: ScrollView { VerticalLayout { spacing:0px;
-                if root.rows.length == 0: Rectangle { height:210px;
+                if root.rows.length == 0 && root.has-locations: Rectangle { height:120px;
+                    VerticalLayout { padding:22px; spacing:6px;
+                        Text { text: root.query == "" ? "Type to search your files" : "No files match this search"; font-size:16px; font-weight:600; color:root.ink; }
+                        Text { text: root.query == "" ? "Search by file name, by the words inside a file, or by meaning in Khmer or English." : "Try fewer words, part of a file name, or the same idea in Khmer or English."; wrap:word-wrap; font-size:14px; color:root.sub; }
+                    }
+                }
+                if root.rows.length == 0 && !root.has-locations: Rectangle { height:210px;
                     VerticalLayout { padding:22px; spacing:10px;
                         Text { text:"No folders to search yet"; font-size:16px; font-weight:600; color:root.ink; }
                         Text { text:"Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English."; wrap:word-wrap; font-size:14px; color:root.sub; }
@@ -303,6 +310,7 @@ fn run() -> anyhow::Result<()> {
                             })
                             .collect::<Vec<_>>(),
                     )));
+                    ui.set_has_locations(!c.locations.is_empty());
                 }
             }
         }
@@ -359,6 +367,7 @@ fn run() -> anyhow::Result<()> {
     });
     let cc = config.clone();
     let ch = choices.clone();
+    let cw = ui.as_weak();
     ui.on_choose_location(move |i, checked| {
         if let (Ok(mut c), Ok(choices)) = (cc.lock(), ch.lock()) {
             if let Some(l) = choices.get(i as usize) {
@@ -367,6 +376,9 @@ fn run() -> anyhow::Result<()> {
                     c.locations.push(l.clone());
                 }
                 let _ = c.save(&Config::path());
+                if let Some(ui) = cw.upgrade() {
+                    ui.set_has_locations(!c.locations.is_empty());
+                }
             }
         }
     });
@@ -651,6 +663,7 @@ fn run() -> anyhow::Result<()> {
                                 })
                                 .collect::<Vec<_>>(),
                         )));
+                    ui.set_has_locations(!c.locations.is_empty());
                     }
                     if let Err(e) = c.save(&Config::path()) {
                         log(&format!("save: {e:#}"));

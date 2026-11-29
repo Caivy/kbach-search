@@ -55,7 +55,6 @@ Chromium and compared visually; the app snapshots were also inspected directly.
 - Footer counts cover the displayed stage; locations already beyond that stage
   are not included in its denominator. Disconnected configured locations can
   remain Idle in the aggregate until the next configuration change.
-- An empty result set still uses first-run wording even with configured locations.
 - Installed-font selection and renderer recovery have been compiled, not exercised
   on Windows. Renderer retry currently also retries non-renderer startup errors.
 
