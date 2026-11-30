@@ -159,6 +159,8 @@ pub struct Embedder {
     tokenizer: Tokenizer,
     pub fingerprint: String,
     pub device: Device,
+    model_path: std::path::PathBuf,
+    threads: usize,
 }
 
 impl Embedder {
@@ -212,12 +214,7 @@ impl Embedder {
                     .map(usize::from)
                     .unwrap_or(1)
             });
-        let cpu = || -> Result<Session> {
-            Ok(Session::builder()?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .commit_from_file(path)?)
-        };
+        let cpu = || cpu_session(path, threads);
         #[allow(unused_mut)]
         let mut device = Device::Cpu;
         let session;
@@ -307,6 +304,8 @@ impl Embedder {
             tokenizer,
             fingerprint,
             device,
+            model_path: path.to_path_buf(),
+            threads,
         })
     }
 
@@ -330,44 +329,67 @@ impl Embedder {
                 .iter()
                 .map(|&x| i64::from(x))
                 .collect();
-            let n = ids.len();
-            let mut inputs = ort::inputs![
-                "input_ids" => Tensor::from_array(([1usize, n], ids))?,
-                "attention_mask" => Tensor::from_array(([1usize, n], mask))?,
-            ];
-            for &(name, width) in self.spec.empty_features {
-                inputs.push((
-                    name.into(),
-                    Tensor::<f32>::new(&ort::memory::Allocator::default(), [0usize, width])?.into(),
-                ));
-            }
-            let outputs = self.session.run(inputs)?;
-            let output = self
-                .spec
-                .output
-                .map(|name| &outputs[name])
-                .unwrap_or(&outputs[0]);
-            let (shape, data) = output.try_extract_tensor::<f32>()?;
-            anyhow::ensure!(
-                shape.last().copied() == Some(self.spec.dim as i64) && data.len() >= self.spec.dim,
-                "unexpected ONNX output shape: {shape:?}"
-            );
-            let dim = self.spec.dim;
-            let pooled = if shape.len() == 2 || matches!(self.spec.pooling, Pooling::Cls) {
-                data[..dim].to_vec()
-            } else {
-                let mut mean = vec![0.0; dim];
-                for token in data.chunks_exact(dim) {
-                    for (a, x) in mean.iter_mut().zip(token) {
-                        *a += x / n as f32;
-                    }
+            let pooled = match self.run_one(&ids, &mask) {
+                Ok(pooled) => pooled,
+                // Some GPUs create a DirectML session but fail operators at inference time
+                // (seen on a GeForce GT 730). Finish the job on CPU instead of failing the index.
+                Err(error) if matches!(self.device, Device::DirectMl { .. }) => {
+                    eprintln!("GPU inference failed, switching to CPU: {error:#}");
+                    self.session = cpu_session(&self.model_path, self.threads)?;
+                    self.device = Device::Cpu;
+                    self.run_one(&ids, &mask)?
                 }
-                mean
+                Err(error) => return Err(error),
             };
             vectors.push(normalize(&pooled));
         }
         Ok(vectors)
     }
+
+    fn run_one(&mut self, ids: &[i64], mask: &[i64]) -> Result<Vec<f32>> {
+        let n = ids.len();
+        let mut inputs = ort::inputs![
+            "input_ids" => Tensor::from_array(([1usize, n], ids.to_vec()))?,
+            "attention_mask" => Tensor::from_array(([1usize, n], mask.to_vec()))?,
+        ];
+        for &(name, width) in self.spec.empty_features {
+            inputs.push((
+                name.into(),
+                Tensor::<f32>::new(&ort::memory::Allocator::default(), [0usize, width])?.into(),
+            ));
+        }
+        let outputs = self.session.run(inputs)?;
+        let output = self
+            .spec
+            .output
+            .map(|name| &outputs[name])
+            .unwrap_or(&outputs[0]);
+        let (shape, data) = output.try_extract_tensor::<f32>()?;
+        anyhow::ensure!(
+            shape.last().copied() == Some(self.spec.dim as i64) && data.len() >= self.spec.dim,
+            "unexpected ONNX output shape: {shape:?}"
+        );
+        let dim = self.spec.dim;
+        let pooled = if shape.len() == 2 || matches!(self.spec.pooling, Pooling::Cls) {
+            data[..dim].to_vec()
+        } else {
+            let mut mean = vec![0.0; dim];
+            for token in data.chunks_exact(dim) {
+                for (a, x) in mean.iter_mut().zip(token) {
+                    *a += x / n as f32;
+                }
+            }
+            mean
+        };
+        Ok(pooled)
+    }
+}
+
+fn cpu_session(path: &Path, threads: usize) -> Result<Session> {
+    Ok(Session::builder()?
+        .with_intra_threads(threads)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .commit_from_file(path)?)
 }
 
 pub fn normalize(v: &[f32]) -> Vec<f32> {
