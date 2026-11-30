@@ -670,12 +670,7 @@ fn run() -> anyhow::Result<()> {
                             choices
                                 .iter()
                                 .map(|l| LocationChoice {
-                                    label: l
-                                        .mount()
-                                        .unwrap_or(std::path::Path::new("Disconnected"))
-                                        .display()
-                                        .to_string()
-                                        .into(),
+                                    label: location_label(l).into(),
                                     checked: c.locations.iter().any(|x| x.id == l.id),
                                 })
                                 .collect::<Vec<_>>(),
@@ -1026,6 +1021,6 @@ fn location_label(location: &kbach_core::location::SearchLocation) -> String {
             #[cfg(not(windows))]
             format!("{}  {}", mount.display(), label)
         }
-        _ => mount.display().to_string(),
+        _ => kbach_search::display_path(&mount.display().to_string()),
     }
 }
