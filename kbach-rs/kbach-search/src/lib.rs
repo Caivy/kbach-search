@@ -1,4 +1,5 @@
 //! Platform-independent launcher behavior.
+pub mod preview;
 use kbach_core::{embed::Device, scan::IndexStage};
 use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
@@ -7,6 +8,8 @@ pub struct Row {
     pub name: String,
     pub path: String,
     pub source: String,
+    /// Where in the file the passage is, such as `sheet 'X' row 7`; empty for filename matches.
+    pub location: String,
     pub passage: String,
     pub tier: u8,
     pub score: f32,
@@ -140,6 +143,7 @@ mod tests {
             name: id.into(),
             path: id.into(),
             source: String::new(),
+            location: String::new(),
             passage: String::new(),
             tier,
             name_spans: vec![],

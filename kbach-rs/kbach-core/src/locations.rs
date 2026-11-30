@@ -36,7 +36,7 @@ pub struct LocationHit {
 }
 /// Every occurrence of the query or of any of its words, so a filename that matched word by word
 /// shows each word highlighted.
-fn spans(text: &str, query: &str) -> Vec<(usize, usize)> {
+pub fn spans(text: &str, query: &str) -> Vec<(usize, usize)> {
     let mut words: Vec<&str> = std::iter::once(query.trim())
         .chain(query.split_whitespace())
         .filter(|w| !w.is_empty())

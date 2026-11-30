@@ -342,6 +342,36 @@ fn sheet_section(name: &str, rows: Vec<(usize, Vec<String>)>) -> Option<Section>
     Some(sec)
 }
 
+/// One worksheet as displayed cells, for previews. Rows keep their spreadsheet row numbers.
+pub struct SheetGrid {
+    pub name: String,
+    pub rows: Vec<(usize, Vec<String>)>,
+}
+
+/// Every worksheet of an `.xlsx`/`.xlsm`/`.xls` workbook as a cell grid.
+pub fn sheet_grids(path: &Path) -> Result<Vec<SheetGrid>> {
+    let mut wb = open_workbook_auto(path).map_err(|e| anyhow!("cannot open workbook: {e}"))?;
+    let mut out = Vec::new();
+    for name in wb.sheet_names().to_vec() {
+        let Ok(range) = wb.worksheet_range(&name) else {
+            continue;
+        };
+        let row0 = range.start().map(|(r, _)| r as usize).unwrap_or(0);
+        let col0 = range.start().map(|(_, c)| c as usize).unwrap_or(0);
+        let rows = range
+            .rows()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut cells = vec![String::new(); col0];
+                cells.extend(r.iter().map(cell));
+                (row0 + i + 1, cells)
+            })
+            .collect();
+        out.push(SheetGrid { name, rows });
+    }
+    Ok(out)
+}
+
 fn sheet(path: &Path) -> Result<Extraction> {
     let mut lead = [0u8; 64];
     let n = std::fs::File::open(path)?.read(&mut lead)?;

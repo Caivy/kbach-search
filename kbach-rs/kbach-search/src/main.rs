@@ -12,28 +12,79 @@ use std::{
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 slint::slint! {
     import "../fonts/Inter.ttf";
     import "../fonts/NotoSansKhmer.ttf";
     import { LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
     export struct LocationChoice { label: string, checked: bool }
-    export struct ResultRow { name: styled-text, path: string, source: string, passage: styled-text, extension: string, icon: image }
+    export struct ResultRow { name: styled-text, folder: string, path: string, source: string, location: string, extension: string, icon: image, kind: string, modified: string, size: string }
+    export struct GridCell { text: string, hit: bool }
+    export struct GridRow { number: string, focus: bool, cells: [GridCell] }
+    export struct TextBlock { text: styled-text, focus: bool }
+
+    component FileIcon inherits Rectangle {
+        in property <image> icon; in property <string> ext; in property <length> size: 32px; in property <bool> dark;
+        width: size; height: size;
+        if icon.width > 0: Image { width: parent.width; height: parent.height; source: root.icon; image-rendering: smooth; }
+        if icon.width == 0: Rectangle { border-radius: 5px; background: root.dark ? #2a2e36 : #f1f3f6; border-width: 1px; border-color: root.dark ? #30353f : #e4e7ec;
+            Text { text: root.ext; font-size: root.size * 0.24; font-weight: 600; color: root.dark ? #93a9ff : #2347c5; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+    // Styled text is clipped to this box, so a long passage can never spill over its neighbours.
+    component Clipped inherits Rectangle {
+        in property <styled-text> text; in property <string> font; in property <length> size: 13px; in property <color> ink; in property <int> lines: 1;
+        clip: true; min-width: 0px; horizontal-stretch: 1;
+        height: root.lines * root.size * 1.8;
+        StyledText { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.text; default-font-family: root.font; default-font-size: root.size; default-color: root.ink; max-lines: root.lines; vertical-alignment: top; }
+    }
+    component ActionButton inherits Rectangle {
+        in property <string> label; in property <string> keys; in property <bool> primary; in property <color> ink; in property <color> faint; in property <color> accent; in property <color> surface; in property <color> rule;
+        callback clicked();
+        border-radius: 7px; height: 32px; background: primary ? accent : surface; border-width: primary ? 0px : 1px; border-color: rule;
+        HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 8px;
+            Text { text: root.label; font-size: 12.5px; font-weight: 600; color: root.primary ? root.surface : root.ink; vertical-alignment: center; }
+            Text { text: root.keys; font-size: 11px; color: root.primary ? root.surface : root.faint; vertical-alignment: center; }
+        }
+        TouchArea { clicked => { root.clicked(); } }
+    }
+
     export component Launcher inherits Window {
-        title: "kbach-search"; width: 640px; height: 420px; no-frame: true;
+        title: "kbach-search"; width: 1180px; height: 720px; no-frame: true;
         in property <bool> dark: false;
         callback theme(bool);
         theme(dark) => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
         init => { Palette.color-scheme = ColorScheme.light; }
         property <color> surface: dark ? #1f2229 : #fcfcfd;
+        property <color> rail: dark ? #1b1e24 : #f5f6f8;
+        property <color> paper: dark ? #262a32 : #ffffff;
         property <color> rule: dark ? #30353f : #e4e7ec;
         property <color> ink: dark ? #e7e9ec : #1a1d23;
         property <color> sub: dark ? #9aa1ac : #6b7280;
+        property <color> faint: dark ? #6a717c : #a3a9b3;
+        property <color> chosen: dark ? #2a2f39 : #edf0f6;
+        property <color> accent: dark ? #93a9ff : #2347c5;
+        property <color> focus-row: dark ? #24324f : #e6ecfb;
+        property <color> hit-cell: dark ? #5a4a17 : #fff1b8;
+        property <color> name-mark: accent;
+        property <color> text-mark: dark ? #c9a45c : #a86b00;
+        property <color> meaning-mark: dark ? #5ccbb9 : #0e7f73;
         background: transparent; default-font-family: root.latin-font;
         in property <string> latin-font: "Inter";
         in property <string> installed-font: "Noto Sans Khmer";
         in property <[ResultRow]> rows;
+        callback select(int);
         in property <int> selected: 0;
+        // Preview of the selected file: 0 message, 1 picture, 2 sheet, 3 document text, 4 loading.
+        in property <int> preview-kind: 4;
+        in property <string> preview-message;
+        in property <image> preview-image;
+        in property <[string]> sheet-tabs;
+        in property <int> sheet-active;
+        in property <[string]> sheet-columns;
+        in property <[GridRow]> sheet-rows;
+        in property <[TextBlock]> text-blocks;
+        callback sheet-tab(int);
         in-out property <bool> settings: false;
         in property <[LocationChoice]> locations;
         in property <bool> has-locations: false;
@@ -55,6 +106,9 @@ slint::slint! {
         callback action(string);
         forward-focus: keys;
         callback search(string); callback add-folder(); callback open(int);
+        function mark(source: string) -> color { return source == "Meaning" ? root.meaning-mark : source == "Text" ? root.text-mark : root.name-mark; }
+        function found-by(source: string) -> string { return source == "Meaning" ? "Similar meaning" : source == "Text" ? "Words inside" : "File name"; }
+
         Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius:14px; clip:true; background:root.surface; border-width:1px; border-color:root.rule; drop-shadow-blur:12px; drop-shadow-offset-y:4px; drop-shadow-color:#14203c40;
         keys := FocusScope { key-pressed(event) => {
             if event.text == Key.Escape {root.action("hide");return accept;}
@@ -65,13 +119,13 @@ slint::slint! {
             return reject;
         }
         VerticalLayout { spacing: 0px;
-            Rectangle { height: 73px; border-width: 1px; border-color: root.rule;
-                if root.query == "": Text {x:22px;y:20px;text:"Search your files";font-size:23px;color:root.dark ? #6a717c : #a3a9b3;}
-                HorizontalLayout { padding-left:22px; padding-right:22px;
-                    TextInput { text <=> root.query; font-family:root.installed-font; vertical-alignment:center; color:root.ink; font-size:23px; edited => { root.search(self.text); } }
+            Rectangle { height: 64px; border-width: 1px; border-color: root.rule;
+                if root.query == "": Text {x:24px;y:17px;text:"Search your files";font-size:22px;color:root.faint;}
+                HorizontalLayout { padding-left:24px; padding-right:24px;
+                    TextInput { text <=> root.query; font-family:root.installed-font; vertical-alignment:center; color:root.ink; font-size:22px; edited => { root.search(self.text); } }
                 }
             }
-            if root.settings: ScrollView { VerticalLayout { padding:22px; spacing:12px;
+            if root.settings: ScrollView { vertical-stretch: 1; VerticalLayout { padding:22px; spacing:12px;
                 Text {text:"Search locations";font-size:16px;font-weight:600;}
                 for location[i] in root.locations: CheckBox {text:location.label;checked:location.checked;toggled => {root.choose-location(i,self.checked);} }
                 Button {text:"Add a folder";clicked => {root.add-folder();}}
@@ -86,46 +140,110 @@ slint::slint! {
                 Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.reindex();}}
                 Button {text:"Back to search";clicked => {root.settings=false;}}
             } }
-            if !root.settings: ScrollView { VerticalLayout { spacing:0px;
-                if root.rows.length == 0 && root.has-locations: Rectangle { height:120px;
-                    VerticalLayout { padding:22px; spacing:6px;
-                        Text { text: root.query == "" ? "Type to search your files" : "No files match this search"; font-size:16px; font-weight:600; color:root.ink; }
-                        Text { text: root.query == "" ? "Search by file name, by the words inside a file, or by meaning in Khmer or English." : "Try fewer words, part of a file name, or the same idea in Khmer or English."; wrap:word-wrap; font-size:14px; color:root.sub; }
-                    }
+            if !root.settings && root.rows.length == 0: VerticalLayout { vertical-stretch: 1; padding:24px; spacing:8px; alignment: start;
+                Text { text: !root.has-locations ? "No folders to search yet" : root.query == "" ? "Type to search your files" : "No files match this search"; font-size:16px; font-weight:600; color:root.ink; }
+                Text { text: !root.has-locations ? "Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English." : root.query == "" ? "Search by file name, by the words inside a file, or by meaning in Khmer or English." : "Try fewer words, part of a file name, or the same idea in Khmer or English."; wrap:word-wrap; font-size:14px; color:root.sub; }
+                if !root.has-locations: Rectangle {width:190px;height:36px;border-radius:7px;background:root.accent;
+                    Text {text:"Add a folder    Ctrl+O";font-size:14px;color:root.surface;horizontal-alignment:center;vertical-alignment:center;}
+                    TouchArea {clicked => {root.add-folder();}}
                 }
-                if root.rows.length == 0 && !root.has-locations: Rectangle { height:210px;
-                    VerticalLayout { padding:22px; spacing:10px;
-                        Text { text:"No folders to search yet"; font-size:16px; font-weight:600; color:root.ink; }
-                        Text { text:"Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English."; wrap:word-wrap; font-size:14px; color:root.sub; }
-                        Rectangle {width:190px;height:36px;horizontal-stretch:0;border-radius:7px;background:root.dark ? #93a9ff : #2347c5;
-                            Text {text:"Add a folder    Ctrl+O";font-size:14px;color:root.surface;horizontal-alignment:center;vertical-alignment:center;}
-                            TouchArea {clicked => {root.add-folder();}}
+            }
+            if !root.settings && root.rows.length > 0: HorizontalLayout { vertical-stretch: 1;
+                // Results: compact rows, about ten visible.
+                Rectangle { width: 420px;
+                    ScrollView { VerticalLayout { alignment: start; padding-top: 6px; padding-bottom: 6px;
+                        for row[i] in root.rows: Rectangle { height: 58px; background: i == root.selected ? root.chosen : root.surface;
+                            HorizontalLayout { padding-left:18px; padding-right:14px; spacing:12px;
+                                VerticalLayout { alignment: center; FileIcon { size: 28px; icon: row.icon; ext: row.extension; dark: root.dark; } }
+                                VerticalLayout { alignment: center; spacing: 1px; horizontal-stretch: 1; min-width: 0px;
+                                    Clipped { text: row.name; font: root.installed-font; size: 14px; ink: root.ink; lines: 1; }
+                                    Text { text: row.folder; font-size: 11.5px; color: root.sub; overflow: elide; }
+                                }
+                                VerticalLayout { alignment: center; spacing: 4px;
+                                    Text { text: i < 9 ? "Ctrl+" + (i+1) : ""; font-size: 10.5px; color: root.faint; horizontal-alignment: right; }
+                                    HorizontalLayout { alignment: end; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: root.mark(row.source); } }
+                                }
+                            }
+                            TouchArea { clicked => { root.select(i); } double-clicked => { root.open(i); } }
                         }
-                    }
+                    } }
                 }
-                for row[i] in root.rows: Rectangle { height: row.source == "" ? 65px : 95px;
-                    background: i == root.selected ? (root.dark ? #2a2f39 : #edf0f6) : root.surface;
-                    HorizontalLayout { padding-top:10px; padding-bottom:10px; padding-left:22px; padding-right:22px; spacing:14px;
-                        if row.icon.width > 0: Image { width:32px; height:32px; source:row.icon; image-rendering:smooth; }
-                        if row.icon.width == 0: Rectangle { width:30px; height:34px; border-radius:5px; background:root.dark ? #2a2e36 : #f1f3f6; border-width:1px; border-color:root.rule; Rectangle {x:6px;y:5px;width:18px;height:3px;background:row.extension == "XLSX" ? #1e8a4c : #2b5fc2;} Text {text:row.extension; font-size:8px; color:#2347c5; horizontal-alignment:center;vertical-alignment:bottom;y:18px;height:12px;} }
-                        VerticalLayout { horizontal-stretch:1; min-width:0px; spacing:3px;
-                            StyledText {default-font-family:root.installed-font;text:row.name; default-font-size:15.5px; default-color:root.ink; max-lines:1;}
-                            Text {text:row.path; font-size:12.5px; color:root.sub; overflow:elide;}
-                            if row.source != "": HorizontalLayout { spacing:8px;
-                                Rectangle { width:row.source == "Meaning" ? 58px : 34px; height:20px; border-radius:4px; background:row.source == "Meaning" ? (root.dark ? #1f3833 : #e3f3f0) : (root.dark ? #2a2e36 : #f1f3f6); Text {text:row.source;font-size:11px;horizontal-alignment:center;vertical-alignment:center;color:row.source == "Meaning" ? (root.dark ? #5ccbb9 : #0e7f73) : root.sub;} }
-                                Rectangle {horizontal-stretch:1;
-                                    StyledText {text:row.passage;default-font-family:root.installed-font;default-font-size:13px;default-color:root.sub;max-lines:1;}
-                                    if row.source == "Meaning": HorizontalLayout {y:19px;height:1px;spacing:3px;for dot in 65: Rectangle {width:2px;height:1px;background:root.dark ? #5ccbb9 : #0e7f73;} }
+                Rectangle { width: 1px; background: root.rule; }
+                // Preview of the selected file.
+                if root.selected < root.rows.length: VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+                    Rectangle { background: root.surface; VerticalLayout { padding-bottom: 10px;
+                        HorizontalLayout { padding-left: 20px; padding-right: 18px; padding-top: 14px; padding-bottom: 6px; spacing: 14px;
+                            VerticalLayout { alignment: center; FileIcon { size: 36px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; dark: root.dark; } }
+                            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                                Clipped { text: root.rows[root.selected].name; font: root.installed-font; size: 16px; ink: root.ink; lines: 1; }
+                                HorizontalLayout { spacing: 14px;
+                                    Text { text: root.rows[root.selected].modified + "    " + root.rows[root.selected].size; font-size: 12px; color: root.sub; }
+                                    Text { text: root.found-by(root.rows[root.selected].source) + (root.rows[root.selected].location == "" ? "" : ", " + root.rows[root.selected].location); font-size: 12px; color: root.mark(root.rows[root.selected].source); overflow: elide; horizontal-stretch: 1; }
+                                }
+                            }
+                            VerticalLayout { alignment: center; HorizontalLayout { spacing: 8px;
+                                ActionButton { label: "Open"; keys: "Enter"; primary: true; ink: root.ink; faint: root.faint; accent: root.accent; surface: root.surface; rule: root.rule; clicked => { root.action("open"); } }
+                                ActionButton { label: "Show in folder"; ink: root.ink; faint: root.faint; accent: root.accent; surface: root.surface; rule: root.rule; clicked => { root.action("reveal"); } }
+                                ActionButton { label: "Copy path"; ink: root.ink; faint: root.faint; accent: root.accent; surface: root.surface; rule: root.rule; clicked => { root.action("c"); } }
+                            } }
+                        }
+                        HorizontalLayout { padding-left: 70px; padding-right: 20px; Text { text: root.rows[root.selected].path; font-size: 11.5px; color: root.faint; overflow: elide; min-width: 0px; horizontal-stretch: 1; } }
+                    } }
+                    Rectangle { height: 1px; background: root.rule; }
+                    Rectangle { vertical-stretch: 1; background: root.rail; clip: true;
+                        if root.preview-kind == 4: Text { text: "Loading preview"; font-size: 13px; color: root.faint; }
+                        if root.preview-kind == 0: VerticalLayout { alignment: center; spacing: 14px; padding: 40px;
+                            HorizontalLayout { alignment: center; FileIcon { size: 64px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; dark: root.dark; } }
+                            Text { text: root.preview-message; font-size: 13.5px; color: root.sub; wrap: word-wrap; horizontal-alignment: center; }
+                        }
+                        if root.preview-kind == 1: Image { x: 20px; y: 20px; width: parent.width - 40px; height: parent.height - 40px; source: root.preview-image; image-fit: contain; image-rendering: smooth; }
+                        if root.preview-kind == 2: VerticalLayout {
+                            ScrollView { vertical-stretch: 1; VerticalLayout { alignment: start; spacing: 0px;
+                                HorizontalLayout { spacing: 0px; alignment: start;
+                                    Rectangle { width: 52px; height: 26px; background: root.chosen; border-width: 0.5px; border-color: root.rule; }
+                                    for c in root.sheet-columns: Rectangle { width: 124px; height: 26px; background: root.chosen; border-width: 0.5px; border-color: root.rule;
+                                        Text { text: c; font-size: 11.5px; color: root.sub; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+                                for r in root.sheet-rows: HorizontalLayout { spacing: 0px; alignment: start;
+                                    Rectangle { width: 52px; height: 26px; background: r.focus ? root.focus-row : root.chosen; border-width: 0.5px; border-color: root.rule;
+                                        Text { text: r.number; font-size: 11.5px; color: root.sub; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    for cell in r.cells: Rectangle { width: 124px; height: 26px; clip: true; border-width: 0.5px; border-color: root.rule;
+                                        background: cell.hit ? root.hit-cell : r.focus ? root.focus-row : root.paper;
+                                        Text { x: 6px; width: parent.width - 12px; text: cell.text; font-family: root.installed-font; font-size: 12.5px; color: root.ink; vertical-alignment: center; overflow: elide; }
+                                    }
+                                }
+                            } }
+                            Rectangle { height: 34px; background: root.surface; border-width: 0.5px; border-color: root.rule;
+                                HorizontalLayout { padding-left: 12px; spacing: 4px; alignment: start;
+                                    for tab[t] in root.sheet-tabs: Rectangle { border-radius: 5px; background: t == root.sheet-active ? root.chosen : transparent;
+                                        HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                            Text { text: tab; font-family: root.installed-font; font-size: 12px; font-weight: t == root.sheet-active ? 600 : 400; color: t == root.sheet-active ? root.accent : root.sub; vertical-alignment: center; }
+                                        }
+                                        TouchArea { clicked => { root.sheet-tab(t); } }
+                                    }
                                 }
                             }
                         }
-                        Text {width:44px;horizontal-alignment:right;text:i < 5 ? "Ctrl+" + (i+1) : ""; font-size:12.5px; color:#a3a9b3;}
+                        if root.preview-kind == 3: ScrollView { width: parent.width; height: parent.height;
+                            VerticalLayout { alignment: start; padding: 22px;
+                                Rectangle { background: root.paper; border-radius: 8px; border-width: 1px; border-color: root.rule;
+                                    VerticalLayout { padding-left: 28px; padding-right: 28px; padding-top: 22px; padding-bottom: 22px; spacing: 4px;
+                                        for b in root.text-blocks: Rectangle { border-radius: 5px; background: b.focus ? root.focus-row : transparent;
+                                            VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 5px; padding-bottom: 5px;
+                                                StyledText { text: b.text; default-font-family: root.installed-font; default-font-size: 14px; default-color: root.ink; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    TouchArea { clicked => {root.open(i);} }
                 }
-            } }
-            Rectangle { height:36px; border-width:1px; border-color:root.rule;
-                HorizontalLayout {spacing:8px;padding-left:22px;padding-right:22px; Text {text:root.summon-warning == "" ? root.status : root.summon-warning + " · " + root.status;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {horizontal-stretch:1;} Text{text:root.device;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {width:44px; Text{text:"Settings";font-size:11px;color:root.sub;vertical-alignment:center;} TouchArea{clicked=>{root.settings=true;}}} }
+            }
+            Rectangle { height:34px; border-width:1px; border-color:root.rule;
+                HorizontalLayout {spacing:8px;padding-left:24px;padding-right:24px; Text {text:root.summon-warning == "" ? root.status : root.summon-warning + " · " + root.status;font-size:12px;color:root.sub;vertical-alignment:center;overflow:elide;horizontal-stretch:1;} Text{text:root.device;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {width:52px; Text{text:"Settings";font-size:12px;color:root.sub;vertical-alignment:center;} TouchArea{clicked=>{root.settings=true;}}} }
             }
         }
         }
@@ -431,6 +549,7 @@ fn run() -> anyhow::Result<()> {
             start_index(c.clone(), ui.as_weak());
         }
     }
+    start_preview_worker(ui.as_weak());
     let model = Arc::new(Mutex::new(LauncherModel::default()));
     let (tx, rx) = mpsc::channel::<String>();
     let weak = ui.as_weak();
@@ -496,47 +615,10 @@ fn run() -> anyhow::Result<()> {
                         },
                     ) {
                         Ok((hits, _)) => {
-                            for h in hits {
-                                let source = kbach_core::locations::match_source(&h, &query);
-                                let (name_spans, passage_spans) = match source {
-                                    kbach_core::locations::MatchSource::Filename { spans } => {
-                                        (spans, vec![])
-                                    }
-                                    kbach_core::locations::MatchSource::Text { spans, .. } => (
-                                        vec![],
-                                        spans
-                                            .into_iter()
-                                            .map(|(a, b)| {
-                                                (a + h.loc.len() + 2, b + h.loc.len() + 2)
-                                            })
-                                            .collect(),
-                                    ),
-                                    _ => (vec![], vec![]),
-                                };
-                                let path = root.join(&h.path);
-                                rows.push(Row {
-                                    name_spans,
-                                    passage_spans,
-                                    id: path.to_string_lossy().into(),
-                                    name: path
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .into(),
-                                    path: path.to_string_lossy().into(),
-                                    source: match kbach_core::locations::match_source(&h, &query) {
-                                        kbach_core::locations::MatchSource::Filename { .. } => "",
-                                        kbach_core::locations::MatchSource::Text { .. } => "Text",
-                                        kbach_core::locations::MatchSource::Meaning { .. } => {
-                                            "Meaning"
-                                        }
-                                    }
-                                    .into(),
-                                    passage: format!("{}  {}", h.loc, h.snippet),
-                                    tier: h.tier,
-                                    score: h.score,
-                                });
-                            }
+                            rows.extend(
+                                hits.iter()
+                                    .map(|h| row_from_hit(root.join(&h.path), h, &query)),
+                            );
                         }
                         Err(e) => log(&format!("search: {e:#}")),
                     }
@@ -550,28 +632,29 @@ fn run() -> anyhow::Result<()> {
                         } else {
                             Message::KeywordResults { query: q, rows }
                         });
-                        ui.set_selected(
-                            m.rows
-                                .iter()
-                                .position(|r| Some(&r.id) == m.selected.as_ref())
-                                .unwrap_or(0) as i32,
-                        );
-                        ui.set_rows(ModelRc::new(VecModel::from(
-                            m.rows
-                                .iter()
-                                .map(|r| ResultRow {
-                                    extension: extension(&r.name).into(),
-                                    icon: app_icon(&r.name),
-                                    name: styled(&r.name, &r.name_spans, ui.get_dark()),
-                                    path: kbach_search::display_path(&r.path).into(),
-                                    source: r.source.clone().into(),
-                                    passage: styled(&r.passage, &r.passage_spans, ui.get_dark()),
-                                })
-                                .collect::<Vec<_>>(),
-                        )));
+                        show_rows(&ui, &m);
                     }
                 });
             }
+        }
+    });
+    let sm = model.clone();
+    let sw = ui.as_weak();
+    ui.on_select(move |i| {
+        if let (Ok(mut m), Some(ui)) = (sm.lock(), sw.upgrade()) {
+            if let Some(row) = m.rows.get(i as usize) {
+                m.selected = Some(row.id.clone());
+                ui.set_selected(i);
+                preview_selected(&ui, &m, None);
+            }
+        }
+    });
+    let tw = ui.as_weak();
+    let tm = model.clone();
+    ui.on_sheet_tab(move |t| {
+        if let (Some(ui), Ok(m)) = (tw.upgrade(), tm.lock()) {
+            let tab = ui.get_sheet_tabs().row_data(t as usize).unwrap_or_default();
+            preview_selected(&ui, &m, Some(format!("sheet '{tab}' row 0")));
         }
     });
     let qm = model.clone();
@@ -603,6 +686,7 @@ fn run() -> anyhow::Result<()> {
                                 .position(|r| Some(&r.id) == m.selected.as_ref())
                                 .unwrap_or(0) as i32,
                         );
+                        preview_selected(&ui, &m, None);
                     }
                     "down" => {
                         m.move_selection(1);
@@ -612,6 +696,7 @@ fn run() -> anyhow::Result<()> {
                                 .position(|r| Some(&r.id) == m.selected.as_ref())
                                 .unwrap_or(0) as i32,
                         );
+                        preview_selected(&ui, &m, None);
                     }
                     "open" | "reveal" | "c" => {
                         if let Some(row) =
@@ -684,8 +769,9 @@ fn run() -> anyhow::Result<()> {
         }
     });
     if std::env::args().any(|a| a == "--demo-screenshot") {
-        let location =
-            kbach_core::location::SearchLocation::folder(std::path::Path::new("../demo/corpus"))?;
+        // PROTOTYPE: KBACH_DEMO_FOLDER / KBACH_DEMO_QUERY stress the layouts with longer passages.
+        let folder = std::env::var("KBACH_DEMO_FOLDER").unwrap_or_else(|_| "../demo/corpus".into());
+        let location = kbach_core::location::SearchLocation::folder(std::path::Path::new(&folder))?;
         let mut emb = embed::Embedder::load_with_cpu(&model_path(), true)?;
         let (events, _rx) = mpsc::channel();
         kbach_core::locations::index(
@@ -694,7 +780,8 @@ fn run() -> anyhow::Result<()> {
             &events,
             &std::sync::atomic::AtomicBool::new(false),
         )?;
-        let query = "ការ";
+        let demo_query = std::env::var("KBACH_DEMO_QUERY").unwrap_or_else(|_| "ការ".into());
+        let query = demo_query.as_str();
         let hits = kbach_core::locations::search_with_cpu(
             &[location],
             &model_path(),
@@ -702,7 +789,7 @@ fn run() -> anyhow::Result<()> {
             Opts {
                 meaning: true,
                 rank: Rank::Digup,
-                top: 4,
+                top: 12,
                 gate: 1.5,
             },
             true,
@@ -715,58 +802,16 @@ fn run() -> anyhow::Result<()> {
             ui.set_query("".into());
         }
         if std::env::var_os("KBACH_EMPTY").is_none() {
-            ui.set_rows(ModelRc::new(VecModel::from(
-                hits.into_iter()
-                    .map(|h| {
-                        let name = h
-                            .path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        let (source, passage, name_spans, passage_spans) = match h.match_source {
-                            kbach_core::locations::MatchSource::Filename { spans } => {
-                                ("", String::new(), spans, vec![])
-                            }
-                            kbach_core::locations::MatchSource::Text {
-                                location,
-                                snippet,
-                                spans,
-                            } => {
-                                let offset = location.len() + 2;
-                                (
-                                    "Text",
-                                    format!("{location}  {snippet}"),
-                                    vec![],
-                                    spans
-                                        .into_iter()
-                                        .map(|(a, b)| (a + offset, b + offset))
-                                        .collect(),
-                                )
-                            }
-                            kbach_core::locations::MatchSource::Meaning {
-                                location,
-                                passage,
-                                ..
-                            } => ("Meaning", format!("{location}  {passage}"), vec![], vec![]),
-                        };
-                        ResultRow {
-                            extension: extension(&name).into(),
-                            icon: app_icon(&name),
-                            name: styled(&name, &name_spans, ui.get_dark()),
-                            path: h
-                                .path
-                                .parent()
-                                .unwrap_or(std::path::Path::new(""))
-                                .display()
-                                .to_string()
-                                .into(),
-                            source: source.into(),
-                            passage: styled(&passage, &passage_spans, ui.get_dark()),
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            )));
+            let mut m = LauncherModel::default();
+            m.set_query(query.into());
+            m.apply(Message::MeaningResults {
+                query: query.into(),
+                rows: hits
+                    .iter()
+                    .map(|h| row_from_hit(h.path.clone(), &h.hit, query))
+                    .collect(),
+            });
+            show_rows(&ui, &m);
         }
     }
     let screenshot_timer = slint::Timer::default();
@@ -1007,6 +1052,266 @@ fn app_icon(name: &str) -> slint::Image {
             })
             .clone()
     })
+}
+
+fn row_from_hit(path: std::path::PathBuf, h: &kbach_core::search::Hit, query: &str) -> Row {
+    use kbach_core::locations::MatchSource;
+    let (source, name_spans, passage_spans) = match kbach_core::locations::match_source(h, query) {
+        MatchSource::Filename { spans } => ("", spans, vec![]),
+        MatchSource::Text { spans, .. } => ("Text", vec![], spans),
+        MatchSource::Meaning { .. } => ("Meaning", vec![], vec![]),
+    };
+    Row {
+        name_spans,
+        passage_spans,
+        id: path.to_string_lossy().into(),
+        name: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into(),
+        path: path.to_string_lossy().into(),
+        source: source.into(),
+        location: if source.is_empty() {
+            String::new()
+        } else {
+            h.loc.clone()
+        },
+        passage: h.snippet.clone(),
+        tier: h.tier,
+        score: h.score,
+    }
+}
+
+fn kind_label(name: &str) -> &'static str {
+    match extension(name).to_ascii_lowercase().as_str() {
+        "doc" | "docx" | "odt" | "rtf" | "wps" => "Word document",
+        "xls" | "xlsx" | "xlsm" | "csv" | "ods" | "et" => "Spreadsheet",
+        "ppt" | "pptx" | "odp" | "dps" => "Presentation",
+        "pdf" => "PDF document",
+        "jpg" | "jpeg" | "png" | "tif" | "tiff" | "bmp" | "webp" | "gif" | "avif" | "heic" => {
+            "Picture"
+        }
+        "html" | "htm" => "Web page",
+        _ => "Text file",
+    }
+}
+
+/// `C:\Users\Admin\Documents\iCare\JADE` -> `Documents › iCare › JADE`, the part people recognise.
+fn folder_trail(path: &str) -> String {
+    let display = kbach_search::display_path(path);
+    let parent = std::path::Path::new(&display)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parts: Vec<&str> = parent
+        .split(['\\', '/'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    let tail = parts.len().saturating_sub(3);
+    let mut out = parts[tail..].join("  ›  ");
+    if tail > 0 {
+        out = format!("{}  ›  …  ›  {out}", parts[0]);
+    }
+    out
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{} KB", b >> 10),
+        b => format!("{b} bytes"),
+    }
+}
+
+/// Day-month-year from a timestamp (UTC; good enough for a prototype).
+fn human_date(t: std::time::SystemTime) -> String {
+    let days = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let names = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{day} {} {year}", names[(month - 1) as usize])
+}
+
+/// Pushes the model's rows and selection to the window, and previews the selected file.
+fn show_rows(ui: &Launcher, m: &LauncherModel) {
+    let dark = ui.get_dark();
+    ui.set_selected(
+        m.rows
+            .iter()
+            .position(|r| Some(&r.id) == m.selected.as_ref())
+            .unwrap_or(0) as i32,
+    );
+    let rows: Vec<ResultRow> = m
+        .rows
+        .iter()
+        .map(|r| {
+            let meta = std::fs::metadata(&r.path).ok();
+            ResultRow {
+                extension: extension(&r.name).into(),
+                icon: app_icon(&r.name),
+                name: styled(&r.name, &r.name_spans, dark),
+                folder: folder_trail(&r.path).into(),
+                path: kbach_search::display_path(&r.path).into(),
+                source: r.source.clone().into(),
+                location: r.location.clone().into(),
+                kind: kind_label(&r.name).into(),
+                modified: meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .map(human_date)
+                    .unwrap_or_default()
+                    .into(),
+                size: meta.map(|m| human_size(m.len())).unwrap_or_default().into(),
+            }
+        })
+        .collect();
+    ui.set_rows(ModelRc::new(VecModel::from(rows)));
+    preview_selected(ui, m, None);
+}
+
+struct PreviewRequest {
+    generation: u64,
+    path: std::path::PathBuf,
+    location: String,
+    query: String,
+}
+
+/// The newest preview asked for; a result for an older request is dropped when it arrives.
+static PREVIEW_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREVIEW_REQUESTS: std::sync::OnceLock<Mutex<mpsc::Sender<PreviewRequest>>> =
+    std::sync::OnceLock::new();
+
+/// Loads previews one at a time on its own thread, always skipping to the newest request.
+fn start_preview_worker(weak: slint::Weak<Launcher>) {
+    let (tx, rx) = mpsc::channel::<PreviewRequest>();
+    let _ = PREVIEW_REQUESTS.set(Mutex::new(tx));
+    std::thread::spawn(move || {
+        while let Ok(mut request) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                request = newer;
+            }
+            let preview =
+                kbach_search::preview::load(&request.path, &request.location, &request.query);
+            let generation = request.generation;
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if PREVIEW_GENERATION.load(std::sync::atomic::Ordering::Relaxed) == generation {
+                    show_preview(&ui, preview);
+                }
+            });
+        }
+    });
+}
+
+/// Asks for a preview of the selected row unless that exact preview is already shown or loading.
+/// `location` overrides the row's match location (a sheet tab the person clicked).
+fn preview_selected(ui: &Launcher, m: &LauncherModel, location: Option<String>) {
+    thread_local! {
+        static SHOWN: std::cell::RefCell<Option<(String, String, String)>> = const { std::cell::RefCell::new(None) };
+    }
+    let Some(row) = m
+        .rows
+        .iter()
+        .find(|r| Some(&r.id) == m.selected.as_ref())
+        .or(m.rows.first())
+    else {
+        SHOWN.with(|s| *s.borrow_mut() = None);
+        return;
+    };
+    let key = (
+        row.path.clone(),
+        location.unwrap_or_else(|| row.location.clone()),
+        m.query.clone(),
+    );
+    if SHOWN.with(|s| s.borrow().as_ref() == Some(&key)) {
+        return;
+    }
+    let generation = PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    ui.set_preview_kind(4);
+    if let Some(Ok(tx)) = PREVIEW_REQUESTS.get().map(|t| t.lock()) {
+        let _ = tx.send(PreviewRequest {
+            generation,
+            path: key.0.clone().into(),
+            location: key.1.clone(),
+            query: key.2.clone(),
+        });
+    }
+    SHOWN.with(|s| *s.borrow_mut() = Some(key));
+}
+
+fn show_preview(ui: &Launcher, preview: kbach_search::preview::Preview) {
+    use kbach_search::preview::Preview;
+    match preview {
+        Preview::Message(message) => {
+            ui.set_preview_message(message.into());
+            ui.set_preview_kind(0);
+        }
+        Preview::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &rgba, width, height,
+            );
+            ui.set_preview_image(slint::Image::from_rgba8(buffer));
+            ui.set_preview_kind(1);
+        }
+        Preview::Sheet {
+            tabs,
+            active,
+            columns,
+            rows,
+        } => {
+            let tabs: Vec<slint::SharedString> = tabs.into_iter().map(Into::into).collect();
+            let columns: Vec<slint::SharedString> = columns.into_iter().map(Into::into).collect();
+            let rows: Vec<GridRow> = rows
+                .into_iter()
+                .map(|r| GridRow {
+                    number: r.number.to_string().into(),
+                    focus: r.focus,
+                    cells: ModelRc::new(VecModel::from(
+                        r.cells
+                            .into_iter()
+                            .map(|c| GridCell {
+                                text: c.text.into(),
+                                hit: c.hit,
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                })
+                .collect();
+            ui.set_sheet_tabs(ModelRc::new(VecModel::from(tabs)));
+            ui.set_sheet_active(active as i32);
+            ui.set_sheet_columns(ModelRc::new(VecModel::from(columns)));
+            ui.set_sheet_rows(ModelRc::new(VecModel::from(rows)));
+            ui.set_preview_kind(2);
+        }
+        Preview::Text { blocks } => {
+            let dark = ui.get_dark();
+            let blocks: Vec<TextBlock> = blocks
+                .into_iter()
+                .map(|b| TextBlock {
+                    text: styled(&b.text, &b.spans, dark),
+                    focus: b.focus,
+                })
+                .collect();
+            ui.set_text_blocks(ModelRc::new(VecModel::from(blocks)));
+            ui.set_preview_kind(3);
+        }
+    }
 }
 
 fn extension(name: &str) -> String {
