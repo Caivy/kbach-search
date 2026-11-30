@@ -34,11 +34,23 @@ pub struct LocationHit {
     pub hit: Hit,
     pub match_source: MatchSource,
 }
+/// Every occurrence of the query or of any of its words, so a filename that matched word by word
+/// shows each word highlighted.
 fn spans(text: &str, query: &str) -> Vec<(usize, usize)> {
-    if query.is_empty() {
+    let mut words: Vec<&str> = std::iter::once(query.trim())
+        .chain(query.split_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
         return Vec::new();
     }
-    regex::RegexBuilder::new(&regex::escape(query))
+    words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    let pattern = words
+        .iter()
+        .map(|w| regex::escape(w))
+        .collect::<Vec<_>>()
+        .join("|");
+    regex::RegexBuilder::new(&pattern)
         .case_insensitive(true)
         .build()
         .map(|pattern| {
@@ -48,6 +60,15 @@ fn spans(text: &str, query: &str) -> Vec<(usize, usize)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+#[test]
+fn spans_cover_each_query_word() {
+    let name = "Sales and Marketing Officer.png";
+    let found: Vec<&str> = spans(name, "sale officer")
+        .iter()
+        .map(|&(a, b)| &name[a..b])
+        .collect();
+    assert_eq!(found, ["Sale", "Officer"]);
 }
 /// Map a search hit to its displayed evidence, retaining UTF-8 byte spans.
 pub fn match_source(hit: &Hit, query: &str) -> MatchSource {
@@ -92,7 +113,7 @@ pub fn search_with_cpu(
 ) -> Result<Vec<LocationHit>> {
     let mut out = Vec::new();
     for location in locations {
-        let Some(index) = location.open()? else {
+        let Some(index) = location.open_read()? else {
             continue;
         };
         let root = index.root.clone();

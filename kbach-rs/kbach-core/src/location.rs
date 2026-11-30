@@ -64,19 +64,28 @@ impl SearchLocation {
             Root::Folder(p) => default_db(p),
         }
     }
-    pub fn open(&self) -> Result<Option<Index>> {
+    /// Where the location is mounted right now, if it is connected.
+    fn current_mount(&self) -> Result<Option<PathBuf>> {
         #[cfg(windows)]
         if let Root::Volume { serial, .. } = &self.root {
-            return SystemVolumes
+            return Ok(SystemVolumes
                 .lookup(*serial)?
-                .filter(|v| v.mount.is_dir())
-                .map(|v| Index::open(&v.mount, Some(&self.db_path())))
-                .transpose();
+                .map(|v| v.mount)
+                .filter(|m| m.is_dir()));
         }
-        self.mount()
-            .filter(|p| p.is_dir())
-            .map(|p| Index::open(p, Some(&self.db_path())))
+        Ok(self.mount().filter(|p| p.is_dir()).map(Path::to_path_buf))
+    }
+    pub fn open(&self) -> Result<Option<Index>> {
+        self.current_mount()?
+            .map(|m| Index::open(&m, Some(&self.db_path())))
             .transpose()
+    }
+    /// A read-only view for searching while another connection indexes.
+    pub fn open_read(&self) -> Result<Option<Index>> {
+        match self.current_mount()? {
+            Some(m) => Index::open_read(&m, &self.db_path()),
+            None => Ok(None),
+        }
     }
 }
 #[derive(Debug, Clone)]

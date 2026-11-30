@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha1::Digest as _;
 
 use crate::embed::{self, Embedder};
@@ -240,6 +240,12 @@ pub struct EmbedStats {
     pub seconds: f64,
 }
 
+/// Takes the write lock up front. A deferred transaction that reads before it writes fails with
+/// SQLITE_BUSY_SNAPSHOT when another connection (the embedding thread) commits in between.
+fn begin_immediate(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+}
+
 fn file_sha256(p: &Path) -> Result<String> {
     let mut h = sha2::Sha256::new();
     let mut f = std::fs::File::open(p)?;
@@ -345,6 +351,29 @@ impl Index {
         })
     }
 
+    /// Opens without writing anything, so a searcher never invalidates the indexer's read snapshot.
+    /// None when the index has not been created yet or uses another schema.
+    pub fn open_read(root: &Path, db_path: &Path) -> Result<Option<Index>> {
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("folder not found: {}", root.display()))?;
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.execute_batch("PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY;")?;
+        let index = Index {
+            root,
+            db_path: db_path.to_path_buf(),
+            conn,
+        };
+        Ok((index.meta("schema") == Some(SCHEMA.to_string())).then_some(index))
+    }
+
     pub fn meta(&self, key: &str) -> Option<String> {
         self.conn
             .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
@@ -420,26 +449,41 @@ impl Index {
             .meta("directories")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let report = cache.walk(&self.root, excluded, cancel)?;
-        let tx = self.conn.unchecked_transaction()?;
-        for path in &report.files {
-            crate::scan::check_cancel(cancel)?;
-            let rel = path
-                .strip_prefix(&self.root)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let Ok(md) = path.metadata() else {
-                continue;
-            };
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            self.conn.execute("INSERT OR IGNORE INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status) VALUES(?1,?2,?3,'nameonly',?4,0,'','pending')", params![rel,norm(&name),norm(&stem),md.len() as i64])?;
-        }
+        let root = self.root.clone();
+        let conn = &self.conn;
+        let report = cache.walk_levels(&root, excluded, cancel, |level| {
+            // One commit per directory level: a searcher sees shallow files while deeper ones are listed.
+            let tx = begin_immediate(conn)?;
+            let mut st = conn.prepare_cached(
+                "INSERT OR IGNORE INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status)
+                 VALUES(?1,?2,?3,'nameonly',?4,?5,'','pending')",
+            )?;
+            for entry in level {
+                crate::scan::check_cancel(cancel)?;
+                let rel = entry
+                    .path
+                    .strip_prefix(&root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+                let stem = entry.path.file_stem().unwrap_or_default().to_string_lossy();
+                // The empty sha256 is what makes extraction read the file; mtime here only orders results.
+                st.execute(params![
+                    rel,
+                    norm(&name),
+                    norm(&stem),
+                    entry.size as i64,
+                    entry.mtime as i64
+                ])?;
+            }
+            drop(st);
+            tx.commit()?;
+            Ok(())
+        })?;
         self.conn.execute(
             "INSERT OR REPLACE INTO meta VALUES('directories',?1)",
             [serde_json::to_string(&cache)?],
         )?;
-        tx.commit()?;
         Ok(report)
     }
 
@@ -494,7 +538,7 @@ impl Index {
         let force = self.meta("extract_version").as_deref() != Some(EXTRACT_VERSION);
         stats.directories_read = report.directories_read;
         stats.directories_reused = report.directories_reused;
-        let mut tx = self.conn.unchecked_transaction()?;
+        let mut tx = begin_immediate(&self.conn)?;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(
                 std::thread::available_parallelism()
@@ -694,7 +738,7 @@ impl Index {
             crate::scan::check_cancel(cancel)?;
             tx.commit()?;
             batch_ready(self)?;
-            tx = self.conn.unchecked_transaction()?;
+            tx = begin_immediate(&self.conn)?;
         }
         crate::scan::check_cancel(cancel)?;
         let seen_set: std::collections::HashSet<&String> = seen.iter().collect();

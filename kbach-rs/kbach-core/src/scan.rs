@@ -32,14 +32,26 @@ pub enum IndexStage {
     Embedding { done: usize, total: usize },
     Ready,
 }
+/// Bump when what a listing keeps changes (such as `DOCUMENT_EXTENSIONS`); older caches are dropped.
+const CACHE_VERSION: u32 = 2;
 #[derive(Default, Serialize, Deserialize)]
 pub struct DirectoryCache {
+    #[serde(default)]
+    version: u32,
     dirs: BTreeMap<PathBuf, Listing>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Listing {
     mtime: u128,
-    children: Vec<PathBuf>,
+    children: Vec<Entry>,
+}
+/// A directory child as the listing reported it, so walking needs no extra call per file.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub dir: bool,
+    pub size: u64,
+    pub mtime: u128,
 }
 #[derive(Default)]
 pub struct ScanReport {
@@ -47,19 +59,59 @@ pub struct ScanReport {
     pub directories_read: usize,
     pub directories_reused: usize,
 }
-fn hidden(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        path.symlink_metadata()
-            .map(|m| m.file_attributes() & 6 != 0)
-            .unwrap_or(true)
+fn mtime(md: &std::fs::Metadata) -> u128 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+fn is_document(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        crate::config::DOCUMENT_EXTENSIONS
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(e))
+    })
+}
+/// Lists a directory's subdirectories and document files. Hidden and system entries are left out.
+/// On Windows the entry metadata comes with the listing; elsewhere only documents are stat'ed.
+fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        let path = e.path();
+        let dir = kind.is_dir();
+        if !(dir || kind.is_file() && is_document(&path)) {
+            continue;
+        }
+        #[cfg(windows)]
+        let (md, hidden) = {
+            use std::os::windows::fs::MetadataExt;
+            let Ok(md) = e.metadata() else { continue };
+            let hidden = md.file_attributes() & 6 != 0;
+            (md, hidden)
+        };
+        #[cfg(not(windows))]
+        let hidden = e.file_name().to_string_lossy().starts_with('.');
+        if hidden {
+            continue;
+        }
+        let (size, mtime) = if dir {
+            (0, 0)
+        } else {
+            #[cfg(not(windows))]
+            let Ok(md) = e.metadata() else {
+                continue;
+            };
+            (md.len(), mtime(&md))
+        };
+        out.push(Entry {
+            path,
+            dir,
+            size,
+            mtime,
+        });
     }
-    #[cfg(not(windows))]
-    {
-        path.file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-    }
+    Ok(out)
 }
 impl DirectoryCache {
     pub fn walk(
@@ -68,7 +120,23 @@ impl DirectoryCache {
         excluded: &[PathBuf],
         cancel: &AtomicBool,
     ) -> Result<ScanReport> {
+        self.walk_levels(root, excluded, cancel, |_| Ok(()))
+    }
+    /// Breadth-first walk; `found` receives each level's document files as soon as that level is listed,
+    /// so shallow files become searchable before a large drive finishes walking.
+    pub fn walk_levels(
+        &mut self,
+        root: &Path,
+        excluded: &[PathBuf],
+        cancel: &AtomicBool,
+        mut found: impl FnMut(&[Entry]) -> Result<()>,
+    ) -> Result<ScanReport> {
+        if self.version != CACHE_VERSION {
+            self.dirs.clear();
+            self.version = CACHE_VERSION;
+        }
         let mut report = ScanReport::default();
+        let mut files: Vec<Entry> = Vec::new();
         let mut frontier = vec![root.to_path_buf()];
         let mut next_cache = BTreeMap::new();
         while !frontier.is_empty() {
@@ -76,21 +144,21 @@ impl DirectoryCache {
             let listings: Vec<_> = frontier
                 .par_iter()
                 .map(|dir| -> Result<_> {
-                    let md = dir.metadata()?;
-                    let mtime = md.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
+                    let mtime = mtime(&dir.metadata()?);
                     let cached = self.dirs.get(dir).filter(|l| l.mtime == mtime);
                     let listing = if let Some(l) = cached {
                         l.clone()
                     } else {
-                        let children = std::fs::read_dir(dir)?
-                            .filter_map(|e| e.ok().map(|e| e.path()))
-                            .collect();
-                        Listing { mtime, children }
+                        Listing {
+                            mtime,
+                            children: list(dir)?,
+                        }
                     };
                     Ok((dir.clone(), listing, cached.is_some()))
                 })
                 .collect();
             frontier.clear();
+            let level_start = files.len();
             for item in listings {
                 // Unreadable directories are omitted, never followed through symlinks.
                 let Ok((dir, listing, reused)) = item else {
@@ -101,35 +169,31 @@ impl DirectoryCache {
                 } else {
                     report.directories_read += 1;
                 }
-                for path in &listing.children {
-                    if hidden(path)
-                        || excluded.iter().any(|p| {
-                            if p.is_absolute() {
-                                path.starts_with(p)
-                            } else {
-                                path.strip_prefix(root).unwrap_or(path).starts_with(p)
-                                    || path.file_name() == Some(p.as_os_str())
-                            }
-                        })
-                    {
+                for child in &listing.children {
+                    let path = &child.path;
+                    if excluded.iter().any(|p| {
+                        if p.is_absolute() {
+                            path.starts_with(p)
+                        } else {
+                            path.strip_prefix(root).unwrap_or(path).starts_with(p)
+                                || path.file_name() == Some(p.as_os_str())
+                        }
+                    }) {
                         continue;
                     }
-                    let Ok(md) = path.symlink_metadata() else {
-                        continue;
-                    };
-                    if md.is_dir() {
+                    if child.dir {
                         frontier.push(path.clone());
-                    } else if md.is_file() {
-                        report.files.push(path.clone());
+                    } else {
+                        files.push(child.clone());
                     }
                 }
                 next_cache.insert(dir, listing);
             }
+            found(&files[level_start..])?;
         }
         self.dirs = next_cache;
-        report
-            .files
-            .sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+        files.sort_by_key(|f| std::cmp::Reverse(f.mtime));
+        report.files = files.into_iter().map(|f| f.path).collect();
         Ok(report)
     }
 }

@@ -18,7 +18,7 @@ slint::slint! {
     import "../fonts/NotoSansKhmer.ttf";
     import { LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
     export struct LocationChoice { label: string, checked: bool }
-    export struct ResultRow { name: styled-text, path: string, source: string, passage: styled-text, extension: string }
+    export struct ResultRow { name: styled-text, path: string, source: string, passage: styled-text, extension: string, icon: image }
     export component Launcher inherits Window {
         title: "kbach-search"; width: 640px; height: 420px; no-frame: true;
         in property <bool> dark: false;
@@ -106,7 +106,8 @@ slint::slint! {
                 for row[i] in root.rows: Rectangle { height: row.source == "" ? 65px : 95px;
                     background: i == root.selected ? (root.dark ? #2a2f39 : #edf0f6) : root.surface;
                     HorizontalLayout { padding-top:10px; padding-bottom:10px; padding-left:22px; padding-right:22px; spacing:14px;
-                        Rectangle { width:30px; height:34px; border-radius:5px; background:root.dark ? #2a2e36 : #f1f3f6; border-width:1px; border-color:root.rule; Rectangle {x:6px;y:5px;width:18px;height:3px;background:row.extension == "XLSX" ? #1e8a4c : #2b5fc2;} Text {text:row.extension; font-size:8px; color:#2347c5; horizontal-alignment:center;vertical-alignment:bottom;y:18px;height:12px;} }
+                        if row.icon.width > 0: Image { width:32px; height:32px; source:row.icon; image-rendering:smooth; }
+                        if row.icon.width == 0: Rectangle { width:30px; height:34px; border-radius:5px; background:root.dark ? #2a2e36 : #f1f3f6; border-width:1px; border-color:root.rule; Rectangle {x:6px;y:5px;width:18px;height:3px;background:row.extension == "XLSX" ? #1e8a4c : #2b5fc2;} Text {text:row.extension; font-size:8px; color:#2347c5; horizontal-alignment:center;vertical-alignment:bottom;y:18px;height:12px;} }
                         VerticalLayout { horizontal-stretch:1; min-width:0px; spacing:3px;
                             StyledText {default-font-family:root.installed-font;text:row.name; default-font-size:15.5px; default-color:root.ink; max-lines:1;}
                             Text {text:row.path; font-size:12.5px; color:root.sub; overflow:elide;}
@@ -437,43 +438,38 @@ fn run() -> anyhow::Result<()> {
     let worker_model = model.clone();
     std::thread::spawn(move || {
         let path = model_path();
-        let mut searchers: Vec<(std::path::PathBuf, Searcher)> = Vec::new();
+        // One read-only searcher per location, kept across queries: `search` picks up newly indexed
+        // files itself, so indexing never forces a reload. A location without an index yet is retried.
+        let mut searchers: Vec<Option<(std::path::PathBuf, Searcher)>> = Vec::new();
         let mut pending = None;
-        let mut revision = Vec::new();
-        loop {
-            let query = match pending.take().or_else(|| rx.recv().ok()) {
-                Some(q) => q,
-                None => break,
+        let mut revision: Option<(Vec<String>, bool)> = None;
+        while let Some(query) = pending.take().or_else(|| rx.recv().ok()) {
+            let Ok(c) = worker_config.lock().map(|c| c.clone()) else {
+                break;
             };
-            if let Ok(c) = worker_config.lock() {
-                let current = c
-                    .locations
-                    .iter()
-                    .map(|l| {
-                        (
-                            l.id.clone(),
-                            std::fs::metadata(l.db_path())
-                                .and_then(|m| m.modified())
-                                .ok(),
-                            c.force_cpu,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if current != revision {
-                    searchers.clear();
-                    revision = current;
-                }
+            let current = Some((
+                c.locations.iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
+                c.force_cpu,
+            ));
+            if current != revision {
+                searchers = c.locations.iter().map(|_| None).collect();
+                revision = current;
             }
-            if searchers.is_empty() {
-                if let Ok(c) = worker_config.lock() {
-                    for location in &c.locations {
-                        if let Ok(Some(index)) = location.open() {
+            for (slot, location) in searchers.iter_mut().zip(&c.locations) {
+                if slot.is_none() {
+                    match location.open_read() {
+                        Ok(Some(index)) => {
                             let root = index.root.clone();
-                            if let Ok(mut s) = Searcher::open(index, &path) {
-                                s.set_force_cpu(c.force_cpu);
-                                searchers.push((root, s));
+                            match Searcher::open(index, &path) {
+                                Ok(mut s) => {
+                                    s.set_force_cpu(c.force_cpu);
+                                    *slot = Some((root, s));
+                                }
+                                Err(e) => log(&format!("search open: {e:#}")),
                             }
                         }
+                        Ok(None) => {}
+                        Err(e) => log(&format!("search open: {e:#}")),
                     }
                 }
             }
@@ -489,7 +485,7 @@ fn run() -> anyhow::Result<()> {
                     }
                 }
                 let mut rows = Vec::new();
-                for (root, s) in &mut searchers {
+                for (root, s) in searchers.iter_mut().flatten() {
                     match s.search(
                         &query,
                         Opts {
@@ -565,6 +561,7 @@ fn run() -> anyhow::Result<()> {
                                 .iter()
                                 .map(|r| ResultRow {
                                     extension: extension(&r.name).into(),
+                                    icon: app_icon(&r.name),
                                     name: styled(&r.name, &r.name_spans, ui.get_dark()),
                                     path: kbach_search::display_path(&r.path).into(),
                                     source: r.source.clone().into(),
@@ -755,6 +752,7 @@ fn run() -> anyhow::Result<()> {
                         };
                         ResultRow {
                             extension: extension(&name).into(),
+                            icon: app_icon(&name),
                             name: styled(&name, &name_spans, ui.get_dark()),
                             path: h
                                 .path
@@ -886,6 +884,12 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 stages.insert(id, kbach_core::scan::IndexStage::Idle);
             }
             let mut last_update: Option<std::time::Instant> = None;
+            // Re-running the visible query on every progress tick kept restarting the 350 ms meaning
+            // debounce, so meaning results never arrived while indexing. Rerun on stage changes, or every 2 s.
+            let mut last_rerun: Option<(
+                std::mem::Discriminant<kbach_core::scan::IndexStage>,
+                std::time::Instant,
+            )> = None;
             for (id, stage) in rx {
                 stages.insert(id, stage);
                 let stage = kbach_search::aggregate_stage(stages.values());
@@ -898,6 +902,12 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                     continue;
                 }
                 last_update = Some(std::time::Instant::now());
+                let kind = std::mem::discriminant(&stage);
+                let rerun = last_rerun
+                    .is_none_or(|(k, at)| k != kind || at.elapsed() >= Duration::from_secs(2));
+                if rerun {
+                    last_rerun = Some((kind, std::time::Instant::now()));
+                }
                 let text = match stage {
                     kbach_core::scan::IndexStage::Scanning { files_seen } => {
                         format!("Found {files_seen} files")
@@ -917,7 +927,9 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                         return;
                     }
                     ui.set_status(text.into());
-                    ui.invoke_search(ui.get_query());
+                    if rerun {
+                        ui.invoke_search(ui.get_query());
+                    }
                 });
             }
         });
@@ -970,6 +982,31 @@ fn model_path() -> std::path::PathBuf {
         })
         .filter(|p| p.exists())
         .unwrap_or_else(embed::default_model_path)
+}
+
+/// The registered app's icon for this file's type, looked up once per extension (UI thread only).
+fn app_icon(name: &str) -> slint::Image {
+    thread_local! {
+        static ICONS: std::cell::RefCell<std::collections::HashMap<String, slint::Image>> = Default::default();
+    }
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ICONS.with(|icons| {
+        icons
+            .borrow_mut()
+            .entry(ext)
+            .or_insert_with_key(|_ext| {
+                #[cfg(windows)]
+                let pixels = native::extension_icon(_ext);
+                #[cfg(not(windows))]
+                let pixels: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> = None;
+                pixels.map(slint::Image::from_rgba8).unwrap_or_default()
+            })
+            .clone()
+    })
 }
 
 fn extension(name: &str) -> String {

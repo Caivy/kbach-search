@@ -260,3 +260,96 @@ impl Drop for Instance {
         }
     }
 }
+
+/// The icon Explorer shows for files with this extension: the registered app's, such as Excel's for
+/// `.xlsx`. Asked by extension only, so no file is opened. 32×32 straight-alpha RGBA.
+pub fn extension_icon(ext: &str) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use windows::{
+        core::PCWSTR,
+        Win32::{Storage::FileSystem::FILE_ATTRIBUTE_NORMAL, UI::Shell::*},
+    };
+    let name: Vec<u16> = format!("file.{ext}").encode_utf16().chain([0]).collect();
+    let mut info = SHFILEINFOW::default();
+    let found = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(name.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    if found == 0 || info.hIcon.is_invalid() {
+        return None;
+    }
+    let pixels = icon_pixels(info.hIcon);
+    unsafe {
+        let _ = DestroyIcon(info.hIcon);
+    }
+    pixels
+}
+
+fn icon_pixels(icon: HICON) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use windows::Win32::Graphics::Gdi::*;
+    let mut parts = ICONINFO::default();
+    unsafe { GetIconInfo(icon, &mut parts) }.ok()?;
+    let mut bitmap = BITMAP::default();
+    let read = unsafe {
+        GetObjectW(
+            parts.hbmColor.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bitmap as *mut BITMAP as *mut _),
+        )
+    };
+    let (w, h) = (bitmap.bmWidth, bitmap.bmHeight);
+    let mut bgra = vec![0u8; (w.max(0) * h.max(0) * 4) as usize];
+    let mut format = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dc = unsafe { CreateCompatibleDC(None) };
+    let lines = if read == 0 || w <= 0 || h <= 0 {
+        0
+    } else {
+        unsafe {
+            GetDIBits(
+                dc,
+                parts.hbmColor,
+                0,
+                h as u32,
+                Some(bgra.as_mut_ptr() as *mut _),
+                &mut format,
+                DIB_RGB_COLORS,
+            )
+        }
+    };
+    unsafe {
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(parts.hbmColor.into());
+        let _ = DeleteObject(parts.hbmMask.into());
+    }
+    if lines == 0 {
+        return None;
+    }
+    // Old 24-bit icons carry no alpha at all; show them opaque rather than invisible.
+    let (pixels, _) = bgra.as_chunks::<4>();
+    let has_alpha = pixels.iter().any(|p| p[3] != 0);
+    let mut out = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w as u32, h as u32);
+    for (dst, src) in out.make_mut_slice().iter_mut().zip(pixels) {
+        *dst = slint::Rgba8Pixel {
+            r: src[2],
+            g: src[1],
+            b: src[0],
+            a: if has_alpha { src[3] } else { 255 },
+        };
+    }
+    Some(out)
+}

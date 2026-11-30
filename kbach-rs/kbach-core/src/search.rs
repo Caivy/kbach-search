@@ -1,15 +1,16 @@
-//! Hybrid search. Pinned lexical tiers (5 exact identifier / exact filename, 4 filename prefix,
-//! 3 filename / content substring incl. mid-word Khmer, 2 short-query content match) always rank above
-//! scored results. Scored results use DigUp's `z + 2·coverage^1.5` (ID-like: `0.5·z + 4·coverage^1.5`),
+//! Hybrid search. Pinned lexical tiers always rank above scored results, filename before content
+//! (Gety's order): 6 exact filename / exact identifier, 5 filename prefix, 4 filename contains the query
+//! or every query word, 3 content substring incl. mid-word Khmer, 2 short-query content match.
+//! Equal hits prefer the most recently modified file. Scored results use DigUp's `z + 2·coverage^1.5` (ID-like: `0.5·z + 4·coverage^1.5`),
 //! or the Python MVP's reciprocal-rank fusion with `Rank::Rrf`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rayon::prelude::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::embed::{self, model_spec, Embedder, ModelSpec, DEFAULT_MODEL_ID};
@@ -52,6 +53,8 @@ pub struct Hit {
     /// DigUp folds results scoring under half the top scored hit into "weaker matches".
     pub weak: bool,
     #[serde(skip)]
+    mtime: i64,
+    #[serde(skip)]
     pid: Option<i64>,
     #[serde(skip)]
     needle: Option<String>,
@@ -70,18 +73,30 @@ struct FileInfo {
     path: String,
     name: String,
     stem: String,
+    mtime: i64,
 }
 
+/// A passage that matched, with its file read in the same statement so the two always agree.
+struct PassageMatch {
+    pid: i64,
+    file: i64,
+    /// 0 is the filename passage: matched for coverage, never reported as a content match.
+    ord: i64,
+    bm25: f64,
+}
+
+/// Searches one index while another connection may still be writing it. Every map is keyed by
+/// `files.id`; rows the indexer added since the last `refresh` are skipped, never looked up blindly.
 pub struct Searcher {
     conn: Connection,
-    files: Vec<FileInfo>,
-    pid_file: HashMap<i64, usize>,
-    /// Filename passages (ord 0): matched for coverage, but not reported as "content substring".
-    name_pids: HashSet<i64>,
+    files: HashMap<i64, FileInfo>,
+    max_file_id: i64,
     mat: Vec<f32>,
     row_pid: Vec<i64>,
-    row_file: Vec<usize>,
+    row_file: Vec<i64>,
     files_with_vec: usize,
+    vectors_done: i64,
+    vectors_loaded: Option<Instant>,
     model_path: std::path::PathBuf,
     spec: &'static ModelSpec,
     include_filename: bool,
@@ -117,63 +132,123 @@ impl Searcher {
         include_filename: bool,
     ) -> Result<Searcher> {
         let t0 = Instant::now();
-        let index_fingerprint = idx.meta("fingerprint");
-        let conn = idx.conn;
-        let mut files = Vec::new();
-        let mut file_idx = HashMap::new();
-        {
-            let mut st =
-                conn.prepare("SELECT id, path, name_norm, stem_norm FROM files ORDER BY path")?;
-            let rows = st.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-            for r in rows {
-                let (id, path, name, stem) = r?;
-                file_idx.insert(id, files.len());
-                files.push(FileInfo { path, name, stem });
-            }
-        }
-        let (mut pid_file, mut name_pids) = (HashMap::new(), HashSet::new());
-        let (mut mat, mut row_pid, mut row_file) = (Vec::new(), Vec::new(), Vec::new());
-        {
-            let mut st = conn.prepare("SELECT id, file_id, ord, vec FROM passages")?;
-            let mut rows = st.query([])?;
-            while let Some(r) = rows.next()? {
-                let (pid, fid, ord): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                let fi = file_idx[&fid];
-                pid_file.insert(pid, fi);
-                if ord == 0 {
-                    name_pids.insert(pid);
-                }
-                if let Some(b) = r.get_ref(3)?.as_blob_or_null()? {
-                    if b.len() == spec.dim * 2 {
-                        embed::from_f16_bytes(b, &mut mat);
-                        row_pid.push(pid);
-                        row_file.push(fi);
-                    }
-                }
-            }
-        }
-        let files_with_vec = row_file.iter().collect::<HashSet<_>>().len();
-        Ok(Searcher {
-            conn,
+        let mut searcher = Searcher {
+            index_fingerprint: idx.meta("fingerprint"),
+            conn: idx.conn,
             spec,
             include_filename,
-            files,
-            pid_file,
-            name_pids,
-            mat,
-            row_pid,
-            row_file,
-            files_with_vec,
+            files: HashMap::new(),
+            max_file_id: 0,
+            mat: Vec::new(),
+            row_pid: Vec::new(),
+            row_file: Vec::new(),
+            files_with_vec: 0,
+            vectors_done: -1,
+            vectors_loaded: None,
             model_path: model_path.to_path_buf(),
-            index_fingerprint,
             embedder: None,
             force_cpu: false,
             qcache: HashMap::new(),
-            open_ms: t0.elapsed().as_secs_f64() * 1e3,
+            open_ms: 0.0,
             model_ms: 0.0,
-        })
+        };
+        searcher.refresh()?;
+        searcher.refresh_vectors(Duration::ZERO)?;
+        searcher.open_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(searcher)
+    }
+
+    /// Picks up files the indexer added since the last call, reading only the new rows. A full
+    /// reload happens only when files were removed. Cheap enough to call before every query.
+    pub fn refresh(&mut self) -> Result<()> {
+        let (count, max): (i64, i64) = self.conn.query_row(
+            "SELECT count(*), coalesce(max(id), 0) FROM files",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if max != self.max_file_id {
+            self.load_files_after(self.max_file_id)?;
+        }
+        if self.files.len() as i64 != count {
+            self.files.clear();
+            self.load_files_after(0)?;
+        }
+        Ok(())
+    }
+
+    fn load_files_after(&mut self, id: i64) -> Result<()> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, path, name_norm, stem_norm, coalesce(mtime_ns, 0) FROM files WHERE id > ?1",
+        )?;
+        let rows = st.query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                FileInfo {
+                    path: r.get(1)?,
+                    name: r.get(2)?,
+                    stem: r.get(3)?,
+                    mtime: r.get(4)?,
+                },
+            ))
+        })?;
+        self.max_file_id = id;
+        for row in rows {
+            let (id, info) = row?;
+            self.max_file_id = self.max_file_id.max(id);
+            self.files.insert(id, info);
+        }
+        Ok(())
+    }
+
+    /// Reloads meaning vectors when more passages have been embedded, at most once per `every`.
+    /// Only passages with a vector are read, never the passage text.
+    pub fn refresh_vectors(&mut self, every: Duration) -> Result<()> {
+        if self
+            .vectors_loaded
+            .is_some_and(|loaded| loaded.elapsed() < every)
+        {
+            return Ok(());
+        }
+        let done: i64 = self.conn.query_row(
+            "SELECT count(*) FROM passages WHERE embed='done'",
+            [],
+            |r| r.get(0),
+        )?;
+        self.vectors_loaded = Some(Instant::now());
+        if done == self.vectors_done {
+            return Ok(());
+        }
+        let fingerprint: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key='fingerprint'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if fingerprint != self.index_fingerprint {
+            self.embedder = None;
+            self.qcache.clear();
+            self.index_fingerprint = fingerprint;
+        }
+        let (mut mat, mut row_pid, mut row_file) = (Vec::new(), Vec::new(), Vec::new());
+        let mut st = self
+            .conn
+            .prepare("SELECT id, file_id, vec FROM passages WHERE embed='done'")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(b) = r.get_ref(2)?.as_blob_or_null()? {
+                if b.len() == self.spec.dim * 2 {
+                    embed::from_f16_bytes(b, &mut mat);
+                    row_pid.push(r.get(0)?);
+                    row_file.push(r.get(1)?);
+                }
+            }
+        }
+        drop(rows);
+        drop(st);
+        self.files_with_vec = row_file.iter().collect::<HashSet<_>>().len();
+        (self.mat, self.row_pid, self.row_file) = (mat, row_pid, row_file);
+        self.vectors_done = done;
+        Ok(())
     }
 
     pub fn n_files(&self) -> usize {
@@ -226,41 +301,58 @@ impl Searcher {
         Ok((v, false))
     }
 
-    fn fts_rows(&self, sql_match: &str) -> Result<Vec<(i64, f64)>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ?1")?;
-        let rows = st.query_map([sql_match], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    fn fts_rows(&self, sql_match: &str) -> Result<Vec<PassageMatch>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT fts.rowid, bm25(fts), p.file_id, p.ord FROM fts JOIN passages p ON p.id = fts.rowid
+             WHERE fts MATCH ?1",
+        )?;
+        let rows = st.query_map([sql_match], |r| {
+            Ok(PassageMatch {
+                pid: r.get(0)?,
+                bm25: r.get(1)?,
+                file: r.get(2)?,
+                ord: r.get(3)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Passages containing normalised `t` anywhere: trigram FTS for >= 3 code points, else a LIKE-style scan.
-    fn containing(&self, t: &str) -> Result<Vec<i64>> {
+    fn containing(&self, t: &str) -> Result<Vec<PassageMatch>> {
         if t.chars().count() >= 3 {
-            return Ok(self
-                .fts_rows(&fts_phrase(t))?
-                .into_iter()
-                .map(|r| r.0)
-                .collect());
+            return self.fts_rows(&fts_phrase(t));
         }
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT rowid FROM fts WHERE instr(body, ?1) > 0 LIMIT 2000")?;
-        let rows = st.query_map([t], |r| r.get(0))?;
+        let mut st = self.conn.prepare_cached(
+            "SELECT fts.rowid, p.file_id, p.ord FROM fts JOIN passages p ON p.id = fts.rowid
+             WHERE instr(fts.body, ?1) > 0 LIMIT 2000",
+        )?;
+        let rows = st.query_map([t], |r| {
+            Ok(PassageMatch {
+                pid: r.get(0)?,
+                file: r.get(1)?,
+                ord: r.get(2)?,
+                bm25: 0.0,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Records a match for file `id`; a file newer than the last `refresh` waits for the next query.
     fn put(
-        hits: &mut HashMap<usize, Hit>,
-        fi: usize,
-        path: &str,
+        &self,
+        hits: &mut HashMap<i64, Hit>,
+        id: i64,
         tier: u8,
         reason: &str,
         pid: Option<i64>,
         needle: Option<&str>,
     ) {
-        let h = hits.entry(fi).or_insert_with(|| Hit {
-            path: path.to_string(),
+        let Some(file) = self.files.get(&id) else {
+            return;
+        };
+        let h = hits.entry(id).or_insert_with(|| Hit {
+            path: file.path.clone(),
+            mtime: file.mtime,
             tier: 0,
             reason: String::new(),
             loc: String::new(),
@@ -282,56 +374,47 @@ impl Searcher {
         }
     }
 
-    fn lexical_tiers(&self, query: &str, q: &str, hits: &mut HashMap<usize, Hit>) -> Result<()> {
+    fn lexical_tiers(&self, query: &str, q: &str, hits: &mut HashMap<i64, Hit>) -> Result<()> {
         let qlen = q.chars().count();
         if qlen < 2 {
             return Ok(());
         }
-        let names: Vec<_> = self
+        let words = terms(q);
+        let names: Vec<(i64, u8, &str)> = self
             .files
             .par_iter()
-            .enumerate()
-            .filter(|(_, f)| f.name.contains(q) || f.stem == q)
+            .filter_map(|(id, f)| {
+                let (tier, reason) = if f.name == q || f.stem == q {
+                    (6, "exact filename")
+                } else if f.name.starts_with(q) || f.stem.starts_with(q) {
+                    (5, "filename prefix")
+                } else if f.name.contains(q) {
+                    (4, "filename substring")
+                } else if words.len() > 1 && words.iter().all(|w| f.name.contains(w.as_str())) {
+                    (4, "filename words")
+                } else {
+                    return None;
+                };
+                Some((*id, tier, reason))
+            })
             .collect();
-        for (fi, f) in names {
-            if f.name == q || f.stem == q {
-                Self::put(hits, fi, &f.path, 5, "exact filename", None, None);
-            } else if f.name.starts_with(q) || f.stem.starts_with(q) {
-                Self::put(hits, fi, &f.path, 4, "filename prefix", None, None);
-            } else if f.name.contains(q) {
-                Self::put(hits, fi, &f.path, 3, "filename substring", None, None);
-            }
+        for (id, tier, reason) in names {
+            self.put(hits, id, tier, reason, None, None);
         }
         if is_identifier_query(query) {
             let mut st = self.conn.prepare_cached(
-                "SELECT passage_id, ident = ?1 FROM idents WHERE ident >= ?1 AND ident < ?2",
+                "SELECT i.passage_id, i.ident = ?1, p.file_id FROM idents i JOIN passages p ON p.id = i.passage_id
+                 WHERE i.ident >= ?1 AND i.ident < ?2",
             )?;
             let hi = format!("{q}\u{10ffff}");
-            let rows: Vec<(i64, bool)> = st
-                .query_map([q, hi.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            let rows: Vec<(i64, bool, i64)> = st
+                .query_map([q, hi.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            for (pid, exact) in rows {
-                let fi = self.pid_file[&pid];
+            for (pid, exact, file) in rows {
                 if exact {
-                    Self::put(
-                        hits,
-                        fi,
-                        &self.files[fi].path,
-                        5,
-                        "exact identifier",
-                        Some(pid),
-                        Some(q),
-                    );
+                    self.put(hits, file, 6, "exact identifier", Some(pid), Some(q));
                 } else if qlen >= 3 {
-                    Self::put(
-                        hits,
-                        fi,
-                        &self.files[fi].path,
-                        3,
-                        "identifier prefix",
-                        Some(pid),
-                        Some(q),
-                    );
+                    self.put(hits, file, 3, "identifier prefix", Some(pid), Some(q));
                 }
             }
         }
@@ -340,26 +423,17 @@ impl Searcher {
         } else {
             (2, "short content match")
         };
-        for pid in self.containing(q)? {
-            if !self.name_pids.contains(&pid) {
-                let fi = self.pid_file[&pid];
-                Self::put(
-                    hits,
-                    fi,
-                    &self.files[fi].path,
-                    tier,
-                    reason,
-                    Some(pid),
-                    Some(q),
-                );
+        for m in self.containing(q)? {
+            if m.ord != 0 {
+                self.put(hits, m.file, tier, reason, Some(m.pid), Some(q));
             }
         }
         Ok(())
     }
 
     /// Best cosine per file (and which passage), for files that have vectors.
-    fn semantic(&self, qv: &[f32]) -> HashMap<usize, (f32, i64)> {
-        let mut best: HashMap<usize, (f32, i64)> = HashMap::new();
+    fn semantic(&self, qv: &[f32]) -> HashMap<i64, (f32, i64)> {
+        let mut best: HashMap<i64, (f32, i64)> = HashMap::new();
         for (row, v) in self.mat.chunks_exact(self.spec.dim).enumerate() {
             let s: f32 = v.iter().zip(qv).map(|(a, b)| a * b).sum();
             let e = best.entry(self.row_file[row]).or_insert((f32::MIN, 0));
@@ -374,22 +448,22 @@ impl Searcher {
         let t0 = Instant::now();
         let mut tm = Timing::default();
         let q = norm(query).trim().to_string();
-        let mut hits: HashMap<usize, Hit> = HashMap::new();
+        let mut hits: HashMap<i64, Hit> = HashMap::new();
+        self.refresh()?;
         self.lexical_tiers(query, &q, &mut hits)?;
 
         // Word coverage + BM25 over the trigram index (DigUp mode only).
-        let mut cov: HashMap<usize, f32> = HashMap::new();
-        let mut bm: HashMap<usize, (f64, i64)> = HashMap::new();
+        let mut cov: HashMap<i64, f32> = HashMap::new();
+        let mut bm: HashMap<i64, (f64, i64)> = HashMap::new();
         let ts = terms(&q);
         if o.rank == Rank::Digup && !ts.is_empty() {
-            let mut first_pid: HashMap<usize, (i64, String)> = HashMap::new();
+            let mut first_pid: HashMap<i64, (i64, String)> = HashMap::new();
             for t in &ts {
                 let mut seen = HashSet::new();
-                for pid in self.containing(t)? {
-                    let fi = self.pid_file[&pid];
-                    if seen.insert(fi) {
-                        *cov.entry(fi).or_default() += 1.0 / ts.len() as f32;
-                        first_pid.entry(fi).or_insert((pid, t.clone()));
+                for m in self.containing(t)? {
+                    if seen.insert(m.file) {
+                        *cov.entry(m.file).or_default() += 1.0 / ts.len() as f32;
+                        first_pid.entry(m.file).or_insert((m.pid, t.clone()));
                     }
                 }
             }
@@ -399,11 +473,10 @@ impl Searcher {
                 .map(|t| fts_phrase(t))
                 .collect();
             if !long.is_empty() {
-                for (pid, score) in self.fts_rows(&long.join(" OR "))? {
-                    let fi = self.pid_file[&pid];
-                    let e = bm.entry(fi).or_insert((f64::MAX, pid));
-                    if score < e.0 {
-                        *e = (score, pid);
+                for m in self.fts_rows(&long.join(" OR "))? {
+                    let e = bm.entry(m.file).or_insert((f64::MAX, m.pid));
+                    if m.bm25 < e.0 {
+                        *e = (m.bm25, m.pid);
                     }
                 }
             }
@@ -422,27 +495,23 @@ impl Searcher {
                         .map(|(_, p)| (*p, None))
                         .unwrap_or((first_pid[fi].0, Some(first_pid[fi].1.clone())));
                     let needle = t.or_else(|| ts.first().cloned());
-                    Self::put(
-                        &mut hits,
-                        *fi,
-                        &self.files[*fi].path,
-                        0,
-                        "",
-                        Some(pid),
-                        needle.as_deref(),
-                    );
-                    let h = hits.get_mut(fi).unwrap();
-                    h.coverage = *c;
-                    h.bm25 = bm.get(fi).map(|b| b.0);
+                    self.put(&mut hits, *fi, 0, "", Some(pid), needle.as_deref());
+                    if let Some(h) = hits.get_mut(fi) {
+                        h.coverage = *c;
+                        h.bm25 = bm.get(fi).map(|b| b.0);
+                    }
                 }
             }
         }
         tm.lexical_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         // Meaning. Identifier-shaped queries are lexical-only: embeddings only add noise there.
+        if o.meaning {
+            self.refresh_vectors(Duration::from_secs(30))?;
+        }
         let use_meaning =
             o.meaning && !is_identifier_query(query) && self.files_with_vec >= 3 && !q.is_empty();
-        let mut zs: HashMap<usize, (f32, f32, i64)> = HashMap::new();
+        let mut zs: HashMap<i64, (f32, f32, i64)> = HashMap::new();
         if use_meaning {
             let te = Instant::now();
             let (qv, cached) = self.query_vec(query)?;
@@ -479,15 +548,7 @@ impl Searcher {
                 };
                 for (fi, (z, c, pid)) in &zs {
                     if *z >= o.gate && !hits.contains_key(fi) {
-                        Self::put(
-                            &mut hits,
-                            *fi,
-                            &self.files[*fi].path,
-                            0,
-                            "",
-                            Some(*pid),
-                            None,
-                        );
+                        self.put(&mut hits, *fi, 0, "", Some(*pid), None);
                     }
                     if let Some(h) = hits.get_mut(fi) {
                         h.z = Some(*z);
@@ -516,22 +577,14 @@ impl Searcher {
             Rank::Rrf => {
                 let top_z = zs.values().map(|v| v.0).fold(f32::MIN, f32::max);
                 if !zs.is_empty() && top_z >= o.gate {
-                    let mut ranked: Vec<(&usize, &(f32, f32, i64))> = zs.iter().collect();
+                    let mut ranked: Vec<(&i64, &(f32, f32, i64))> = zs.iter().collect();
                     ranked.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
                     for (r, (fi, (z, c, pid))) in ranked.into_iter().take(TOP_PER_MODEL).enumerate()
                     {
                         if !hits.contains_key(fi) {
-                            Self::put(
-                                &mut hits,
-                                *fi,
-                                &self.files[*fi].path,
-                                0,
-                                "meaning",
-                                Some(*pid),
-                                None,
-                            );
+                            self.put(&mut hits, *fi, 0, "meaning", Some(*pid), None);
                         }
-                        let h = hits.get_mut(fi).unwrap();
+                        let Some(h) = hits.get_mut(fi) else { continue };
                         h.z = Some(*z);
                         h.cos = Some(*c);
                         h.score += 1.0 / (RRF_K + r as f32 + 1.0);
@@ -547,6 +600,7 @@ impl Searcher {
                 .cmp(&a.tier)
                 .then(b.score.total_cmp(&a.score))
                 .then(bm(a).total_cmp(&bm(b)))
+                .then(b.mtime.cmp(&a.mtime))
                 .then(a.path.cmp(&b.path))
         });
         let top_scored = out
@@ -579,8 +633,14 @@ impl Searcher {
         let mut st = self
             .conn
             .prepare_cached("SELECT ord, text, unit_locs FROM passages WHERE id=?1")?;
-        let (ord, text, locs): (i64, String, String) =
-            st.query_row([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        // The indexer may have re-extracted the file since the match; show it by name then.
+        let Some((ord, text, locs)): Option<(i64, String, String)> = st
+            .query_row([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+        else {
+            h.pid = None;
+            return self.fill_location(h);
+        };
         let lines: Vec<&str> = text.split('\n').collect();
         let locs: Vec<&str> = locs.split('\n').collect();
         if ord == 0 {

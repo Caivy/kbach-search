@@ -9,7 +9,7 @@ The text the person types to find files.
 _Avoid_: search term, keyword (keyword is a kind of match)
 
 **Search location**:
-A whole drive (such as `D:\`) or a single folder the person chose to make searchable; every file under it, except excluded folders, is a candidate result.
+A whole drive (such as `D:\`) or a single folder the person chose to make searchable; every document under it (office files, text, PDF, web pages and images), except in excluded folders, is a candidate result.
 _Avoid_: indexed folder, library, root, source, corpus (corpus is only the test/demo sets)
 
 **Excluded folder**:

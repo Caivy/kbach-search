@@ -36,7 +36,11 @@ impl Default for LauncherModel {
     }
 }
 impl LauncherModel {
+    /// Rerunning the same query (as indexing progresses) keeps the rows and selection until new rows arrive.
     pub fn set_query(&mut self, query: String) {
+        if query == self.query {
+            return;
+        }
         self.query = query;
         self.rows.clear();
         self.selected = None;
@@ -164,6 +168,24 @@ mod tests {
         assert_eq!(m.rows.len(), 3);
         assert_eq!(m.shortcut(1).map(|r| r.id.as_str()), Some("c"));
         assert!(m.shortcut(6).is_none());
+    }
+    #[test]
+    fn rerunning_the_same_query_keeps_the_selection() {
+        let mut m = LauncherModel::default();
+        m.set_query("rent".into());
+        m.apply(Message::KeywordResults {
+            query: "rent".into(),
+            rows: vec![row("a", 3), row("b", 2)],
+        });
+        m.move_selection(1);
+        m.set_query("rent".into());
+        m.apply(Message::KeywordResults {
+            query: "rent".into(),
+            rows: vec![row("a", 3), row("new", 3), row("b", 2)],
+        });
+        assert_eq!(m.selected.as_deref(), Some("b"));
+        m.set_query("rents".into());
+        assert!(m.rows.is_empty() && m.selected.is_none());
     }
     #[test]
     fn summon_requires_release_and_no_intervening_key() {

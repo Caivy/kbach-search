@@ -4,7 +4,7 @@ use kbach_core::{
     location::{Root, SearchLocation},
     locations,
     scan::DirectoryCache,
-    search::{Opts, Rank},
+    search::{Opts, Rank, Searcher},
 };
 use std::{path::Path, sync::atomic::AtomicBool};
 #[test]
@@ -79,7 +79,7 @@ fn opts() -> Opts {
 fn config_roundtrip_and_merged_ranking() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut locations = Vec::new();
-    for (folder, file) in [("a", "invoice.txt"), ("b", "invoice later.bin")] {
+    for (folder, file) in [("a", "invoice.txt"), ("b", "invoice later.png")] {
         let root = dir.path().join(folder);
         std::fs::create_dir(&root)?;
         std::fs::write(root.join(file), "hello text content here")?;
@@ -304,5 +304,104 @@ fn extraction_reports_progress_while_another_file_is_blocked() -> anyhow::Result
         writer.join().unwrap(),
         "progress waited for the blocked file"
     );
+    Ok(())
+}
+
+#[test]
+fn filename_matches_rank_above_content_matches_and_programs_are_not_listed() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("AMEEncodingLog.txt"),
+        "log line: sale officer poster exported",
+    )?;
+    std::fs::write(dir.path().join("Sales and Marketing Officer.png"), b"png")?;
+    std::fs::write(dir.path().join("sale officer.dll"), b"MZ")?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    index.scan(|_| {})?;
+    let mut searcher = Searcher::open(index, Path::new("unused"))?;
+    let (hits, _) = searcher.search("sale officer", opts())?;
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["Sales and Marketing Officer.png", "AMEEncodingLog.txt"]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_open_searcher_sees_files_indexed_after_it_opened() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join(".index.sqlite");
+    std::fs::write(dir.path().join("first.txt"), "first file")?;
+    let mut index = Index::open(dir.path(), Some(&db))?;
+    index.scan(|_| {})?;
+    let mut searcher = Searcher::open(
+        Index::open_read(dir.path(), &db)?.unwrap(),
+        Path::new("unused"),
+    )?;
+    assert!(searcher.search("budget", opts())?.0.is_empty());
+    std::fs::write(
+        dir.path().join("budget 2026.xlsx"),
+        b"not really a workbook",
+    )?;
+    std::fs::write(dir.path().join("notes.txt"), "the budget is approved")?;
+    index.scan(|_| {})?;
+    let (hits, _) = searcher.search("budget", opts())?;
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["budget 2026.xlsx", "notes.txt"]);
+    // A removal and an addition between two queries leave the file count unchanged.
+    std::fs::remove_file(dir.path().join("budget 2026.xlsx"))?;
+    std::fs::write(dir.path().join("budget 2027.xlsx"), b"next year")?;
+    index.scan(|_| {})?;
+    let (hits, _) = searcher.search("budget", opts())?;
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["budget 2027.xlsx", "notes.txt"]);
+    Ok(())
+}
+
+#[test]
+fn opening_a_searcher_does_not_break_an_indexer_mid_transaction() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join(".index.sqlite");
+    std::fs::write(dir.path().join("a.txt"), "alpha")?;
+    let mut index = Index::open(dir.path(), Some(&db))?;
+    index.scan(|_| {})?;
+    // A deferred transaction that has read: any commit by another connection now would make its
+    // first write fail with SQLITE_BUSY_SNAPSHOT.
+    let tx = index.conn.unchecked_transaction()?;
+    tx.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))?;
+    let _searcher = Searcher::open(
+        Index::open_read(dir.path(), &db)?.unwrap(),
+        Path::new("unused"),
+    )?;
+    tx.execute("UPDATE files SET size = size", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn an_index_from_before_document_types_drops_program_files_on_the_next_scan() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("setup.dll"), b"MZ")?;
+    std::fs::write(dir.path().join("report.txt"), "quarterly report")?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    // As the previous version left it: every file listed, with a directory cache in the old shape.
+    index.conn.execute(
+        "INSERT INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status)
+         VALUES('setup.dll','setup.dll','setup','nameonly',2,1,'name-2-1','name-only')",
+        [],
+    )?;
+    index.conn.execute(
+        "INSERT INTO meta VALUES('directories', '{\"dirs\":{}}')",
+        [],
+    )?;
+    index.scan(|_| {})?;
+    let paths: Vec<String> = index
+        .conn
+        .prepare("SELECT path FROM files ORDER BY path")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(paths, ["report.txt"]);
     Ok(())
 }
