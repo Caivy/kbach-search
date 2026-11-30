@@ -36,6 +36,7 @@ pub enum Kind {
     Docx,
     Sheet,
     Pdf,
+    Slides,
     /// Legacy / unsupported office formats: findable by filename only.
     NameOnly,
 }
@@ -47,7 +48,8 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
         "docx" => Kind::Docx,
         "xlsx" | "xlsm" | "xls" => Kind::Sheet,
         "pdf" => Kind::Pdf,
-        "doc" | "ppt" | "pptx" | "rtf" | "odt" => Kind::NameOnly,
+        "pptx" => Kind::Slides,
+        "doc" | "ppt" | "rtf" | "odt" => Kind::NameOnly,
         _ => return None,
     })
 }
@@ -58,6 +60,7 @@ pub fn extract(path: &Path, kind: Kind) -> Result<Extraction> {
         Kind::Docx => docx(path),
         Kind::Sheet => sheet(path),
         Kind::Pdf => pdf(path),
+        Kind::Slides => slides(path),
         Kind::NameOnly => bail!(
             "legacy format: indexed by filename only (save as .docx/.xlsx to search its text)"
         ),
@@ -508,8 +511,155 @@ fn spreadsheet_ml(path: &Path) -> Result<Extraction> {
     Ok(ex)
 }
 
-/// PDF via poppler's `pdftotext -layout` (pypdf-style extraction garbles shaped Khmer). One unit per page.
+/// Resolves an XML entity or character reference inside text.
+fn general_ref(r: &quick_xml::events::BytesRef) -> String {
+    if let Ok(Some(c)) = r.resolve_char_ref() {
+        return c.to_string();
+    }
+    match &**r {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        _ => "",
+    }
+    .to_string()
+}
+
+/// The slide XML files of a `.pptx`, in the order the deck shows them.
+fn slide_names<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Vec<String>> {
+    let mut read = |name: &str| -> Option<String> {
+        let mut s = String::new();
+        zip.by_name(name).ok()?.read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    let attr = |e: &quick_xml::events::BytesStart, key: &str| {
+        e.attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == key)
+            .map(|a| a.value.into_owned())
+    };
+    let mut ordered = Vec::new();
+    if let (Some(pres), Some(rels)) = (
+        read("ppt/presentation.xml"),
+        read("ppt/_rels/presentation.xml.rels"),
+    ) {
+        let mut targets = std::collections::HashMap::new();
+        let mut rd = quick_xml::Reader::from_str(&rels);
+        while let Ok(ev) = rd.read_event() {
+            match ev {
+                Event::Empty(e) | Event::Start(e) if local(e.name().as_ref()) == "Relationship" => {
+                    if let (Some(id), Some(t)) = (attr(&e, "Id"), attr(&e, "Target")) {
+                        targets.insert(id, t);
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        let mut rd = quick_xml::Reader::from_str(&pres);
+        while let Ok(ev) = rd.read_event() {
+            match ev {
+                Event::Empty(e) | Event::Start(e) if local(e.name().as_ref()) == "sldId" => {
+                    if let Some(t) = attr(&e, "r:id").and_then(|id| targets.get(&id)) {
+                        let t = t.trim_start_matches('/');
+                        ordered.push(match t.strip_prefix("ppt/") {
+                            Some(_) => t.to_string(),
+                            None => format!("ppt/{t}"),
+                        });
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    ordered.retain(|n| zip.index_for_name(n).is_some());
+    if ordered.is_empty() {
+        let number = |n: &str| -> Option<usize> {
+            n.strip_prefix("ppt/slides/slide")?
+                .strip_suffix(".xml")?
+                .parse()
+                .ok()
+        };
+        let mut found: Vec<(usize, String)> = zip
+            .file_names()
+            .filter_map(|n| n.ok())
+            .filter_map(|n| Some((number(&n)?, n.to_string())))
+            .collect();
+        found.sort();
+        ordered = found.into_iter().map(|(_, n)| n).collect();
+    }
+    Ok(ordered)
+}
+
+/// The text paragraphs of every slide of a `.pptx`, in deck order (speaker notes are left out).
+pub fn slide_paragraphs(path: &Path) -> Result<Vec<Vec<String>>> {
+    let f = std::fs::File::open(path)?;
+    let mut zip = zip::ZipArchive::new(f).context("not a valid .pptx (zip) file")?;
+    let mut out = Vec::new();
+    for name in slide_names(&mut zip)? {
+        let mut xml = String::new();
+        zip.by_name(&name)?.read_to_string(&mut xml)?;
+        let mut rd = quick_xml::Reader::from_str(&xml);
+        let (mut paras, mut para, mut in_t) = (Vec::new(), String::new(), false);
+        loop {
+            match rd.read_event().map_err(|e| anyhow!("bad {name}: {e}"))? {
+                Event::Start(e) if local(e.name().as_ref()) == "t" => in_t = true,
+                Event::Empty(e) if local(e.name().as_ref()) == "br" => para.push(' '),
+                Event::Text(t) if in_t => para.push_str(&t.xml10_content()),
+                Event::GeneralRef(r) if in_t => para.push_str(&general_ref(&r)),
+                Event::End(e) => match local(e.name().as_ref()) {
+                    "t" => in_t = false,
+                    "p" => {
+                        let t = one_line(&std::mem::take(&mut para));
+                        if !t.is_empty() {
+                            paras.push(t);
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        out.push(paras);
+    }
+    Ok(out)
+}
+
+/// `.pptx` slide text: one unit per paragraph, located `slide N`.
+fn slides(path: &Path) -> Result<Extraction> {
+    let mut sec = Section::default();
+    for (i, paras) in slide_paragraphs(path)?.into_iter().enumerate() {
+        sec.units.extend(paras.into_iter().map(|text| Unit {
+            loc: format!("slide {}", i + 1),
+            text,
+        }));
+    }
+    let mut ex = Extraction::default();
+    ex.sections.push(sec);
+    Ok(ex)
+}
+
+/// PDF text, one unit per page: PDFium where it can be loaded, else poppler's `pdftotext`.
 fn pdf(path: &Path) -> Result<Extraction> {
+    if crate::pdf::available() {
+        let doc = crate::pdf::Document::open(path)?;
+        let pages = (1..=doc.page_count())
+            .map(|n| doc.page_text(n))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(pdf_pages(pages.iter().map(String::as_str)));
+    }
+    if cfg!(windows) {
+        bail!("PDFium (pdfium.dll) not found next to kbach-search.exe; indexed by filename only");
+    }
+    pdftotext(path)
+}
+
+/// Poppler's `pdftotext -layout` (pypdf-style extraction garbles shaped Khmer).
+fn pdftotext(path: &Path) -> Result<Extraction> {
     let out = Command::new("pdftotext")
         .args(["-layout", "-enc", "UTF-8"])
         .arg(path)
@@ -532,16 +682,20 @@ fn pdf(path: &Path) -> Result<Extraction> {
         );
     }
     let all = String::from_utf8_lossy(&out.stdout);
-    let mut ex = Extraction::default();
-    let mut sec = Section::default();
-    let mut empty = Vec::new();
     let pages: Vec<&str> = all.split('\x0c').collect();
     let n = if pages.last().is_some_and(|p| p.trim().is_empty()) {
         pages.len() - 1
     } else {
         pages.len()
     };
-    for (i, page) in pages[..n].iter().enumerate() {
+    Ok(pdf_pages(pages[..n].iter().copied()))
+}
+
+fn pdf_pages<'a>(pages: impl Iterator<Item = &'a str>) -> Extraction {
+    let mut ex = Extraction::default();
+    let mut sec = Section::default();
+    let mut empty = Vec::new();
+    for (i, page) in pages.enumerate() {
         let t = one_line(page);
         if t.is_empty() {
             empty.push(i + 1);
@@ -564,5 +718,93 @@ fn pdf(path: &Path) -> Result<Extraction> {
         ));
     }
     ex.sections.push(sec);
-    Ok(ex)
+    ex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures;
+
+    fn units(ex: &Extraction) -> Vec<(&str, &str)> {
+        ex.sections
+            .iter()
+            .flat_map(|s| &s.units)
+            .map(|u| (u.loc.as_str(), u.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn pptx_text_is_located_by_slide_in_the_order_the_deck_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deck.pptx");
+        fixtures::pptx(
+            &path,
+            &[
+                &["Budget review", "Road repairs cost $42,000"],
+                &["Agenda", "Water & sanitation"],
+            ],
+            &[2, 1],
+        )
+        .unwrap();
+        assert_eq!(kind_of(&path), Some(Kind::Slides));
+        let ex = extract(&path, Kind::Slides).unwrap();
+        assert_eq!(
+            units(&ex),
+            [
+                ("slide 1", "Agenda"),
+                ("slide 1", "Water & sanitation"),
+                ("slide 2", "Budget review"),
+                ("slide 2", "Road repairs cost $42,000"),
+            ]
+        );
+        assert_eq!(kind_of(Path::new("old.ppt")), Some(Kind::NameOnly));
+    }
+
+    #[test]
+    fn pdf_text_is_located_by_page() {
+        if !crate::pdf::available() {
+            eprintln!("skipped: PDFium not found (set KBACH_PDFIUM)");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pdf");
+        fixtures::pdf(
+            &path,
+            &[
+                &["Road maintenance report"],
+                &[],
+                &["Total cost was $42,000"],
+            ],
+        )
+        .unwrap();
+        let ex = extract(&path, Kind::Pdf).unwrap();
+        assert_eq!(
+            units(&ex),
+            [
+                ("page 1", "Road maintenance report"),
+                ("page 3", "Total cost was $42,000")
+            ]
+        );
+        assert!(ex.warnings.iter().any(|w| w.contains("[2]")));
+    }
+
+    #[test]
+    fn khmer_pdf_text_reads_each_syllable_once() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/corpus/របាយការណ៍ទឹកស្អាត.pdf");
+        let ex = extract(&path, Kind::Pdf).unwrap();
+        let pages: Vec<String> = ex.sections[0]
+            .units
+            .iter()
+            .map(|u| crate::textnorm::norm(&u.text))
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                "របាយការណ៍គម្រោងផ្គត់ផ្គង់ទឹកស្អាតដល់ភូមិ។គម្រោងនេះបានជីកអណ្តូងចំនួន១២កន្លែងដើម្បីឱ្យប្រជាជនមានទឹកស្អាតប្រើប្រាស់។",
+                "ថវិកាសរុបសម្រាប់គម្រោងគឺ២៥,០០០ដុល្លារ។ការងារត្រូវបានបញ្ចប់នៅខែកញ្ញា។",
+            ]
+        );
+    }
 }

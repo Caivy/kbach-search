@@ -5,6 +5,8 @@ edition = "2021"
 
 [features]
 directml = ["ort/directml", "ort/load-dynamic"]
+# Test documents built on the fly (pptx, PDF); for other crates' tests.
+fixtures = []
 
 [dependencies]
 anyhow = "1"
@@ -23,6 +25,7 @@ unicode-normalization = "0.1"
 rayon = "1.11"
 toml = "0.8"
 libc = "0.2"
+pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_8125", "thread_safe"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 ort = "=2.0.0-rc.12"

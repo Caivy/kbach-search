@@ -22,7 +22,7 @@ const EXTRACTION_BATCH_SIZE: usize = 64;
 const SCHEMA: i64 = 1;
 /// Bump when extraction or chunking output changes: every file is then re-read on the next scan
 /// (vectors of passages whose text did not change are reused).
-const EXTRACT_VERSION: &str = "5";
+const EXTRACT_VERSION: &str = "6";
 
 pub fn cache_base() -> PathBuf {
     std::env::var_os("KBACH_RS_CACHE")
@@ -933,13 +933,6 @@ fn content_kind(path: &Path) -> Kind {
         .metadata()
         .map(|m| m.len() > 20 * 1024 * 1024)
         .unwrap_or(true)
-    {
-        return Kind::NameOnly;
-    }
-    #[cfg(windows)]
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
     {
         return Kind::NameOnly;
     }

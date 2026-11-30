@@ -21,7 +21,8 @@ slint::slint! {
     export struct ResultRow { name: styled-text, folder: string, path: string, source: string, location: string, extension: string, icon: image, kind: string, modified: string, size: string }
     export struct GridCell { text: string, hit: bool }
     export struct GridRow { number: string, focus: bool, cells: [GridCell] }
-    export struct TextBlock { text: styled-text, focus: bool }
+    export struct TextBlock { text: styled-text, focus: bool, heading: bool }
+    export struct PdfPage { image: image, number: int, focus: bool, aspect: float }
 
     component FileIcon inherits Rectangle {
         in property <image> icon; in property <string> ext; in property <length> size: 32px; in property <bool> dark;
@@ -75,7 +76,7 @@ slint::slint! {
         in property <[ResultRow]> rows;
         callback select(int);
         in property <int> selected: 0;
-        // Preview of the selected file: 0 message, 1 picture, 2 sheet, 3 document text, 4 loading.
+        // Preview of the selected file: 0 message, 1 picture, 2 sheet, 3 document text, 4 loading, 5 PDF pages.
         in property <int> preview-kind: 4;
         in property <string> preview-message;
         in property <image> preview-image;
@@ -84,6 +85,12 @@ slint::slint! {
         in property <[string]> sheet-columns;
         in property <[GridRow]> sheet-rows;
         in property <[TextBlock]> text-blocks;
+        in property <[PdfPage]> pdf-pages;
+        // Pages shown above the matched one, and the sum of their height-to-width ratios, so the
+        // pane can open scrolled to the match.
+        in property <int> pdf-before;
+        in property <float> pdf-before-aspect;
+        in property <string> pdf-note;
         callback sheet-tab(int);
         in-out property <bool> settings: false;
         in property <[LocationChoice]> locations;
@@ -226,13 +233,25 @@ slint::slint! {
                                 }
                             }
                         }
+                        if root.preview-kind == 5: ScrollView { width: parent.width; height: parent.height;
+                            content-y: -(root.pdf-before * 42px + root.pdf-before-aspect * (self.visible-width - 44px));
+                            VerticalLayout { alignment: start; padding: 22px; padding-top: 12px; spacing: 0px;
+                                for p in root.pdf-pages: VerticalLayout { spacing: 6px; padding-bottom: 18px;
+                                    Text { height: 18px; text: "Page " + p.number + (p.focus ? "  ·  match" : ""); font-size: 11.5px; font-weight: p.focus ? 600 : 400; color: p.focus ? root.accent : root.sub; vertical-alignment: center; }
+                                    Rectangle { height: self.width * p.aspect; background: #ffffff; border-width: 1px; border-color: p.focus ? root.accent : root.rule; drop-shadow-blur: 6px; drop-shadow-color: #0000001a;
+                                        Image { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; source: p.image; image-fit: fill; image-rendering: smooth; }
+                                    }
+                                }
+                                if root.pdf-note != "": Text { text: root.pdf-note; font-size: 12px; color: root.faint; wrap: word-wrap; horizontal-alignment: center; }
+                            }
+                        }
                         if root.preview-kind == 3: ScrollView { width: parent.width; height: parent.height;
                             VerticalLayout { alignment: start; padding: 22px;
                                 Rectangle { background: root.paper; border-radius: 8px; border-width: 1px; border-color: root.rule;
                                     VerticalLayout { padding-left: 28px; padding-right: 28px; padding-top: 22px; padding-bottom: 22px; spacing: 4px;
                                         for b in root.text-blocks: Rectangle { border-radius: 5px; background: b.focus ? root.focus-row : transparent;
-                                            VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: 5px; padding-bottom: 5px;
-                                                StyledText { text: b.text; default-font-family: root.installed-font; default-font-size: 14px; default-color: root.ink; }
+                                            VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: b.heading ? 12px : 5px; padding-bottom: 5px;
+                                                StyledText { text: b.text; default-font-family: root.installed-font; default-font-size: b.heading ? 12px : 14px; default-color: !b.heading ? root.ink : b.focus ? root.accent : root.sub; }
                                             }
                                         }
                                     }
@@ -1304,12 +1323,47 @@ fn show_preview(ui: &Launcher, preview: kbach_search::preview::Preview) {
             let blocks: Vec<TextBlock> = blocks
                 .into_iter()
                 .map(|b| TextBlock {
-                    text: styled(&b.text, &b.spans, dark),
+                    text: if b.heading {
+                        slint::StyledText::from_markdown(&format!("**{}**", b.text))
+                            .unwrap_or_else(|_| slint::StyledText::from_plain_text(&b.text))
+                    } else {
+                        styled(&b.text, &b.spans, dark)
+                    },
                     focus: b.focus,
+                    heading: b.heading,
                 })
                 .collect();
             ui.set_text_blocks(ModelRc::new(VecModel::from(blocks)));
             ui.set_preview_kind(3);
+        }
+        Preview::Pages {
+            pages,
+            focus,
+            total,
+        } => {
+            let aspect = |p: &kbach_core::pdf::PageImage| p.height as f32 / p.width.max(1) as f32;
+            ui.set_pdf_before(focus as i32);
+            ui.set_pdf_before_aspect(pages[..focus].iter().map(aspect).sum());
+            let last = pages.last().map_or(0, |p| p.number);
+            ui.set_pdf_note(if last < total {
+                format!("Page {last} of {total}. Press Enter to open the whole PDF.").into()
+            } else {
+                Default::default()
+            });
+            let pages: Vec<PdfPage> = pages
+                .iter()
+                .enumerate()
+                .map(|(i, p)| PdfPage {
+                    aspect: aspect(p),
+                    image: slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
+                        &p.rgba, p.width, p.height,
+                    )),
+                    number: p.number as i32,
+                    focus: i == focus,
+                })
+                .collect();
+            ui.set_pdf_pages(ModelRc::new(VecModel::from(pages)));
+            ui.set_preview_kind(5);
         }
     }
 }

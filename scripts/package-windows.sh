@@ -26,6 +26,15 @@ PYTHON
 fi
 cp "$runtime_cache/"*.dll "$stage/"
 find "$HOME/.cache/ort.pyke.io/dfbin/x86_64-pc-windows-msvc" -name DirectML.dll -print -quit | xargs -r -I{} cp '{}' "$stage/"
+# PDFium for PDF text and page previews; chromium/8125 matches pdfium-render's `pdfium_8125` API.
+pdfium_cache="${XDG_CACHE_HOME:-$HOME/.cache}/kbach-search/pdfium-8125"
+if [[ ! -f "$pdfium_cache/win/bin/pdfium.dll" ]]; then
+    mkdir -p "$pdfium_cache/win"
+    curl -fL https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8125/pdfium-win-x64.tgz -o "$pdfium_cache/win.tgz"
+    tar -xzf "$pdfium_cache/win.tgz" -C "$pdfium_cache/win"
+fi
+cp "$pdfium_cache/win/bin/pdfium.dll" "$stage/"
+cp "$pdfium_cache/win/LICENSE" "$stage/PDFium-LICENSE.txt"
 cat > "$stage/README.txt" <<'TEXT'
 kbach-search preview
 Unzip the complete folder and run kbach-search.exe. Choose search locations in Settings and Start indexing.

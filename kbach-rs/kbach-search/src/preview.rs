@@ -1,6 +1,7 @@
 //! What the preview pane shows for one result: the picture, the sheet around the matched row, or the
 //! document around the matched paragraph. Loaded off the UI thread; plain data until it reaches Slint.
 use kbach_core::extract::{self, Kind};
+use kbach_core::pdf;
 use kbach_core::textnorm::{norm, terms};
 use std::path::Path;
 
@@ -11,6 +12,12 @@ const MAX_COLUMNS: usize = 26;
 const MAX_BLOCKS: usize = 120;
 /// Longest side of a decoded picture; larger images are scaled down before they reach the UI.
 const MAX_IMAGE_SIDE: u32 = 1600;
+/// PDF pages rendered per preview: the matched page, one before it and the rest after it.
+pub const MAX_PDF_PAGES: usize = 5;
+/// Pixel width PDF pages are rendered at (the pane is narrower; this stays sharp on scaled displays).
+const PDF_WIDTH: u32 = 1100;
+/// Pages whose text is read to find the first match when the result has no page location.
+const PDF_SCAN_PAGES: usize = 300;
 
 #[derive(Debug)]
 pub enum Preview {
@@ -27,6 +34,14 @@ pub enum Preview {
     },
     Text {
         blocks: Vec<Block>,
+    },
+    /// Rendered PDF pages around the match, with the query's words marked on them.
+    Pages {
+        pages: Vec<pdf::PageImage>,
+        /// Index into `pages` of the matched page.
+        focus: usize,
+        /// Pages in the whole document.
+        total: usize,
     },
     Message(String),
 }
@@ -49,6 +64,8 @@ pub struct Block {
     pub text: String,
     pub spans: Vec<(usize, usize)>,
     pub focus: bool,
+    /// A label such as `Slide 3` rather than document text.
+    pub heading: bool,
 }
 
 const IMAGES: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff"];
@@ -65,6 +82,10 @@ pub fn load(path: &Path, location: &str, query: &str) -> Preview {
         image(path)
     } else if SHEETS.contains(&ext.as_str()) {
         sheet(path, location, query).or_else(|_| text(path, location, query))
+    } else if ext == "pdf" && pdf::available() {
+        pages(path, location, query)
+    } else if ext == "pptx" {
+        slides(path, location, query)
     } else {
         text(path, location, query)
     };
@@ -165,6 +186,77 @@ fn sheet(path: &Path, location: &str, query: &str) -> anyhow::Result<Preview> {
     })
 }
 
+/// The number in `page 3`, `page 3–5` or `slide 2` when `location` starts with `prefix`.
+fn numbered(location: &str, prefix: &str) -> Option<usize> {
+    let digits: String = location
+        .strip_prefix(prefix)?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+fn pages(path: &Path, location: &str, query: &str) -> anyhow::Result<Preview> {
+    let doc = pdf::Document::open(path)?;
+    let total = doc.page_count();
+    anyhow::ensure!(total > 0, "This PDF has no pages.");
+    let words = terms(&norm(query));
+    let wanted = numbered(location, "page ")
+        .filter(|n| (1..=total).contains(n))
+        .or_else(|| {
+            (1..=total.min(PDF_SCAN_PAGES))
+                .find(|&n| doc.page_text(n).is_ok_and(|t| matches(&t, &words)))
+        })
+        .unwrap_or(1);
+    let first = wanted.saturating_sub(1).max(1);
+    let last = (first + MAX_PDF_PAGES - 1).min(total);
+    let pages = (first..=last)
+        .map(|n| doc.render(n, PDF_WIDTH, query))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Preview::Pages {
+        focus: wanted - first,
+        pages,
+        total,
+    })
+}
+
+fn slides(path: &Path, location: &str, query: &str) -> anyhow::Result<Preview> {
+    let slides = extract::slide_paragraphs(path)?;
+    anyhow::ensure!(
+        slides.iter().any(|s| !s.is_empty()),
+        "This presentation has no text to show."
+    );
+    let words = terms(&norm(query));
+    let wanted = numbered(location, "slide ")
+        .filter(|n| (1..=slides.len()).contains(n))
+        .or_else(|| {
+            slides
+                .iter()
+                .position(|s| s.iter().any(|p| matches(p, &words)))
+                .map(|i| i + 1)
+        })
+        .unwrap_or(1);
+    let mut blocks = Vec::new();
+    for (i, paras) in slides.iter().enumerate().skip(wanted.saturating_sub(2)) {
+        if blocks.len() >= MAX_BLOCKS {
+            break;
+        }
+        blocks.push(Block {
+            text: format!("Slide {}", i + 1),
+            spans: Vec::new(),
+            focus: i + 1 == wanted,
+            heading: true,
+        });
+        blocks.extend(paras.iter().map(|p| Block {
+            spans: kbach_core::locations::spans(p, query),
+            text: p.clone(),
+            focus: false,
+            heading: false,
+        }));
+    }
+    Ok(Preview::Text { blocks })
+}
+
 fn text(path: &Path, location: &str, query: &str) -> anyhow::Result<Preview> {
     let kind = extract::kind_of(path)
         .filter(|k| *k != Kind::NameOnly)
@@ -194,6 +286,7 @@ fn text(path: &Path, location: &str, query: &str) -> anyhow::Result<Preview> {
                 spans: kbach_core::locations::spans(&u.text, query),
                 focus: focus == Some(start + i),
                 text: u.text.clone(),
+                heading: false,
             })
             .collect(),
     })
@@ -280,8 +373,117 @@ mod tests {
     #[test]
     fn unknown_types_explain_instead_of_failing() {
         let dir = tempfile::tempdir().unwrap();
+        for name in ["deck.ppt", "broken.pptx"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            assert!(matches!(load(&path, "", "x"), Preview::Message(_)));
+        }
+    }
+
+    #[test]
+    fn slide_preview_opens_at_the_matched_slide() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deck.pptx");
-        std::fs::write(&path, b"x").unwrap();
-        assert!(matches!(load(&path, "", "x"), Preview::Message(_)));
+        let slides: Vec<Vec<String>> = (1..=6)
+            .map(|i| vec![format!("Slide title {i}"), format!("point {i}")])
+            .collect();
+        let mut slides: Vec<Vec<&str>> = slides
+            .iter()
+            .map(|s| s.iter().map(String::as_str).collect())
+            .collect();
+        slides[4].push("the valuation officer signed here");
+        let slides: Vec<&[&str]> = slides.iter().map(Vec::as_slice).collect();
+        kbach_core::fixtures::pptx(&path, &slides, &[]).unwrap();
+        for location in ["slide 5", ""] {
+            let Preview::Text { blocks } = load(&path, location, "officer") else {
+                panic!("expected text")
+            };
+            let focus: Vec<&Block> = blocks.iter().filter(|b| b.focus).collect();
+            assert_eq!(focus.len(), 1);
+            assert!(focus[0].heading);
+            assert_eq!(focus[0].text, "Slide 5");
+            assert_eq!(blocks[0].text, "Slide 4", "one slide of context above");
+            let hit = blocks.iter().find(|b| !b.spans.is_empty()).unwrap();
+            assert_eq!(hit.text, "the valuation officer signed here");
+        }
+    }
+
+    fn marked_pixels(page: &pdf::PageImage) -> usize {
+        page.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 200 && p[1] > 150 && p[2] < 60)
+            .count()
+    }
+
+    /// A PDF fixture, or `None` (and the test is skipped) when PDFium cannot be loaded.
+    fn pdf_fixture(dir: &Path, pages: usize, matched: usize) -> Option<std::path::PathBuf> {
+        if !pdf::available() {
+            eprintln!("skipped: PDFium not found (set KBACH_PDFIUM)");
+            return None;
+        }
+        let lines: Vec<Vec<String>> = (1..=pages)
+            .map(|i| {
+                let mut l = vec![format!("Report page {i}")];
+                if i == matched {
+                    l.push("The valuation officer signed here".into());
+                }
+                l
+            })
+            .collect();
+        let lines: Vec<Vec<&str>> = lines
+            .iter()
+            .map(|l| l.iter().map(String::as_str).collect())
+            .collect();
+        let lines: Vec<&[&str]> = lines.iter().map(Vec::as_slice).collect();
+        let path = dir.join("report.pdf");
+        kbach_core::fixtures::pdf(&path, &lines).unwrap();
+        Some(path)
+    }
+
+    #[test]
+    fn pdf_preview_opens_at_the_matched_page_and_marks_the_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = pdf_fixture(dir.path(), 9, 6) else {
+            return;
+        };
+        for location in ["page 6", "page 6–7", ""] {
+            let Preview::Pages {
+                pages,
+                focus,
+                total,
+            } = load(&path, location, "valuation officer")
+            else {
+                panic!("expected pages")
+            };
+            assert_eq!(total, 9);
+            let numbers: Vec<usize> = pages.iter().map(|p| p.number).collect();
+            assert_eq!(numbers, [5, 6, 7, 8, 9]);
+            assert_eq!(pages[focus].number, 6);
+            assert!(pages[focus].hits > 0);
+            assert!(marked_pixels(&pages[focus]) > 100);
+            assert_eq!(marked_pixels(&pages[0]), 0);
+        }
+    }
+
+    #[test]
+    fn long_pdfs_render_only_a_few_bounded_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = pdf_fixture(dir.path(), 300, 290) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let Preview::Pages { pages, total, .. } = load(&path, "", "officer") else {
+            panic!("expected pages")
+        };
+        assert_eq!(total, 300);
+        assert!(pages.len() <= MAX_PDF_PAGES);
+        assert!(pages.iter().any(|p| p.number == 290 && p.hits > 0));
+        for p in &pages {
+            assert!(p.width.max(p.height) <= pdf::MAX_PAGE_SIDE);
+            assert_eq!(p.rgba.len(), (p.width * p.height * 4) as usize);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 }

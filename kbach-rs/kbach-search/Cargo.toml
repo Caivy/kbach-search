@@ -16,4 +16,5 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_Fil
 tray-icon = "0.21"
 
 [dev-dependencies]
+kbach-core = { path = "../kbach-core", features = ["fixtures"] }
 tempfile = "3"
