@@ -113,25 +113,28 @@ slint::slint! {
         in property <string> device;
         in-out property <string> query;
         callback action(string);
-        forward-focus: keys;
+        forward-focus: input;
         callback search(string); callback add-folder(); callback open(int);
         function mark(source: string) -> color { return source == "Meaning" ? root.meaning-mark : source == "Text" ? root.text-mark : root.name-mark; }
         function found-by(source: string) -> string { return source == "Meaning" ? "Similar meaning" : source == "Text" ? "Words inside" : "File name"; }
 
         Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius:14px; clip:true; background:root.surface; border-width:1px; border-color:root.rule; drop-shadow-blur:12px; drop-shadow-offset-y:4px; drop-shadow-color:#14203c40;
-        keys := FocusScope { key-pressed(event) => {
+        // The search box keeps focus. Launcher keys are taken before it sees them; the rest
+        // (letters, Ctrl+A/V/X/Z, word jumps) reach it.
+        FocusScope { capture-key-pressed(event) => {
             if event.text == Key.Escape {root.action("hide");return accept;}
+            if root.settings {return reject;}
             if event.text == Key.UpArrow {root.action("up");return accept;}
             if event.text == Key.DownArrow {root.action("down");return accept;}
             if event.text == Key.Return {root.action(event.modifiers.control ? "reveal" : "open");return accept;}
-            if event.modifiers.control {root.action(event.text);return accept;}
+            if event.modifiers.control && (event.text == "o" || event.text == "c" || event.text.is-float()) {root.action(event.text);return accept;}
             return reject;
         }
         VerticalLayout { spacing: 0px;
             Rectangle { height: 64px; border-width: 1px; border-color: root.rule;
                 if root.query == "": Text {x:24px;y:17px;text:"Search your files";font-size:22px;color:root.faint;}
                 HorizontalLayout { padding-left:24px; padding-right:24px;
-                    TextInput { text <=> root.query; font-family:root.installed-font; vertical-alignment:center; color:root.ink; font-size:22px; edited => { root.search(self.text); } }
+                    input := TextInput { text <=> root.query; font-family:root.installed-font; vertical-alignment:center; color:root.ink; font-size:22px; edited => { root.search(self.text); } }
                 }
             }
             if root.settings: ScrollView { vertical-stretch: 1; VerticalLayout { padding:22px; spacing:12px;
@@ -146,8 +149,8 @@ slint::slint! {
                 Button {text:"Add excluded folder";clicked => {root.add-excluded();}}
                 CheckBox {text:"Use GPU for meaning search";checked <=> root.gpu;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.search(root.query);}}
                 CheckBox {text:"Start with Windows";checked <=> root.autostart;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);}}
-                Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.settings=false;root.reindex();}}
-                Button {text:"Back to search";clicked => {root.settings=false;}}
+                Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.settings=false;input.focus();root.reindex();}}
+                Button {text:"Back to search";clicked => {root.settings=false;input.focus();}}
             } }
             if !root.settings && root.rows.length == 0: VerticalLayout { vertical-stretch: 1; padding:24px; spacing:8px; alignment: start;
                 Text { text: !root.has-locations ? "No folders to search yet" : root.query == "" ? "Type to search your files" : "No files match this search"; font-size:16px; font-weight:600; color:root.ink; }
@@ -277,6 +280,11 @@ fn main() -> anyhow::Result<()> {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // A windows-subsystem app has no stderr: without this a panicking worker thread dies unseen.
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        log(&format!("panic in {}: {info}", thread.name().unwrap_or("unnamed thread")));
+    }));
     match run() {
         Ok(()) => Ok(()),
         Err(error) if std::env::var("SLINT_BACKEND").as_deref() != Ok("winit-software") => {
@@ -348,11 +356,14 @@ fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     let _instance = {
         let summon = ui.as_weak();
-        let instance = native::start(move || {
+        let instance = native::start(move |request| {
             let weak = summon.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    if ui.window().is_visible() && native::focused() {
+                    if matches!(request, native::Summon::Toggle)
+                        && ui.window().is_visible()
+                        && native::focused()
+                    {
                         log("summon: hiding foreground launcher");
                         let _ = ui.hide();
                     } else {
@@ -858,8 +869,9 @@ fn run() -> anyhow::Result<()> {
     }
     if !std::env::args().any(|a| a == "--background") {
         ui.show()?;
+        // winit creates the native window once the event loop starts; position it after that.
         #[cfg(windows)]
-        native::position();
+        slint::invoke_from_event_loop(native::position)?;
     }
     slint::run_event_loop_until_quit()?;
     Ok(())

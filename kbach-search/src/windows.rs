@@ -13,7 +13,13 @@ use windows::{
     },
 };
 static DETECTOR: OnceLock<Mutex<SummonDetector>> = OnceLock::new();
-static EVENTS: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static EVENTS: OnceLock<Box<dyn Fn(Summon) + Send + Sync>> = OnceLock::new();
+/// Double Ctrl toggles the launcher; starting the executable again only shows it.
+#[derive(Clone, Copy)]
+pub enum Summon {
+    Toggle,
+    Show,
+}
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -34,7 +40,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             if let Ok(mut d) = d.lock() {
                 if d.on_key(event, Instant::now()) {
                     if let Some(tx) = EVENTS.get() {
-                        tx();
+                        tx(Summon::Toggle);
                     }
                 }
             }
@@ -42,18 +48,29 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
-pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> {
+pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Instance> {
+    // The running instance shows itself through Slint. Showing its window from here with
+    // ShowWindow left Slint believing it hidden: never painted, and close could not hide it.
+    let show = unsafe { CreateEventW(None, false, false, w!("Local\\kbach-search-show"))? };
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\kbach-search-instance"))? };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if let Ok(window) = unsafe { FindWindowW(None, w!("kbach-search")) } {
-            unsafe {
-                let _ = ShowWindow(window, SW_SHOW);
-                let _ = SetForegroundWindow(window);
-            }
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetEvent(show);
         }
         std::process::exit(0);
     }
     let _ = EVENTS.set(Box::new(tx));
+    let raw = show.0 as isize;
+    std::thread::spawn(move || loop {
+        if unsafe { WaitForSingleObject(HANDLE(raw as *mut _), INFINITE) } != WAIT_OBJECT_0 {
+            super::log("show event wait failed");
+            break;
+        }
+        if let Some(tx) = EVENTS.get() {
+            tx(Summon::Show);
+        }
+    });
     let _ = DETECTOR.set(Mutex::new(SummonDetector::default()));
     let (ready, installed) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || unsafe {
@@ -98,6 +115,7 @@ pub fn start(tx: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Instance> 
     };
     Ok(Instance {
         mutex,
+        show,
         summon_available: hook_available,
     })
 }
@@ -182,7 +200,7 @@ pub fn autostart(enabled: bool) -> anyhow::Result<()> {
 pub fn position() {
     use windows::Win32::Graphics::Gdi::*;
     unsafe {
-        if let Ok(window) = FindWindowW(None, w!("kbach-search")) {
+        if let Some(window) = launcher_window() {
             let mut point = POINT::default();
             let _ = GetCursorPos(&mut point);
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
@@ -228,7 +246,22 @@ pub fn position() {
     }
 }
 pub fn focused() -> bool {
-    unsafe { FindWindowW(None, w!("kbach-search")).is_ok_and(|w| w == GetForegroundWindow()) }
+    launcher_window().is_some_and(|w| w == unsafe { GetForegroundWindow() })
+}
+/// This process's launcher window. Matching the title alone also finds an Explorer window open on
+/// a folder named kbach-search.
+fn launcher_window() -> Option<HWND> {
+    let me = unsafe { GetCurrentProcessId() };
+    let mut after = None;
+    loop {
+        let window = unsafe { FindWindowExW(None, after, None, w!("kbach-search")) }.ok()?;
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        if pid == me {
+            return Some(window);
+        }
+        after = Some(window);
+    }
 }
 
 pub fn volume_size(path: &std::path::Path) -> u64 {
@@ -251,12 +284,14 @@ pub fn volume_size(path: &std::path::Path) -> u64 {
 
 pub struct Instance {
     mutex: HANDLE,
+    show: HANDLE,
     pub summon_available: bool,
 }
 impl Drop for Instance {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(self.mutex);
+            let _ = CloseHandle(self.show);
         }
     }
 }
