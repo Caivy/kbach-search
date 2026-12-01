@@ -458,7 +458,7 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
         result.push_str(if dark {
             "<font color=\"#93a9ff\">"
         } else {
-            "<font color=\"#2347c5\">"
+            "<font color=\"#1a6ef5\">"
         });
         result.push_str(&escape(&text[start..end]));
         result.push_str("</font>");
@@ -471,7 +471,7 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
 fn highlighting_preserves_khmer_boundaries_and_escapes_markup() {
     assert_eq!(
         highlight("ក<", &[(0, 3), (1, 2)], false),
-        "<font color=\"#2347c5\">ក</font>\\<"
+        "<font color=\"#1a6ef5\">ក</font>\\<"
     );
 }
 

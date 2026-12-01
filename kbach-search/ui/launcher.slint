@@ -1,0 +1,216 @@
+import { LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { FileIcon, Clipped, ActionButton } from "widgets.slint";
+export { Theme }
+
+export struct LocationChoice { label: string, checked: bool }
+export struct ResultRow { name: styled-text, folder: string, path: string, source: string, location: string, extension: string, icon: image, kind: string, modified: string, size: string }
+export struct GridCell { text: string, hit: bool }
+export struct GridRow { number: string, focus: bool, cells: [GridCell] }
+export struct TextBlock { text: styled-text, focus: bool, heading: bool }
+export struct PdfPage { image: image, number: int, focus: bool, aspect: float }
+
+export component Launcher inherits Window {
+    title: "kbach-search"; width: 1180px; height: 720px; no-frame: true;
+    callback apply-theme(bool);
+    apply-theme(dark) => { Theme.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Palette.color-scheme = ColorScheme.light; }
+    background: transparent; default-font-family: Theme.latin-font;
+    in property <[ResultRow]> rows;
+    callback select(int);
+    in property <int> selected: 0;
+    // Preview of the selected file: 0 message, 1 picture, 2 sheet, 3 document text, 4 loading, 5 PDF pages.
+    in property <int> preview-kind: 4;
+    in property <string> preview-message;
+    in property <image> preview-image;
+    in property <[string]> sheet-tabs;
+    in property <int> sheet-active;
+    in property <[string]> sheet-columns;
+    in property <[GridRow]> sheet-rows;
+    in property <[TextBlock]> text-blocks;
+    in property <[PdfPage]> pdf-pages;
+    // Pages shown above the matched one, and the sum of their height-to-width ratios, so the
+    // pane can open scrolled to the match.
+    in property <int> pdf-before;
+    in property <float> pdf-before-aspect;
+    in property <string> pdf-note;
+    callback sheet-tab(int);
+    in-out property <bool> settings: false;
+    in property <[LocationChoice]> locations;
+    in property <bool> has-locations: false;
+    in-out property <bool> gpu: true;
+    in-out property <bool> autostart: false;
+    in-out property <string> exclusions;
+    in property <[string]> excluded-folders;
+    callback edit-excluded(int, string);
+    callback remove-excluded(int);
+    callback add-excluded();
+    callback choose-location(int, bool);
+    callback save-settings(bool, bool, string);
+    callback reindex();
+
+    in property <string> status: "Press Ctrl twice to show this window";
+    in property <string> summon-warning;
+    in property <string> device;
+    in-out property <string> query;
+    callback action(string);
+    forward-focus: input;
+    callback search(string); callback add-folder(); callback open(int);
+    function mark(source: string) -> color { return source == "Meaning" ? Theme.meaning-mark : source == "Text" ? Theme.text-mark : Theme.name-mark; }
+    function found-by(source: string) -> string { return source == "Meaning" ? "Similar meaning" : source == "Text" ? "Words inside" : "File name"; }
+
+    Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius:14px; clip:true; background:Theme.window; border-width:1px; border-color:Theme.window-border; drop-shadow-blur:12px; drop-shadow-offset-y:4px; drop-shadow-color:#14203c40;
+    // The search box keeps focus. Launcher keys are taken before it sees them; the rest
+    // (letters, Ctrl+A/V/X/Z, word jumps) reach it.
+    FocusScope { capture-key-pressed(event) => {
+        if event.text == Key.Escape {root.action("hide");return accept;}
+        if root.settings {return reject;}
+        if event.text == Key.UpArrow {root.action("up");return accept;}
+        if event.text == Key.DownArrow {root.action("down");return accept;}
+        if event.text == Key.Return {root.action(event.modifiers.control ? "reveal" : "open");return accept;}
+        if event.modifiers.control && (event.text == "o" || event.text == "c" || event.text.is-float()) {root.action(event.text);return accept;}
+        return reject;
+    }
+    VerticalLayout { spacing: 0px;
+        Rectangle { height: 64px; border-width: 1px; border-color: Theme.divider;
+            if root.query == "": Text {x:24px;y:17px;text:"Search your files";font-size:22px;color:Theme.faint;}
+            HorizontalLayout { padding-left:24px; padding-right:24px;
+                input := TextInput { text <=> root.query; font-family:Theme.khmer-font; vertical-alignment:center; color:Theme.ink; font-size:22px; edited => { root.search(self.text); } }
+            }
+        }
+        if root.settings: ScrollView { vertical-stretch: 1; VerticalLayout { padding:22px; spacing:12px;
+            Text {text:"Search locations";font-size:16px;font-weight:600;color:Theme.ink;}
+            for location[i] in root.locations: CheckBox {text:location.label;checked:location.checked;toggled => {root.choose-location(i,self.checked);} }
+            Button {text:"Add a folder";clicked => {root.add-folder();}}
+            Text {text:"Excluded folders (one per line)";font-size:14px;color:Theme.ink;}
+            for folder[i] in root.excluded-folders: HorizontalLayout {
+                LineEdit {text:folder;edited => {root.edit-excluded(i,self.text);} }
+                Button {text:"Remove";clicked => {root.remove-excluded(i);} }
+            }
+            Button {text:"Add excluded folder";clicked => {root.add-excluded();}}
+            CheckBox {text:"Use GPU for meaning search";checked <=> root.gpu;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.search(root.query);}}
+            CheckBox {text:"Start with Windows";checked <=> root.autostart;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);}}
+            Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.settings=false;input.focus();root.reindex();}}
+            Button {text:"Back to search";clicked => {root.settings=false;input.focus();}}
+        } }
+        if !root.settings && root.rows.length == 0: VerticalLayout { vertical-stretch: 1; padding:24px; spacing:8px; alignment: start;
+            Text { text: !root.has-locations ? "No folders to search yet" : root.query == "" ? "Type to search your files" : "No files match this search"; font-size:16px; font-weight:600; color:Theme.ink; }
+            Text { text: !root.has-locations ? "Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English." : root.query == "" ? "Search by file name, by the words inside a file, or by meaning in Khmer or English." : "Try fewer words, part of a file name, or the same idea in Khmer or English."; wrap:word-wrap; font-size:14px; color:Theme.sub; }
+            if !root.has-locations: Rectangle {width:190px;height:36px;border-radius:7px;background:Theme.accent;
+                Text {text:"Add a folder    Ctrl+O";font-size:14px;color:Theme.on-accent;horizontal-alignment:center;vertical-alignment:center;}
+                TouchArea {clicked => {root.add-folder();}}
+            }
+        }
+        if !root.settings && root.rows.length > 0: HorizontalLayout { vertical-stretch: 1;
+            // Results: compact rows, about ten visible.
+            Rectangle { width: 420px;
+                ScrollView { VerticalLayout { alignment: start; padding-top: 6px; padding-bottom: 6px;
+                    for row[i] in root.rows: Rectangle { height: 58px; background: i == root.selected ? Theme.selected : Theme.window;
+                        HorizontalLayout { padding-left:18px; padding-right:14px; spacing:12px;
+                            VerticalLayout { alignment: center; FileIcon { size: 28px; icon: row.icon; ext: row.extension; } }
+                            VerticalLayout { alignment: center; spacing: 1px; horizontal-stretch: 1; min-width: 0px;
+                                Clipped { text: row.name; font: Theme.khmer-font; size: 14px; ink: Theme.ink; lines: 1; }
+                                Text { text: row.folder; font-size: 11.5px; color: Theme.sub; overflow: elide; }
+                            }
+                            VerticalLayout { alignment: center; spacing: 4px;
+                                Text { text: i < 9 ? "Ctrl+" + (i+1) : ""; font-size: 10.5px; color: Theme.faint; horizontal-alignment: right; }
+                                HorizontalLayout { alignment: end; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: root.mark(row.source); } }
+                            }
+                        }
+                        TouchArea { clicked => { root.select(i); } double-clicked => { root.open(i); } }
+                    }
+                } }
+            }
+            Rectangle { width: 1px; background: Theme.divider; }
+            // Preview of the selected file.
+            if root.selected < root.rows.length: VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+                Rectangle { background: Theme.window; VerticalLayout { padding-bottom: 10px;
+                    HorizontalLayout { padding-left: 20px; padding-right: 18px; padding-top: 14px; padding-bottom: 6px; spacing: 14px;
+                        VerticalLayout { alignment: center; FileIcon { size: 36px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; } }
+                        VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                            Clipped { text: root.rows[root.selected].name; font: Theme.khmer-font; size: 16px; ink: Theme.ink; lines: 1; }
+                            HorizontalLayout { spacing: 14px;
+                                Text { text: root.rows[root.selected].modified + "    " + root.rows[root.selected].size; font-size: 12px; color: Theme.sub; }
+                                Text { text: root.found-by(root.rows[root.selected].source) + (root.rows[root.selected].location == "" ? "" : ", " + root.rows[root.selected].location); font-size: 12px; color: root.mark(root.rows[root.selected].source); overflow: elide; horizontal-stretch: 1; }
+                            }
+                        }
+                        VerticalLayout { alignment: center; HorizontalLayout { spacing: 8px;
+                            ActionButton { label: "Open"; keys: "Enter"; primary: true; clicked => { root.action("open"); } }
+                            ActionButton { label: "Show in folder"; clicked => { root.action("reveal"); } }
+                            ActionButton { label: "Copy path"; clicked => { root.action("c"); } }
+                        } }
+                    }
+                    HorizontalLayout { padding-left: 70px; padding-right: 20px; Text { text: root.rows[root.selected].path; font-size: 11.5px; color: Theme.faint; overflow: elide; min-width: 0px; horizontal-stretch: 1; } }
+                } }
+                Rectangle { height: 1px; background: Theme.divider; }
+                Rectangle { vertical-stretch: 1; background: Theme.rail; clip: true;
+                    if root.preview-kind == 4: Text { text: "Loading preview"; font-size: 13px; color: Theme.faint; }
+                    if root.preview-kind == 0: VerticalLayout { alignment: center; spacing: 14px; padding: 40px;
+                        HorizontalLayout { alignment: center; FileIcon { size: 64px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; } }
+                        Text { text: root.preview-message; font-size: 13.5px; color: Theme.sub; wrap: word-wrap; horizontal-alignment: center; }
+                    }
+                    if root.preview-kind == 1: Image { x: 20px; y: 20px; width: parent.width - 40px; height: parent.height - 40px; source: root.preview-image; image-fit: contain; image-rendering: smooth; }
+                    if root.preview-kind == 2: VerticalLayout {
+                        ScrollView { vertical-stretch: 1; VerticalLayout { alignment: start; spacing: 0px;
+                            HorizontalLayout { spacing: 0px; alignment: start;
+                                Rectangle { width: 52px; height: 26px; background: Theme.grid-head; border-width: 0.5px; border-color: Theme.divider; }
+                                for c in root.sheet-columns: Rectangle { width: 124px; height: 26px; background: Theme.grid-head; border-width: 0.5px; border-color: Theme.divider;
+                                    Text { text: c; font-size: 11.5px; color: Theme.sub; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                            for r in root.sheet-rows: HorizontalLayout { spacing: 0px; alignment: start;
+                                Rectangle { width: 52px; height: 26px; background: r.focus ? Theme.focus-row : Theme.grid-head; border-width: 0.5px; border-color: Theme.divider;
+                                    Text { text: r.number; font-size: 11.5px; color: Theme.sub; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                for cell in r.cells: Rectangle { width: 124px; height: 26px; clip: true; border-width: 0.5px; border-color: Theme.divider;
+                                    background: cell.hit ? Theme.hit-cell : r.focus ? Theme.focus-row : Theme.paper;
+                                    Text { x: 6px; width: parent.width - 12px; text: cell.text; font-family: Theme.khmer-font; font-size: 12.5px; color: Theme.ink; vertical-alignment: center; overflow: elide; }
+                                }
+                            }
+                        } }
+                        Rectangle { height: 34px; background: Theme.window; border-width: 0.5px; border-color: Theme.divider;
+                            HorizontalLayout { padding-left: 12px; spacing: 4px; alignment: start;
+                                for tab[t] in root.sheet-tabs: Rectangle { border-radius: 5px; background: t == root.sheet-active ? Theme.grid-head : transparent;
+                                    HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                        Text { text: tab; font-family: Theme.khmer-font; font-size: 12px; font-weight: t == root.sheet-active ? 600 : 400; color: t == root.sheet-active ? Theme.accent : Theme.sub; vertical-alignment: center; }
+                                    }
+                                    TouchArea { clicked => { root.sheet-tab(t); } }
+                                }
+                            }
+                        }
+                    }
+                    if root.preview-kind == 5: ScrollView { width: parent.width; height: parent.height;
+                        content-y: -(root.pdf-before * 42px + root.pdf-before-aspect * (self.visible-width - 44px));
+                        VerticalLayout { alignment: start; padding: 22px; padding-top: 12px; spacing: 0px;
+                            for p in root.pdf-pages: VerticalLayout { spacing: 6px; padding-bottom: 18px;
+                                Text { height: 18px; text: "Page " + p.number + (p.focus ? "  ·  match" : ""); font-size: 11.5px; font-weight: p.focus ? 600 : 400; color: p.focus ? Theme.accent : Theme.sub; vertical-alignment: center; }
+                                Rectangle { height: self.width * p.aspect; background: #ffffff; border-width: 1px; border-color: p.focus ? Theme.accent : Theme.divider; drop-shadow-blur: 6px; drop-shadow-color: #0000001a;
+                                    Image { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; source: p.image; image-fit: fill; image-rendering: smooth; }
+                                }
+                            }
+                            if root.pdf-note != "": Text { text: root.pdf-note; font-size: 12px; color: Theme.faint; wrap: word-wrap; horizontal-alignment: center; }
+                        }
+                    }
+                    if root.preview-kind == 3: ScrollView { width: parent.width; height: parent.height;
+                        VerticalLayout { alignment: start; padding: 22px;
+                            Rectangle { background: Theme.paper; border-radius: 8px; border-width: 1px; border-color: Theme.divider;
+                                VerticalLayout { padding-left: 28px; padding-right: 28px; padding-top: 22px; padding-bottom: 22px; spacing: 4px;
+                                    for b in root.text-blocks: Rectangle { border-radius: 5px; background: b.focus ? Theme.focus-row : transparent;
+                                        VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: b.heading ? 12px : 5px; padding-bottom: 5px;
+                                            StyledText { text: b.text; default-font-family: Theme.khmer-font; default-font-size: b.heading ? 12px : 14px; default-color: !b.heading ? Theme.ink : b.focus ? Theme.accent : Theme.sub; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height:34px; background: Theme.chrome; border-width:1px; border-color:Theme.divider;
+            HorizontalLayout {spacing:8px;padding-left:24px;padding-right:24px; Text {text:root.summon-warning == "" ? root.status : root.summon-warning + ". " + root.status;font-size:12px;color:Theme.sub;vertical-alignment:center;overflow:elide;horizontal-stretch:1;} Text{text:root.device;font-size:12px;color:Theme.sub;vertical-alignment:center;} Rectangle {width:52px; Text{text:"Settings";font-size:12px;color:Theme.sub;vertical-alignment:center;} TouchArea{clicked=>{root.settings=true;}}} }
+        }
+    }
+    }
+    }
+}

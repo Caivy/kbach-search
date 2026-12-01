@@ -1,0 +1,41 @@
+// Every colour and font family the windows use. Light is the default; Rust sets `dark` from the
+// Appearance option and the font families from what Windows has installed.
+import "../fonts/Inter.ttf";
+import "../fonts/NotoSansKhmer.ttf";
+
+export global Theme {
+    in-out property <bool> dark: false;
+    // "Segoe UI Variable Text", then "Segoe UI", then the bundled Inter; MiSans Latin overrides.
+    in-out property <string> latin-font: "Inter";
+    // The bundled Noto Sans Khmer, or MiSans Khmer when installed.
+    in-out property <string> khmer-font: "Noto Sans Khmer";
+    // "Segoe Fluent Icons", then "Segoe MDL2 Assets".
+    in-out property <string> icon-font: "Segoe Fluent Icons";
+
+    out property <color> window: dark ? #1f2229 : #ffffff;
+    out property <color> window-border: dark ? #30353f : #c9d3e0;
+    out property <color> divider: dark ? #30353f : #e3e8ef;
+    out property <color> ink: dark ? #e7e9ec : #1b1f24;
+    out property <color> sub: dark ? #9aa1ac : #69717d;
+    out property <color> faint: dark ? #6a717c : #9aa0a6;
+    out property <color> selected: dark ? #24324f : #dde8fa;
+    out property <color> hover: dark ? #2a2f39 : #eef3fb;
+    out property <color> chrome: dark ? #1b1e24 : #eef2f8;
+    out property <color> chrome-selected: dark ? #2a3550 : #cfdff6;
+    out property <color> accent: dark ? #93a9ff : #1a6ef5;
+    // Text on an accent fill, such as the OK button.
+    out property <color> on-accent: dark ? #10131a : #ffffff;
+    out property <color> card-border: dark ? #30353f : #dde3ea;
+
+    // What found a row: its file name, words inside it, or its meaning.
+    out property <color> name-mark: accent;
+    out property <color> text-mark: dark ? #c9a45c : #a86b00;
+    out property <color> meaning-mark: dark ? #5ccbb9 : #0e7f73;
+
+    // The preview pane keeps its paper-on-rail look.
+    out property <color> rail: dark ? #1b1e24 : #f5f6f8;
+    out property <color> paper: dark ? #262a32 : #ffffff;
+    out property <color> grid-head: dark ? #2a2f39 : #edf0f6;
+    out property <color> focus-row: dark ? #24324f : #e6ecfb;
+    out property <color> hit-cell: dark ? #5a4a17 : #fff1b8;
+}

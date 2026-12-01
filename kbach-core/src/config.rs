@@ -28,12 +28,22 @@ pub const DOCUMENT_EXTENSIONS: &[&str] = &[
     "pptx", "odp", "wps", "et", "dps", "html", "htm", "jpg", "jpeg", "png", "tif", "tiff", "bmp",
     "webp", "gif", "avif", "heic",
 ];
+/// The Appearance option: Light (the default), Dark, or whatever Windows apps use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub locations: Vec<SearchLocation>,
     pub force_cpu: bool,
     pub start_with_windows: bool,
+    pub theme: ThemeChoice,
 }
 impl Config {
     pub fn path() -> PathBuf {
@@ -60,5 +70,20 @@ impl Config {
         }
         std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_config_written_before_the_theme_option_still_loads_light() {
+        let old = "force_cpu = true\nstart_with_windows = false\nlocations = []\n";
+        let config: Config = toml::from_str(old).unwrap();
+        assert!(config.force_cpu);
+        assert_eq!(config.theme, ThemeChoice::Light);
+        let round: Config =
+            toml::from_str(&toml::to_string_pretty(&Config { theme: ThemeChoice::System, ..config }).unwrap())
+                .unwrap();
+        assert_eq!(round.theme, ThemeChoice::System);
     }
 }

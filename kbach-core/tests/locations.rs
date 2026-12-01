@@ -131,6 +131,7 @@ fn config_roundtrip_and_merged_ranking() -> anyhow::Result<()> {
         locations,
         force_cpu: true,
         start_with_windows: false,
+        ..Config::default()
     };
     let path = dir.path().join("config.toml");
     config.save(&path)?;

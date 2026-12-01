@@ -1,0 +1,91 @@
+import { Theme } from "theme.slint";
+
+// The Explorer icon for a file's type, or its extension on a tile when Windows has none.
+export component FileIcon inherits Rectangle {
+    in property <image> icon;
+    in property <string> ext;
+    in property <length> size: 32px;
+    width: size;
+    height: size;
+    if icon.width > 0: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.icon;
+        image-rendering: smooth;
+    }
+    if icon.width == 0: Rectangle {
+        border-radius: 5px;
+        background: Theme.dark ? #2a2e36 : #f1f3f6;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        Text {
+            text: root.ext;
+            font-size: root.size * 0.24;
+            font-weight: 600;
+            color: Theme.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Styled text is clipped to this box, so a long passage can never spill over its neighbours. The box
+// is 1.8 lines tall per line so Khmer subscripts and descenders are never cut.
+export component Clipped inherits Rectangle {
+    in property <styled-text> text;
+    in property <string> font;
+    in property <length> size: 13px;
+    in property <color> ink;
+    in property <int> lines: 1;
+    clip: true;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    height: root.lines * root.size * 1.8;
+    StyledText {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        default-font-family: root.font;
+        default-font-size: root.size;
+        default-color: root.ink;
+        max-lines: root.lines;
+        vertical-alignment: top;
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> keys;
+    in property <bool> primary;
+    callback clicked();
+    border-radius: 6px;
+    height: 32px;
+    background: primary ? Theme.accent : Theme.window;
+    border-width: primary ? 0px : 1px;
+    border-color: Theme.card-border;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.primary ? Theme.on-accent : Theme.ink;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.keys;
+            font-size: 11px;
+            color: root.primary ? Theme.on-accent : Theme.faint;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}

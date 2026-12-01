@@ -16,263 +16,8 @@ use std::{
 mod native;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 slint::slint! {
-    import "../fonts/Inter.ttf";
-    import "../fonts/NotoSansKhmer.ttf";
-    import { LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
-    export struct LocationChoice { label: string, checked: bool }
-    export struct ResultRow { name: styled-text, folder: string, path: string, source: string, location: string, extension: string, icon: image, kind: string, modified: string, size: string }
-    export struct GridCell { text: string, hit: bool }
-    export struct GridRow { number: string, focus: bool, cells: [GridCell] }
-    export struct TextBlock { text: styled-text, focus: bool, heading: bool }
-    export struct PdfPage { image: image, number: int, focus: bool, aspect: float }
-
-    component FileIcon inherits Rectangle {
-        in property <image> icon; in property <string> ext; in property <length> size: 32px; in property <bool> dark;
-        width: size; height: size;
-        if icon.width > 0: Image { width: parent.width; height: parent.height; source: root.icon; image-rendering: smooth; }
-        if icon.width == 0: Rectangle { border-radius: 5px; background: root.dark ? #2a2e36 : #f1f3f6; border-width: 1px; border-color: root.dark ? #30353f : #e4e7ec;
-            Text { text: root.ext; font-size: root.size * 0.24; font-weight: 600; color: root.dark ? #93a9ff : #2347c5; horizontal-alignment: center; vertical-alignment: center; }
-        }
-    }
-    // Styled text is clipped to this box, so a long passage can never spill over its neighbours.
-    component Clipped inherits Rectangle {
-        in property <styled-text> text; in property <string> font; in property <length> size: 13px; in property <color> ink; in property <int> lines: 1;
-        clip: true; min-width: 0px; horizontal-stretch: 1;
-        height: root.lines * root.size * 1.8;
-        StyledText { x: 0px; y: 0px; width: parent.width; height: parent.height; text: root.text; default-font-family: root.font; default-font-size: root.size; default-color: root.ink; max-lines: root.lines; vertical-alignment: top; }
-    }
-    component ActionButton inherits Rectangle {
-        in property <string> label; in property <string> keys; in property <bool> primary; in property <color> ink; in property <color> faint; in property <color> accent; in property <color> surface; in property <color> rule;
-        callback clicked();
-        border-radius: 7px; height: 32px; background: primary ? accent : surface; border-width: primary ? 0px : 1px; border-color: rule;
-        HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 8px;
-            Text { text: root.label; font-size: 12.5px; font-weight: 600; color: root.primary ? root.surface : root.ink; vertical-alignment: center; }
-            Text { text: root.keys; font-size: 11px; color: root.primary ? root.surface : root.faint; vertical-alignment: center; }
-        }
-        TouchArea { clicked => { root.clicked(); } }
-    }
-
-    export component Launcher inherits Window {
-        title: "kbach-search"; width: 1180px; height: 720px; no-frame: true;
-        in property <bool> dark: false;
-        callback theme(bool);
-        theme(dark) => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
-        init => { Palette.color-scheme = ColorScheme.light; }
-        property <color> surface: dark ? #1f2229 : #fcfcfd;
-        property <color> rail: dark ? #1b1e24 : #f5f6f8;
-        property <color> paper: dark ? #262a32 : #ffffff;
-        property <color> rule: dark ? #30353f : #e4e7ec;
-        property <color> ink: dark ? #e7e9ec : #1a1d23;
-        property <color> sub: dark ? #9aa1ac : #6b7280;
-        property <color> faint: dark ? #6a717c : #a3a9b3;
-        property <color> chosen: dark ? #2a2f39 : #edf0f6;
-        property <color> accent: dark ? #93a9ff : #2347c5;
-        property <color> focus-row: dark ? #24324f : #e6ecfb;
-        property <color> hit-cell: dark ? #5a4a17 : #fff1b8;
-        property <color> name-mark: accent;
-        property <color> text-mark: dark ? #c9a45c : #a86b00;
-        property <color> meaning-mark: dark ? #5ccbb9 : #0e7f73;
-        background: transparent; default-font-family: root.latin-font;
-        in property <string> latin-font: "Inter";
-        in property <string> installed-font: "Noto Sans Khmer";
-        in property <[ResultRow]> rows;
-        callback select(int);
-        in property <int> selected: 0;
-        // Preview of the selected file: 0 message, 1 picture, 2 sheet, 3 document text, 4 loading, 5 PDF pages.
-        in property <int> preview-kind: 4;
-        in property <string> preview-message;
-        in property <image> preview-image;
-        in property <[string]> sheet-tabs;
-        in property <int> sheet-active;
-        in property <[string]> sheet-columns;
-        in property <[GridRow]> sheet-rows;
-        in property <[TextBlock]> text-blocks;
-        in property <[PdfPage]> pdf-pages;
-        // Pages shown above the matched one, and the sum of their height-to-width ratios, so the
-        // pane can open scrolled to the match.
-        in property <int> pdf-before;
-        in property <float> pdf-before-aspect;
-        in property <string> pdf-note;
-        callback sheet-tab(int);
-        in-out property <bool> settings: false;
-        in property <[LocationChoice]> locations;
-        in property <bool> has-locations: false;
-        in-out property <bool> gpu: true;
-        in-out property <bool> autostart: false;
-        in-out property <string> exclusions;
-        in property <[string]> excluded-folders;
-        callback edit-excluded(int, string);
-        callback remove-excluded(int);
-        callback add-excluded();
-        callback choose-location(int, bool);
-        callback save-settings(bool, bool, string);
-        callback reindex();
-
-        in property <string> status: "Press Ctrl twice to show this window";
-        in property <string> summon-warning;
-        in property <string> device;
-        in-out property <string> query;
-        callback action(string);
-        forward-focus: input;
-        callback search(string); callback add-folder(); callback open(int);
-        function mark(source: string) -> color { return source == "Meaning" ? root.meaning-mark : source == "Text" ? root.text-mark : root.name-mark; }
-        function found-by(source: string) -> string { return source == "Meaning" ? "Similar meaning" : source == "Text" ? "Words inside" : "File name"; }
-
-        Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius:14px; clip:true; background:root.surface; border-width:1px; border-color:root.rule; drop-shadow-blur:12px; drop-shadow-offset-y:4px; drop-shadow-color:#14203c40;
-        // The search box keeps focus. Launcher keys are taken before it sees them; the rest
-        // (letters, Ctrl+A/V/X/Z, word jumps) reach it.
-        FocusScope { capture-key-pressed(event) => {
-            if event.text == Key.Escape {root.action("hide");return accept;}
-            if root.settings {return reject;}
-            if event.text == Key.UpArrow {root.action("up");return accept;}
-            if event.text == Key.DownArrow {root.action("down");return accept;}
-            if event.text == Key.Return {root.action(event.modifiers.control ? "reveal" : "open");return accept;}
-            if event.modifiers.control && (event.text == "o" || event.text == "c" || event.text.is-float()) {root.action(event.text);return accept;}
-            return reject;
-        }
-        VerticalLayout { spacing: 0px;
-            Rectangle { height: 64px; border-width: 1px; border-color: root.rule;
-                if root.query == "": Text {x:24px;y:17px;text:"Search your files";font-size:22px;color:root.faint;}
-                HorizontalLayout { padding-left:24px; padding-right:24px;
-                    input := TextInput { text <=> root.query; font-family:root.installed-font; vertical-alignment:center; color:root.ink; font-size:22px; edited => { root.search(self.text); } }
-                }
-            }
-            if root.settings: ScrollView { vertical-stretch: 1; VerticalLayout { padding:22px; spacing:12px;
-                Text {text:"Search locations";font-size:16px;font-weight:600;}
-                for location[i] in root.locations: CheckBox {text:location.label;checked:location.checked;toggled => {root.choose-location(i,self.checked);} }
-                Button {text:"Add a folder";clicked => {root.add-folder();}}
-                Text {text:"Excluded folders (one per line)";font-size:14px;}
-                for folder[i] in root.excluded-folders: HorizontalLayout {
-                    LineEdit {text:folder;edited => {root.edit-excluded(i,self.text);} }
-                    Button {text:"Remove";clicked => {root.remove-excluded(i);} }
-                }
-                Button {text:"Add excluded folder";clicked => {root.add-excluded();}}
-                CheckBox {text:"Use GPU for meaning search";checked <=> root.gpu;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.search(root.query);}}
-                CheckBox {text:"Start with Windows";checked <=> root.autostart;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);}}
-                Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.settings=false;input.focus();root.reindex();}}
-                Button {text:"Back to search";clicked => {root.settings=false;input.focus();}}
-            } }
-            if !root.settings && root.rows.length == 0: VerticalLayout { vertical-stretch: 1; padding:24px; spacing:8px; alignment: start;
-                Text { text: !root.has-locations ? "No folders to search yet" : root.query == "" ? "Type to search your files" : "No files match this search"; font-size:16px; font-weight:600; color:root.ink; }
-                Text { text: !root.has-locations ? "Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English." : root.query == "" ? "Search by file name, by the words inside a file, or by meaning in Khmer or English." : "Try fewer words, part of a file name, or the same idea in Khmer or English."; wrap:word-wrap; font-size:14px; color:root.sub; }
-                if !root.has-locations: Rectangle {width:190px;height:36px;border-radius:7px;background:root.accent;
-                    Text {text:"Add a folder    Ctrl+O";font-size:14px;color:root.surface;horizontal-alignment:center;vertical-alignment:center;}
-                    TouchArea {clicked => {root.add-folder();}}
-                }
-            }
-            if !root.settings && root.rows.length > 0: HorizontalLayout { vertical-stretch: 1;
-                // Results: compact rows, about ten visible.
-                Rectangle { width: 420px;
-                    ScrollView { VerticalLayout { alignment: start; padding-top: 6px; padding-bottom: 6px;
-                        for row[i] in root.rows: Rectangle { height: 58px; background: i == root.selected ? root.chosen : root.surface;
-                            HorizontalLayout { padding-left:18px; padding-right:14px; spacing:12px;
-                                VerticalLayout { alignment: center; FileIcon { size: 28px; icon: row.icon; ext: row.extension; dark: root.dark; } }
-                                VerticalLayout { alignment: center; spacing: 1px; horizontal-stretch: 1; min-width: 0px;
-                                    Clipped { text: row.name; font: root.installed-font; size: 14px; ink: root.ink; lines: 1; }
-                                    Text { text: row.folder; font-size: 11.5px; color: root.sub; overflow: elide; }
-                                }
-                                VerticalLayout { alignment: center; spacing: 4px;
-                                    Text { text: i < 9 ? "Ctrl+" + (i+1) : ""; font-size: 10.5px; color: root.faint; horizontal-alignment: right; }
-                                    HorizontalLayout { alignment: end; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: root.mark(row.source); } }
-                                }
-                            }
-                            TouchArea { clicked => { root.select(i); } double-clicked => { root.open(i); } }
-                        }
-                    } }
-                }
-                Rectangle { width: 1px; background: root.rule; }
-                // Preview of the selected file.
-                if root.selected < root.rows.length: VerticalLayout { horizontal-stretch: 1; min-width: 0px;
-                    Rectangle { background: root.surface; VerticalLayout { padding-bottom: 10px;
-                        HorizontalLayout { padding-left: 20px; padding-right: 18px; padding-top: 14px; padding-bottom: 6px; spacing: 14px;
-                            VerticalLayout { alignment: center; FileIcon { size: 36px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; dark: root.dark; } }
-                            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
-                                Clipped { text: root.rows[root.selected].name; font: root.installed-font; size: 16px; ink: root.ink; lines: 1; }
-                                HorizontalLayout { spacing: 14px;
-                                    Text { text: root.rows[root.selected].modified + "    " + root.rows[root.selected].size; font-size: 12px; color: root.sub; }
-                                    Text { text: root.found-by(root.rows[root.selected].source) + (root.rows[root.selected].location == "" ? "" : ", " + root.rows[root.selected].location); font-size: 12px; color: root.mark(root.rows[root.selected].source); overflow: elide; horizontal-stretch: 1; }
-                                }
-                            }
-                            VerticalLayout { alignment: center; HorizontalLayout { spacing: 8px;
-                                ActionButton { label: "Open"; keys: "Enter"; primary: true; ink: root.ink; faint: root.faint; accent: root.accent; surface: root.surface; rule: root.rule; clicked => { root.action("open"); } }
-                                ActionButton { label: "Show in folder"; ink: root.ink; faint: root.faint; accent: root.accent; surface: root.surface; rule: root.rule; clicked => { root.action("reveal"); } }
-                                ActionButton { label: "Copy path"; ink: root.ink; faint: root.faint; accent: root.accent; surface: root.surface; rule: root.rule; clicked => { root.action("c"); } }
-                            } }
-                        }
-                        HorizontalLayout { padding-left: 70px; padding-right: 20px; Text { text: root.rows[root.selected].path; font-size: 11.5px; color: root.faint; overflow: elide; min-width: 0px; horizontal-stretch: 1; } }
-                    } }
-                    Rectangle { height: 1px; background: root.rule; }
-                    Rectangle { vertical-stretch: 1; background: root.rail; clip: true;
-                        if root.preview-kind == 4: Text { text: "Loading preview"; font-size: 13px; color: root.faint; }
-                        if root.preview-kind == 0: VerticalLayout { alignment: center; spacing: 14px; padding: 40px;
-                            HorizontalLayout { alignment: center; FileIcon { size: 64px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; dark: root.dark; } }
-                            Text { text: root.preview-message; font-size: 13.5px; color: root.sub; wrap: word-wrap; horizontal-alignment: center; }
-                        }
-                        if root.preview-kind == 1: Image { x: 20px; y: 20px; width: parent.width - 40px; height: parent.height - 40px; source: root.preview-image; image-fit: contain; image-rendering: smooth; }
-                        if root.preview-kind == 2: VerticalLayout {
-                            ScrollView { vertical-stretch: 1; VerticalLayout { alignment: start; spacing: 0px;
-                                HorizontalLayout { spacing: 0px; alignment: start;
-                                    Rectangle { width: 52px; height: 26px; background: root.chosen; border-width: 0.5px; border-color: root.rule; }
-                                    for c in root.sheet-columns: Rectangle { width: 124px; height: 26px; background: root.chosen; border-width: 0.5px; border-color: root.rule;
-                                        Text { text: c; font-size: 11.5px; color: root.sub; horizontal-alignment: center; vertical-alignment: center; }
-                                    }
-                                }
-                                for r in root.sheet-rows: HorizontalLayout { spacing: 0px; alignment: start;
-                                    Rectangle { width: 52px; height: 26px; background: r.focus ? root.focus-row : root.chosen; border-width: 0.5px; border-color: root.rule;
-                                        Text { text: r.number; font-size: 11.5px; color: root.sub; horizontal-alignment: center; vertical-alignment: center; }
-                                    }
-                                    for cell in r.cells: Rectangle { width: 124px; height: 26px; clip: true; border-width: 0.5px; border-color: root.rule;
-                                        background: cell.hit ? root.hit-cell : r.focus ? root.focus-row : root.paper;
-                                        Text { x: 6px; width: parent.width - 12px; text: cell.text; font-family: root.installed-font; font-size: 12.5px; color: root.ink; vertical-alignment: center; overflow: elide; }
-                                    }
-                                }
-                            } }
-                            Rectangle { height: 34px; background: root.surface; border-width: 0.5px; border-color: root.rule;
-                                HorizontalLayout { padding-left: 12px; spacing: 4px; alignment: start;
-                                    for tab[t] in root.sheet-tabs: Rectangle { border-radius: 5px; background: t == root.sheet-active ? root.chosen : transparent;
-                                        HorizontalLayout { padding-left: 12px; padding-right: 12px;
-                                            Text { text: tab; font-family: root.installed-font; font-size: 12px; font-weight: t == root.sheet-active ? 600 : 400; color: t == root.sheet-active ? root.accent : root.sub; vertical-alignment: center; }
-                                        }
-                                        TouchArea { clicked => { root.sheet-tab(t); } }
-                                    }
-                                }
-                            }
-                        }
-                        if root.preview-kind == 5: ScrollView { width: parent.width; height: parent.height;
-                            content-y: -(root.pdf-before * 42px + root.pdf-before-aspect * (self.visible-width - 44px));
-                            VerticalLayout { alignment: start; padding: 22px; padding-top: 12px; spacing: 0px;
-                                for p in root.pdf-pages: VerticalLayout { spacing: 6px; padding-bottom: 18px;
-                                    Text { height: 18px; text: "Page " + p.number + (p.focus ? "  ·  match" : ""); font-size: 11.5px; font-weight: p.focus ? 600 : 400; color: p.focus ? root.accent : root.sub; vertical-alignment: center; }
-                                    Rectangle { height: self.width * p.aspect; background: #ffffff; border-width: 1px; border-color: p.focus ? root.accent : root.rule; drop-shadow-blur: 6px; drop-shadow-color: #0000001a;
-                                        Image { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; source: p.image; image-fit: fill; image-rendering: smooth; }
-                                    }
-                                }
-                                if root.pdf-note != "": Text { text: root.pdf-note; font-size: 12px; color: root.faint; wrap: word-wrap; horizontal-alignment: center; }
-                            }
-                        }
-                        if root.preview-kind == 3: ScrollView { width: parent.width; height: parent.height;
-                            VerticalLayout { alignment: start; padding: 22px;
-                                Rectangle { background: root.paper; border-radius: 8px; border-width: 1px; border-color: root.rule;
-                                    VerticalLayout { padding-left: 28px; padding-right: 28px; padding-top: 22px; padding-bottom: 22px; spacing: 4px;
-                                        for b in root.text-blocks: Rectangle { border-radius: 5px; background: b.focus ? root.focus-row : transparent;
-                                            VerticalLayout { padding-left: 8px; padding-right: 8px; padding-top: b.heading ? 12px : 5px; padding-bottom: 5px;
-                                                StyledText { text: b.text; default-font-family: root.installed-font; default-font-size: b.heading ? 12px : 14px; default-color: !b.heading ? root.ink : b.focus ? root.accent : root.sub; }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Rectangle { height:34px; border-width:1px; border-color:root.rule;
-                HorizontalLayout {spacing:8px;padding-left:24px;padding-right:24px; Text {text:root.summon-warning == "" ? root.status : root.summon-warning + " · " + root.status;font-size:12px;color:root.sub;vertical-alignment:center;overflow:elide;horizontal-stretch:1;} Text{text:root.device;font-size:12px;color:root.sub;vertical-alignment:center;} Rectangle {width:52px; Text{text:"Settings";font-size:12px;color:root.sub;vertical-alignment:center;} TouchArea{clicked=>{root.settings=true;}}} }
-            }
-        }
-        }
-        }
-    }
+    export { Theme } from "../ui/theme.slint";
+    export { Launcher, LocationChoice, ResultRow, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
 }
 fn main() -> anyhow::Result<()> {
     // Setup runs this once so Windows Defender scans the new executable during install, not at first launch.
@@ -310,38 +55,11 @@ fn run() -> anyhow::Result<()> {
         std::env::set_var("SLINT_BACKEND", "winit-femtovg");
     }
     let ui = Launcher::new()?;
-    #[cfg(windows)]
-    {
-        for base in [
-            std::env::var_os("WINDIR").map(|p| std::path::PathBuf::from(p).join("Fonts")),
-            std::env::var_os("LOCALAPPDATA")
-                .map(|p| std::path::PathBuf::from(p).join("Microsoft/Windows/Fonts")),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Ok(files) = std::fs::read_dir(base) {
-                for file in files.flatten() {
-                    let name = file.file_name().to_string_lossy().to_lowercase();
-                    if name.starts_with("misans")
-                        && (name.ends_with(".ttf") || name.ends_with(".otf"))
-                    {
-                        if name.contains("latin") {
-                            ui.set_latin_font("MiSans Latin".into());
-                        }
-                        if name.contains("khmer") {
-                            ui.set_installed_font("MiSans Khmer".into());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        ui.set_dark(native::dark());
-        ui.invoke_theme(ui.get_dark());
-    }
+    let first_run = !Config::path().exists();
+    let config = Arc::new(Mutex::new(Config::load(&Config::path())?));
+    let look = Look::detect();
+    look.apply(&ui.global::<Theme>());
+    ui.invoke_apply_theme(config.lock().map(|c| dark_theme(c.theme)).unwrap_or(false));
     #[cfg(windows)]
     {
         let weak = ui.as_weak();
@@ -424,8 +142,6 @@ fn run() -> anyhow::Result<()> {
         );
         (tray, timer)
     };
-    let first_run = !Config::path().exists();
-    let config = Arc::new(Mutex::new(Config::load(&Config::path())?));
     ui.set_settings(first_run);
     ui.set_exclusions(
         kbach_core::config::default_excluded()
@@ -822,8 +538,7 @@ fn run() -> anyhow::Result<()> {
             true,
         )?;
         ui.set_query(query.into());
-        ui.set_dark(std::env::var_os("KBACH_DARK").is_some());
-        ui.invoke_theme(ui.get_dark());
+        ui.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         ui.set_settings(std::env::var_os("KBACH_SETTINGS").is_some());
         if std::env::var_os("KBACH_EMPTY").is_some() {
             ui.set_query("".into());
@@ -1191,7 +906,7 @@ fn human_date(t: std::time::SystemTime) -> String {
 
 /// Pushes the model's rows and selection to the window, and previews the selected file.
 fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<PreviewRequest>) {
-    let dark = ui.get_dark();
+    let dark = ui.global::<Theme>().get_dark();
     ui.set_selected(
         m.rows
             .iter()
@@ -1318,7 +1033,7 @@ fn show_preview(ui: &Launcher, preview: kbach_search::preview::Preview) {
             ui.set_preview_kind(2);
         }
         Preview::Text { blocks } => {
-            let dark = ui.get_dark();
+            let dark = ui.global::<Theme>().get_dark();
             let blocks: Vec<TextBlock> = blocks
                 .into_iter()
                 .map(|b| TextBlock {
@@ -1417,5 +1132,87 @@ fn location_label(location: &kbach_core::location::SearchLocation) -> String {
             format!("{}  {}", mount.display(), label)
         }
         _ => kbach_search::display_path(&mount.display().to_string()),
+    }
+}
+
+/// The font families this machine offers, picked once at startup.
+struct Look {
+    latin: &'static str,
+    khmer: &'static str,
+    icons: &'static str,
+}
+
+impl Look {
+    /// Segoe UI Variable Text, then Segoe UI, then the bundled Inter for Latin; the bundled Noto
+    /// Sans Khmer for Khmer; an installed MiSans overrides both. Segoe Fluent Icons (Windows 11),
+    /// then Segoe MDL2 Assets (Windows 10) for icon glyphs.
+    fn detect() -> Self {
+        #[allow(unused_mut)]
+        let mut look = Self {
+            latin: "Inter",
+            khmer: "Noto Sans Khmer",
+            icons: "Segoe Fluent Icons",
+        };
+        #[cfg(windows)]
+        {
+            let mut files = HashSet::new();
+            for base in [
+                std::env::var_os("WINDIR").map(|p| std::path::PathBuf::from(p).join("Fonts")),
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|p| std::path::PathBuf::from(p).join("Microsoft/Windows/Fonts")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Ok(entries) = std::fs::read_dir(base) {
+                    files.extend(
+                        entries
+                            .flatten()
+                            .map(|f| f.file_name().to_string_lossy().to_lowercase()),
+                    );
+                }
+            }
+            if files.contains("seguivar.ttf") {
+                look.latin = "Segoe UI Variable Text";
+            } else if files.contains("segoeui.ttf") {
+                look.latin = "Segoe UI";
+            }
+            if !files.contains("segoeicons.ttf") {
+                look.icons = "Segoe MDL2 Assets";
+            }
+            let misans = |part: &str| {
+                files.iter().any(|name| {
+                    name.starts_with("misans")
+                        && name.contains(part)
+                        && (name.ends_with(".ttf") || name.ends_with(".otf"))
+                })
+            };
+            if misans("latin") {
+                look.latin = "MiSans Latin";
+            }
+            if misans("khmer") {
+                look.khmer = "MiSans Khmer";
+            }
+        }
+        look
+    }
+
+    fn apply(&self, theme: &Theme) {
+        theme.set_latin_font(self.latin.into());
+        theme.set_khmer_font(self.khmer.into());
+        theme.set_icon_font(self.icons.into());
+    }
+}
+
+/// Light unless the Appearance option says Dark, or says Follow Windows and Windows apps are dark.
+fn dark_theme(choice: kbach_core::config::ThemeChoice) -> bool {
+    use kbach_core::config::ThemeChoice;
+    match choice {
+        ThemeChoice::Light => false,
+        ThemeChoice::Dark => true,
+        #[cfg(windows)]
+        ThemeChoice::System => native::dark(),
+        #[cfg(not(windows))]
+        ThemeChoice::System => false,
     }
 }
