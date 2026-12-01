@@ -20,6 +20,7 @@ use crate::textnorm::{clip, is_id_like, is_identifier_query, norm, snippet_aroun
 
 const RRF_K: f32 = 60.0;
 const TOP_PER_MODEL: usize = 5;
+const MIN_MEANING_FILES: usize = 3;
 pub const DEFAULT_GATE: f32 = 1.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
@@ -182,6 +183,20 @@ impl Searcher {
         spec: &'static ModelSpec,
         include_filename: bool,
     ) -> Result<Searcher> {
+        Self::open_inner(idx, model_path, spec, include_filename, true)
+    }
+
+    pub(crate) fn open_keywords(idx: Index, model_path: &Path) -> Result<Searcher> {
+        Self::open_inner(idx, model_path, model_spec(DEFAULT_MODEL_ID)?, true, false)
+    }
+
+    fn open_inner(
+        idx: Index,
+        model_path: &Path,
+        spec: &'static ModelSpec,
+        include_filename: bool,
+        load_vectors: bool,
+    ) -> Result<Searcher> {
         let t0 = Instant::now();
         let mut searcher = Searcher {
             index_fingerprint: idx.meta("fingerprint"),
@@ -204,7 +219,9 @@ impl Searcher {
             model_ms: 0.0,
         };
         searcher.refresh()?;
-        searcher.refresh_vectors(Duration::ZERO)?;
+        if load_vectors {
+            searcher.refresh_vectors(Duration::ZERO)?;
+        }
         searcher.open_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(searcher)
     }
@@ -254,9 +271,10 @@ impl Searcher {
     /// Reloads meaning vectors when more passages have been embedded, at most once per `every`.
     /// Only passages with a vector are read, never the passage text.
     pub fn refresh_vectors(&mut self, every: Duration) -> Result<()> {
-        if self
-            .vectors_loaded
-            .is_some_and(|loaded| loaded.elapsed() < every)
+        if self.files_with_vec >= MIN_MEANING_FILES
+            && self
+                .vectors_loaded
+                .is_some_and(|loaded| loaded.elapsed() < every)
         {
             return Ok(());
         }
@@ -557,11 +575,11 @@ impl Searcher {
         tm.lexical_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         // Meaning. Identifier-shaped queries are lexical-only: embeddings only add noise there.
-        if o.meaning {
+        let meaning_query = o.meaning && !is_identifier_query(query) && !q.is_empty();
+        if meaning_query {
             self.refresh_vectors(Duration::from_secs(30))?;
         }
-        let use_meaning =
-            o.meaning && !is_identifier_query(query) && self.files_with_vec >= 3 && !q.is_empty();
+        let use_meaning = meaning_query && self.files_with_vec >= MIN_MEANING_FILES;
         let mut zs: HashMap<i64, (f32, f32, i64)> = HashMap::new();
         if use_meaning {
             let te = Instant::now();
@@ -645,17 +663,21 @@ impl Searcher {
         }
 
         let mut out: Vec<Hit> = hits.into_values().collect();
-        out.sort_by(|a, b| a.rank().compare(&b.rank()).then(a.path.cmp(&b.path)));
         let top_scored = out
             .iter()
             .filter(|h| h.tier == 0)
             .map(|h| h.score)
             .fold(0.0, f32::max);
-        for h in out.iter_mut().filter(|h| h.tier == 0) {
-            h.weak = h.score < 0.5 * top_scored;
+        let compare = |a: &Hit, b: &Hit| a.rank().compare(&b.rank()).then(a.path.cmp(&b.path));
+        if o.top < out.len() {
+            out.select_nth_unstable_by(o.top, compare);
+            out.truncate(o.top);
         }
-        out.truncate(o.top);
+        out.sort_unstable_by(compare);
         for h in out.iter_mut() {
+            if h.tier == 0 {
+                h.weak = h.score < 0.5 * top_scored;
+            }
             self.fill_location(h)?;
         }
         tm.total_ms = t0.elapsed().as_secs_f64() * 1e3;

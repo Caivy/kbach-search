@@ -1,7 +1,7 @@
 use kbach_core::{
     config::Config,
     index::Index,
-    location::{Root, SearchLocation},
+    location::SearchLocation,
     locations,
     scan::DirectoryCache,
     search::{Opts, Rank, Searcher},
@@ -13,6 +13,14 @@ fn scanner_excludes_hidden_and_reuses_directories_but_detects_file_edits() -> an
     for name in ["visible", "node_modules", ".hidden"] {
         std::fs::create_dir(dir.path().join(name))?;
         std::fs::write(dir.path().join(name).join("a.txt"), "hello")?;
+    }
+    #[cfg(windows)]
+    {
+        let hidden = std::process::Command::new("attrib.exe")
+            .arg("+H")
+            .arg(dir.path().join(".hidden"))
+            .status()?;
+        assert!(hidden.success());
     }
     let cancel = AtomicBool::new(false);
     let mut cache = DirectoryCache::default();
@@ -31,7 +39,10 @@ fn scanner_excludes_hidden_and_reuses_directories_but_detects_file_edits() -> an
     Ok(())
 }
 #[test]
+#[cfg(not(windows))]
 fn volume_identity_survives_remount_and_disconnect() -> anyhow::Result<()> {
+    use kbach_core::location::Root;
+
     let dir = tempfile::tempdir()?;
     let mut location = SearchLocation {
         id: "usb".into(),
@@ -75,6 +86,35 @@ fn opts() -> Opts {
         gate: 1.5,
     }
 }
+
+#[test]
+fn fresh_filename_is_searchable_before_model_initialization() -> anyhow::Result<()> {
+    use kbach_core::{embed::Embedder, scan::IndexStage};
+
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("zephyr audit marker.png"), b"filename only")?;
+    let location = SearchLocation::folder(dir.path())?;
+    let locations = std::slice::from_ref(&location);
+    let (tx, rx) = std::sync::mpsc::channel();
+    locations::index_with_embedder(
+        locations,
+        move || {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok((_, IndexStage::Scanning { files_seen: 1 }))
+            ));
+            let hits = locations::search(locations, Path::new("unused"), "zephyr", opts()).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].path.ends_with("zephyr audit marker.png"));
+            None::<Embedder>
+        },
+        &tx,
+        &AtomicBool::new(false),
+    )?;
+    std::fs::remove_dir_all(location.db_path().parent().unwrap())?;
+    Ok(())
+}
+
 #[test]
 fn config_roundtrip_and_merged_ranking() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -175,7 +215,7 @@ fn new_file_metadata_failure_is_persisted() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
     let report = kbach_core::scan::ScanReport {
-        files: vec![dir.path().join("vanished.txt")],
+        files: vec![index.root.join("vanished.txt")],
         ..Default::default()
     };
     let stats = index.scan_report(report, &AtomicBool::new(false), |_| {}, |_| Ok(()))?;
@@ -199,7 +239,7 @@ fn cancelled_extraction_keeps_committed_batches_and_does_not_prune() -> anyhow::
     std::fs::remove_file(dir.path().join("old.txt"))?;
     let files = (0..130)
         .map(|i| {
-            let path = dir.path().join(format!("new{i}.txt"));
+            let path = index.root.join(format!("new{i}.txt"));
             std::fs::write(&path, "new searchable content").unwrap();
             path
         })

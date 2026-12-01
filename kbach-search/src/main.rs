@@ -110,7 +110,7 @@ slint::slint! {
 
         in property <string> status: "Press Ctrl twice to show this window";
         in property <string> summon-warning;
-        in property <string> device: "Meaning search on CPU";
+        in property <string> device;
         in-out property <string> query;
         callback action(string);
         forward-focus: keys;
@@ -146,7 +146,7 @@ slint::slint! {
                 Button {text:"Add excluded folder";clicked => {root.add-excluded();}}
                 CheckBox {text:"Use GPU for meaning search";checked <=> root.gpu;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.search(root.query);}}
                 CheckBox {text:"Start with Windows";checked <=> root.autostart;toggled => {root.save-settings(root.gpu,root.autostart,root.exclusions);}}
-                Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.reindex();}}
+                Button {text:"Start indexing / Reindex";clicked => {root.save-settings(root.gpu,root.autostart,root.exclusions);root.settings=false;root.reindex();}}
                 Button {text:"Back to search";clicked => {root.settings=false;}}
             } }
             if !root.settings && root.rows.length == 0: VerticalLayout { vertical-stretch: 1; padding:24px; spacing:8px; alignment: start;
@@ -410,6 +410,7 @@ fn run() -> anyhow::Result<()> {
     };
     let first_run = !Config::path().exists();
     let config = Arc::new(Mutex::new(Config::load(&Config::path())?));
+    ui.set_settings(first_run);
     ui.set_exclusions(
         kbach_core::config::default_excluded()
             .iter()
@@ -581,6 +582,10 @@ fn run() -> anyhow::Result<()> {
         let mut search = LocationSearch::new(&model_path());
         let mut pending = None;
         while let Some(query) = pending.take().or_else(|| rx.recv().ok()) {
+            let query = rx.try_iter().last().unwrap_or(query);
+            if query.trim().is_empty() {
+                continue;
+            }
             let Ok(c) = worker_config.lock().map(|c| c.clone()) else {
                 break;
             };
@@ -656,9 +661,16 @@ fn run() -> anyhow::Result<()> {
         }
     });
     let qm = model.clone();
+    let qw = ui.as_weak();
+    let query_preview = preview.clone();
     ui.on_search(move |q| {
         if let Ok(mut m) = qm.lock() {
             m.set_query(q.to_string());
+            if q.trim().is_empty() {
+                if let Some(ui) = qw.upgrade() {
+                    show_rows(&ui, &mut m, &query_preview);
+                }
+            }
         }
         let _ = tx.send(q.to_string());
     });
@@ -931,6 +943,8 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 std::time::Instant,
             )> = None;
             for (id, stage) in rx {
+                let names_committed =
+                    matches!(stage, kbach_core::scan::IndexStage::Scanning { .. });
                 stages.insert(id, stage);
                 let stage = kbach_search::aggregate_stage(stages.values());
                 if matches!(stage,
@@ -943,8 +957,9 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 }
                 last_update = Some(std::time::Instant::now());
                 let kind = std::mem::discriminant(&stage);
-                let rerun = last_rerun
-                    .is_none_or(|(k, at)| k != kind || at.elapsed() >= Duration::from_secs(2));
+                let rerun = names_committed
+                    || last_rerun
+                        .is_none_or(|(k, at)| k != kind || at.elapsed() >= Duration::from_secs(2));
                 if rerun {
                     last_rerun = Some((kind, std::time::Instant::now()));
                 }
@@ -967,35 +982,45 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                         return;
                     }
                     ui.set_status(text.into());
-                    if rerun {
-                        ui.invoke_search(ui.get_query());
+                    let query = ui.get_query();
+                    if rerun && !query.trim().is_empty() {
+                        ui.invoke_search(query);
                     }
                 });
             }
         });
-        let (mut emb, label) = match embed::Embedder::load_with_cpu(&model_path(), config.force_cpu)
-        {
-            Ok(emb) => {
-                let label = match &emb.device {
-                    embed::Device::Cpu => "Meaning search on CPU".to_string(),
-                    embed::Device::DirectMl { adapter } => format!("Meaning search on {adapter}"),
-                };
-                (Some(emb), label)
-            }
-            Err(e) => {
-                log(&format!("meaning search unavailable: {e:#}"));
-                (None, format!("Meaning search unavailable: {e:#}"))
-            }
-        };
+        let device_window = weak.clone();
         let device_cancel = cancel.clone();
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            if !device_cancel.load(Ordering::Relaxed) {
-                ui.set_device(label.into());
-            }
-        });
-        if let Err(e) =
-            kbach_core::locations::index(&config.locations, emb.as_mut(), &events, &cancel)
-        {
+        let force_cpu = config.force_cpu;
+        let load_embedder = move || {
+            let (embedder, label) = match embed::Embedder::load_with_cpu(&model_path(), force_cpu) {
+                Ok(emb) => {
+                    let label = match &emb.device {
+                        embed::Device::Cpu => "Meaning search on CPU".to_string(),
+                        embed::Device::DirectMl { adapter } => {
+                            format!("Meaning search on {adapter}")
+                        }
+                    };
+                    (Some(emb), label)
+                }
+                Err(e) => {
+                    log(&format!("meaning search unavailable: {e:#}"));
+                    (None, format!("Meaning search unavailable: {e:#}"))
+                }
+            };
+            let _ = device_window.upgrade_in_event_loop(move |ui| {
+                if !device_cancel.load(Ordering::Relaxed) {
+                    ui.set_device(label.into());
+                }
+            });
+            embedder
+        };
+        if let Err(e) = kbach_core::locations::index_with_embedder(
+            &config.locations,
+            load_embedder,
+            &events,
+            &cancel,
+        ) {
             if e.is::<kbach_core::scan::Cancelled>() {
                 return;
             }

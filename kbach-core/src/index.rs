@@ -478,20 +478,32 @@ impl Index {
         excluded: &[PathBuf],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::scan::ScanReport> {
+        self.scan_names_with(excluded, cancel, |_| {})
+    }
+
+    pub(crate) fn scan_names_with(
+        &mut self,
+        excluded: &[PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+        mut committed: impl FnMut(usize),
+    ) -> Result<crate::scan::ScanReport> {
         let mut cache: crate::scan::DirectoryCache = self
             .meta("directories")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let root = self.root.clone();
         let conn = &self.conn;
-        let report = cache.walk_levels(&root, excluded, cancel, |level| {
-            // One commit per directory level: a searcher sees shallow files while deeper ones are listed.
+        let mut files_seen = 0;
+        let report = cache.walk_levels(&root, excluded, cancel, |batch| {
+            if batch.is_empty() {
+                return Ok(());
+            }
             let tx = begin_immediate(conn)?;
             let mut st = conn.prepare_cached(
                 "INSERT OR IGNORE INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status)
                  VALUES(?1,?2,?3,'nameonly',?4,?5,'','pending')",
             )?;
-            for entry in level {
+            for entry in batch {
                 crate::scan::check_cancel(cancel)?;
                 let rel = entry
                     .path
@@ -511,6 +523,8 @@ impl Index {
             }
             drop(st);
             tx.commit()?;
+            files_seen += batch.len();
+            committed(files_seen);
             Ok(())
         })?;
         self.conn.execute(
