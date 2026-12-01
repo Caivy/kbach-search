@@ -272,6 +272,11 @@ slint::slint! {
     }
 }
 fn main() -> anyhow::Result<()> {
+    // Setup runs this once so Windows Defender scans the new executable during install, not at first launch.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     match run() {
         Ok(()) => Ok(()),
         Err(error) if std::env::var("SLINT_BACKEND").as_deref() != Ok("winit-software") => {
