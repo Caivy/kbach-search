@@ -7,9 +7,11 @@ use crate::{
     search::{Hit, Opts, Searcher},
 };
 use anyhow::Result;
+use rayon::prelude::*;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    borrow::BorrowMut,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, mpsc::Sender},
 };
@@ -193,7 +195,7 @@ impl LocationSearch {
                 return Ok(());
             };
             let root = index.root.clone();
-            let mut searcher = Searcher::open(index, &self.model)?;
+            let mut searcher = Searcher::open_keywords(index, &self.model)?;
             searcher.set_force_cpu(self.force_cpu);
             self.open.insert(
                 location.id.clone(),
@@ -223,40 +225,70 @@ pub fn index(
     events: &Sender<(LocationId, IndexStage)>,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    index_with_embedder(locations, || embedder, events, cancel)
+}
+
+/// Publish filename batches before initializing the optional embedding model.
+pub fn index_with_embedder<E: BorrowMut<Embedder> + Send>(
+    locations: &[SearchLocation],
+    load_embedder: impl FnOnce() -> Option<E> + Send,
+    events: &Sender<(LocationId, IndexStage)>,
+    cancel: &AtomicBool,
+) -> Result<()> {
     std::thread::scope(|scope| {
         scope
-            .spawn(move || index_worker(locations, embedder, events, cancel))
+            .spawn(move || index_worker(locations, load_embedder, events, cancel))
             .join()
             .map_err(|_| anyhow::anyhow!("indexing worker panicked"))?
     })
 }
-fn index_worker(
+fn index_worker<E: BorrowMut<Embedder> + Send>(
     locations: &[SearchLocation],
-    embedder: Option<&mut Embedder>,
+    load_embedder: impl FnOnce() -> Option<E> + Send,
     events: &Sender<(LocationId, IndexStage)>,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut indexes = Vec::new();
-    for location in locations {
+    let discover = |location: &SearchLocation| -> Result<_> {
         let Some(mut index) = location.open()? else {
-            continue;
+            let _ = events.send((location.id.clone(), IndexStage::Ready));
+            return Ok(None);
         };
-        let report = index.scan_names(&location.excluded, cancel)?;
-        let _ = events.send((
-            location.id.clone(),
-            IndexStage::Scanning {
-                files_seen: report.files.len(),
-            },
-        ));
-        indexes.push((location, index, Some(report)));
+        let report = index.scan_names_with(&location.excluded, cancel, |files_seen| {
+            let _ = events.send((location.id.clone(), IndexStage::Scanning { files_seen }));
+        })?;
+        Ok(Some((index, Some(report))))
+    };
+    let mut unique_paths = HashSet::new();
+    let independent = locations
+        .iter()
+        .all(|loc| unique_paths.insert(loc.db_path()));
+    // Each location has its own SQLite file. Keep one writer at a time if a config shares a database.
+    let discovered = if independent {
+        locations
+            .par_iter()
+            .map(discover)
+            .collect::<Result<Vec<_>>>()
+    } else {
+        locations.iter().map(discover).collect::<Result<Vec<_>>>()
+    }?;
+    let mut indexes: Vec<_> = locations
+        .iter()
+        .zip(discovered)
+        .filter_map(|(location, result)| result.map(|(index, report)| (location, index, report)))
+        .collect();
+    if indexes.is_empty() {
+        return Ok(());
     }
     std::thread::scope(|scope| -> Result<()> {
         let (wake, updates) = std::sync::mpsc::channel();
         let embedding = scope.spawn(move || -> Result<()> {
-            let Some(emb) = embedder else {
+            crate::scan::check_cancel(cancel)?;
+            lower_priority();
+            let Some(mut embedder) = load_embedder() else {
                 return Ok(());
             };
-            lower_priority();
+            let emb: &mut Embedder = embedder.borrow_mut();
+            crate::scan::check_cancel(cancel)?;
             let mut connections = Vec::new();
             for location in locations {
                 if let Some(index) = location.open()? {

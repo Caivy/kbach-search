@@ -266,6 +266,8 @@ Section "${APP_NAME}" SecMain
   SetOutPath "$INSTDIR"
   File "/oname=${MANIFEST_NAME}" "${MANIFEST_FILE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; Windows Defender scans a new executable on its first run, about 1.3 s for this one. Pay it during setup.
+  ExecWait '"$INSTDIR\${APP_EXE}" --version'
 
   CreateShortcut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 
