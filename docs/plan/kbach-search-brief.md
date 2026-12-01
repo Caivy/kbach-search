@@ -2,7 +2,7 @@
 
 **Goal:** turn the `kbach-rs` MVP into **kbach-search**, a Windows launcher summoned by pressing Ctrl twice that searches whole drives or folders by filename, by text, and by meaning (Khmer and English), with meaning search on the GPU through DirectML and the CPU as fallback.
 
-Fixed constraints: `GLOSSARY.md` (use its terms exactly), `docs/adr/0001-windows-launcher-in-process.md`, `docs/adr/0002-granite-r1-107m-onnx-replaces-gemma.md`, `docs/adr/0003-drive-scan-by-directory-walk.md`. Visual reference: `docs/plan/launcher-mockup.html`. Model research: `doc/research/granite-embedding-models.md`.
+Fixed constraints: `GLOSSARY.md` (use its terms exactly), `docs/adr/0001-windows-launcher-in-process.md`, `docs/adr/0002-granite-r1-107m-onnx-replaces-gemma.md`, `docs/adr/0003-drive-scan-by-directory-walk.md`. Visual reference: `docs/plan/launcher-mockup.html`. Model research: `docs/research/granite-embedding-models.md`.
 
 ## Decisions (settled with the user, do not reopen)
 

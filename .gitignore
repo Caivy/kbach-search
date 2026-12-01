@@ -1,7 +1,5 @@
 testing-document/
 .venv/
 target/
-__pycache__/
-*.gguf
 *.onnx
 /dist/

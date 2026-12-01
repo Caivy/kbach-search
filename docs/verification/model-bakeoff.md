@@ -82,14 +82,13 @@ Primary configs and the Gemma card are saved with the logs. Sources:
 [Gety R1](https://huggingface.co/gety-ai/granite-embedding-107m-multilingual-onnx),
 [Gemma 2 ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX).
 
-Run `python scripts/model_bakeoff.py` from kbach-rs after downloading the registry
-models. Optional positional model ids select a subset. It writes raw logs under
-`docs/verification/bakeoff/` and fresh databases under a printed temporary path.
-To reproduce reference checks, run `../.venv/bin/python scripts/make_ref_vectors.py
---repo <upstream> --output <ref.json>`, then `KBACH_REF_MODEL=<id>
-KBACH_REF_FILE=<absolute-ref.json> KBACH_THREADS=16 cargo test --release --test
-ref_vectors -- --nocapture`. Python package versions and machine details are
-recorded beside the logs.
+From the repository root, run
+`cargo test --locked --release -p kbach-core --test ref_vectors -- --nocapture`
+with the default model installed to compare it against the checked-in vectors.
+For another model, set `KBACH_REF_MODEL` and point `KBACH_REF_FILE` to its recorded
+reference vectors in [bakeoff/](bakeoff/). The original Python benchmark and vector
+generation scripts are available in Git history. Python package versions and
+machine details are recorded beside the logs.
 
 Initial integration attempts are retained for audit: Gety lacked PyTorch weights,
 Gemma empty tensors required ORT's allocator API, and its external-data symlink

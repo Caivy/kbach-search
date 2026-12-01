@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-cd "$repo/kbach-rs"
+cd "$repo"
 mkdir -p target/x86_64-pc-windows-msvc/release/build/{examples,deps}
-cargo xwin build --release -p kbach-search --target x86_64-pc-windows-msvc
-stage="$repo/dist/kbach-search-windows-x64"
+cargo xwin build --locked --release -p kbach-search --target x86_64-pc-windows-msvc
+mkdir -p "$repo/dist"
+work=$(mktemp -d "$repo/dist/.package-windows.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+stage="$work/kbach-search-windows-x64"
 mkdir -p "$stage/models/granite-r1-107m"
 cp target/x86_64-pc-windows-msvc/release/kbach-search.exe "$stage/"
 model=${KBACH_MODEL:-$HOME/.cache/kbach-rs/models/granite-r1-107m/model.onnx}
@@ -15,14 +18,7 @@ runtime_cache="${XDG_CACHE_HOME:-$HOME/.cache}/kbach-search/ort-1.24.4"
 mkdir -p "$runtime_cache"
 if [[ ! -f "$runtime_cache/onnxruntime.dll" ]]; then
     curl -fL https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg -o "$runtime_cache/runtime.zip"
-    python3 - "$runtime_cache" <<'PYTHON'
-import zipfile,sys,pathlib
-base=pathlib.Path(sys.argv[1])
-with zipfile.ZipFile(base/'runtime.zip') as z:
- for name in z.namelist():
-  if name.startswith('runtimes/win-x64/native/') and name.endswith('.dll'):
-   (base/pathlib.Path(name).name).write_bytes(z.read(name))
-PYTHON
+    unzip -jo "$runtime_cache/runtime.zip" 'runtimes/win-x64/native/*.dll' -d "$runtime_cache"
 fi
 cp "$runtime_cache/"*.dll "$stage/"
 find "$HOME/.cache/ort.pyke.io/dfbin/x86_64-pc-windows-msvc" -name DirectML.dll -print -quit | xargs -r -I{} cp '{}' "$stage/"
@@ -43,8 +39,7 @@ Renderer override: set SLINT_BACKEND=winit-software if the default GPU renderer 
 Logs: %LOCALAPPDATA%\kbach-search\logs\launcher.log
 This preview is incomplete; see docs/verification/phase-c.md in the source repository.
 TEXT
-cd "$repo/dist"
-python3 - "$stage" <<'PY'
-import shutil,sys
-shutil.make_archive('kbach-search-windows-x64','zip',sys.argv[1])
-PY
+(cd "$stage" && zip -qr "$work/kbach-search-windows-x64.zip" .)
+mkdir -p "$repo/dist/kbach-search-windows-x64"
+cp -a "$stage/." "$repo/dist/kbach-search-windows-x64/"
+mv -f "$work/kbach-search-windows-x64.zip" "$repo/dist/"
