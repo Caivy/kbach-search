@@ -245,6 +245,37 @@ pub fn position() {
         }
     }
 }
+/// Moves the launcher so a window `width` physical pixels wide is centred on its monitor, keeping
+/// its top edge. Slint applies the new width itself; the position is right before or after it.
+pub fn recentre(width: i32) {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let Some(window) = launcher_window() else {
+            return;
+        };
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err() {
+            return;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let area = info.rcWork;
+            let _ = SetWindowPos(
+                window,
+                None,
+                area.left + (area.right - area.left - width) / 2,
+                rect.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
 pub fn focused() -> bool {
     launcher_window().is_some_and(|w| w == unsafe { GetForegroundWindow() })
 }

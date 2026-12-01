@@ -89,3 +89,41 @@ export component ActionButton inherits Rectangle {
         }
     }
 }
+
+// An icon glyph from Segoe Fluent Icons (or Segoe MDL2 Assets on Windows 10).
+export component Glyph inherits Text {
+    font-family: Theme.icon-font;
+    font-size: 16px;
+    color: Theme.sub;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+// A footer or toolbar button: an optional label then an optional glyph, hover-tinted.
+export component ChromeButton inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> glyph-first;
+    callback clicked();
+    height: 30px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        if root.glyph-first && root.glyph != "": Glyph { text: root.glyph; }
+        if root.label != "": Text {
+            text: root.label;
+            font-size: 13px;
+            color: Theme.ink;
+            vertical-alignment: center;
+        }
+        if !root.glyph-first && root.glyph != "": Glyph { text: root.glyph; }
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}

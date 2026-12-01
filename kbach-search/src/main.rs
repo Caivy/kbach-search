@@ -17,7 +17,7 @@ mod native;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 slint::slint! {
     export { Theme } from "../ui/theme.slint";
-    export { Launcher, LocationChoice, ResultRow, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
+    export { Launcher, LocationChoice, ResultRow, ActionItem, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
 }
 fn main() -> anyhow::Result<()> {
     // Setup runs this once so Windows Defender scans the new executable during install, not at first launch.
@@ -378,6 +378,7 @@ fn run() -> anyhow::Result<()> {
             if let Some(row) = m.rows.get(i as usize) {
                 m.selected = Some(row.id.clone());
                 ui.set_selected(i);
+                keep_selected_in_view(&ui, &m);
                 preview_selected(&ui, &mut m, &select_preview, None);
             }
         }
@@ -396,6 +397,10 @@ fn run() -> anyhow::Result<()> {
     let qw = ui.as_weak();
     let query_preview = preview.clone();
     ui.on_search(move |q| {
+        if let Some(ui) = qw.upgrade() {
+            ui.set_query_khmer(kbach_search::has_khmer(q.as_str()));
+            ui.set_actions_open(false);
+        }
         if let Ok(mut m) = qm.lock() {
             m.set_query(q.to_string());
             if q.trim().is_empty() {
@@ -419,27 +424,26 @@ fn run() -> anyhow::Result<()> {
                 ui.invoke_add_folder();
                 return;
             }
+            if action == "reindex" {
+                ui.invoke_reindex();
+                return;
+            }
+            if action == "quit" {
+                let _ = slint::quit_event_loop();
+                return;
+            }
             if let Ok(mut m) = am.lock() {
                 match action.as_str() {
-                    "up" => {
-                        m.move_selection(-1);
-                        ui.set_selected(
-                            m.rows
-                                .iter()
-                                .position(|r| Some(&r.id) == m.selected.as_ref())
-                                .unwrap_or(0) as i32,
-                        );
+                    "up" | "down" => {
+                        m.move_selection(if action == "up" { -1 } else { 1 });
+                        ui.set_selected(m.selected_index() as i32);
+                        keep_selected_in_view(&ui, &m);
                         preview_selected(&ui, &mut m, &action_preview, None);
                     }
-                    "down" => {
-                        m.move_selection(1);
-                        ui.set_selected(
-                            m.rows
-                                .iter()
-                                .position(|r| Some(&r.id) == m.selected.as_ref())
-                                .unwrap_or(0) as i32,
-                        );
-                        preview_selected(&ui, &mut m, &action_preview, None);
+                    "copy-name" => {
+                        if let Some(row) = m.selected_row() {
+                            copy_text(&row.name);
+                        }
                     }
                     "open" | "reveal" | "c" => {
                         if let Some(row) =
@@ -452,10 +456,7 @@ fn run() -> anyhow::Result<()> {
                                     .arg(format!("/select,{}", row.path))
                                     .spawn();
                             } else {
-                                let mut clipboard = arboard::Clipboard::new().ok();
-                                if let Some(c) = clipboard.as_mut() {
-                                    let _ = c.set_text(row.path.clone());
-                                }
+                                copy_text(&kbach_search::display_path(&row.path));
                             }
                         }
                     }
@@ -476,6 +477,42 @@ fn run() -> anyhow::Result<()> {
             if let Some(row) = m.rows.get(i as usize) {
                 open_file(&row.path);
             }
+        }
+    });
+    let ow = ui.as_weak();
+    ui.on_options(move || {
+        if let Some(ui) = ow.upgrade() {
+            ui.set_actions_open(false);
+            ui.set_settings(true);
+            set_wide(&ui, false);
+        }
+    });
+    let cw = ui.as_weak();
+    ui.on_caret_at_end(move |offset| {
+        cw.upgrade()
+            .is_some_and(|ui| offset.max(0) as usize >= ui.get_query().len())
+    });
+    let xm = model.clone();
+    let xw = ui.as_weak();
+    ui.on_open_actions(move || {
+        if let (Some(ui), Ok(m)) = (xw.upgrade(), xm.lock()) {
+            if let Some(row) = m.selected_row() {
+                ui.set_action_items(ModelRc::new(VecModel::from(actions_for(row))));
+                ui.set_actions_title(row.name.clone().into());
+                ui.set_action_selected(0);
+                ui.set_actions_open(true);
+            }
+        }
+    });
+    let rw = ui.as_weak();
+    ui.on_run_action(move |id| {
+        if let Some(ui) = rw.upgrade() {
+            ui.set_actions_open(false);
+            let action = match id.as_str() {
+                "copy-path" => "c",
+                other => other,
+            };
+            ui.invoke_action(action.into());
         }
     });
     let fw = ui.as_weak();
@@ -550,6 +587,9 @@ fn run() -> anyhow::Result<()> {
                 rows: hits.into_iter().map(row_from_hit).collect(),
             });
             show_rows(&ui, &mut m, &preview);
+        }
+        if std::env::var_os("KBACH_ACTIONS").is_some() {
+            ui.invoke_open_actions();
         }
     }
     let screenshot_timer = slint::Timer::default();
@@ -668,6 +708,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 stages.insert(id, kbach_core::scan::IndexStage::Idle);
             }
             let mut last_update: Option<std::time::Instant> = None;
+            let mut files = 0;
             // Re-running the visible query on every progress tick kept restarting the 350 ms meaning
             // debounce, so meaning results never arrived while indexing. Rerun on stage changes, or every 2 s.
             let mut last_rerun: Option<(
@@ -695,15 +736,24 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 if rerun {
                     last_rerun = Some((kind, std::time::Instant::now()));
                 }
+                use kbach_search::thousands;
+                if let kbach_core::scan::IndexStage::Scanning { files_seen } = stage {
+                    files = files.max(files_seen);
+                }
                 let text = match stage {
                     kbach_core::scan::IndexStage::Scanning { files_seen } => {
-                        format!("Found {files_seen} files")
+                        format!("Found {} files", thousands(files_seen))
                     }
                     kbach_core::scan::IndexStage::Extracting { done, total } => {
-                        format!("Indexing {done} of {total} files")
+                        format!("Indexing {} of {} files", thousands(done), thousands(total))
                     }
-                    kbach_core::scan::IndexStage::Embedding { done, total } => {
-                        format!("Meaning search ready for {done} of {total} documents")
+                    kbach_core::scan::IndexStage::Embedding { done, total } => format!(
+                        "Meaning search ready for {} of {} documents",
+                        thousands(done),
+                        thousands(total)
+                    ),
+                    kbach_core::scan::IndexStage::Ready if files > 0 => {
+                        format!("{} files ready", thousands(files))
                     }
                     kbach_core::scan::IndexStage::Ready => "Ready".into(),
                     _ => "Idle".into(),
@@ -842,39 +892,6 @@ fn row_from_hit(result: LocationHit) -> Row {
     }
 }
 
-fn kind_label(name: &str) -> &'static str {
-    match extension(name).to_ascii_lowercase().as_str() {
-        "doc" | "docx" | "odt" | "rtf" | "wps" => "Word document",
-        "xls" | "xlsx" | "xlsm" | "csv" | "ods" | "et" => "Spreadsheet",
-        "ppt" | "pptx" | "odp" | "dps" => "Presentation",
-        "pdf" => "PDF document",
-        "jpg" | "jpeg" | "png" | "tif" | "tiff" | "bmp" | "webp" | "gif" | "avif" | "heic" => {
-            "Picture"
-        }
-        "html" | "htm" => "Web page",
-        _ => "Text file",
-    }
-}
-
-/// `C:\Users\Admin\Documents\iCare\JADE` -> `Documents › iCare › JADE`, the part people recognise.
-fn folder_trail(path: &str) -> String {
-    let display = kbach_search::display_path(path);
-    let parent = std::path::Path::new(&display)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let parts: Vec<&str> = parent
-        .split(['\\', '/'])
-        .filter(|p| !p.is_empty())
-        .collect();
-    let tail = parts.len().saturating_sub(3);
-    let mut out = parts[tail..].join("  ›  ");
-    if tail > 0 {
-        out = format!("{}  ›  …  ›  {out}", parts[0]);
-    }
-    out
-}
-
 fn human_size(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
@@ -907,38 +924,117 @@ fn human_date(t: std::time::SystemTime) -> String {
 /// Pushes the model's rows and selection to the window, and previews the selected file.
 fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<PreviewRequest>) {
     let dark = ui.global::<Theme>().get_dark();
-    ui.set_selected(
-        m.rows
-            .iter()
-            .position(|r| Some(&r.id) == m.selected.as_ref())
-            .unwrap_or(0) as i32,
-    );
+    let wide = !ui.get_settings() && !m.query.trim().is_empty() && !m.rows.is_empty();
+    set_wide(ui, wide);
+    ui.set_selected(m.selected_index() as i32);
+    let headers = m.headers();
     let rows: Vec<ResultRow> = m
         .rows
         .iter()
-        .map(|r| {
+        .zip(headers)
+        .map(|(r, header)| {
             let meta = std::fs::metadata(&r.path).ok();
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(human_date)
+                .unwrap_or_default();
+            let found = format!("{}, {modified}", found_by(&r.source));
             ResultRow {
                 extension: extension(&r.name).into(),
                 icon: app_icon(&r.name),
                 name: styled(&r.name, &r.name_spans, dark),
-                folder: folder_trail(&r.path).into(),
+                khmer: kbach_search::has_khmer(&r.name),
+                meta: meta_line(&found, &r.path, wide).into(),
+                header: header.into(),
+                folder: false,
                 path: kbach_search::display_path(&r.path).into(),
                 source: r.source.clone().into(),
                 location: r.location.clone().into(),
-                kind: kind_label(&r.name).into(),
-                modified: meta
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .map(human_date)
-                    .unwrap_or_default()
-                    .into(),
+                modified: modified.into(),
                 size: meta.map(|m| human_size(m.len())).unwrap_or_default().into(),
             }
         })
         .collect();
     ui.set_rows(ModelRc::new(VecModel::from(rows)));
+    keep_selected_in_view(ui, m);
     preview_selected(ui, m, preview, None);
+}
+
+/// "File name", "Words inside" or "Similar meaning": what found the row.
+fn found_by(source: &str) -> &'static str {
+    match source {
+        "Meaning" => "Similar meaning",
+        "Text" => "Words inside",
+        _ => "File name",
+    }
+}
+
+/// `{what}, {when} - {folder}`, with the folder elided in the middle to fit the list.
+fn meta_line(what: &str, path: &str, wide: bool) -> String {
+    let display = kbach_search::display_path(path);
+    let folder = std::path::Path::new(&display)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let budget: usize = if wide { 48 } else { 76 };
+    let room = budget
+        .saturating_sub(what.chars().count() + 3)
+        .max(18);
+    format!("{what} - {}", kbach_search::elide_middle(&folder, room))
+}
+
+/// The launcher is 640 px wide for the recent list or no results, 1100 px with the preview. Its
+/// top edge stays put and it recentres horizontally.
+fn set_wide(ui: &Launcher, wide: bool) {
+    if ui.get_wide() == wide {
+        return;
+    }
+    ui.set_wide(wide);
+    #[cfg(windows)]
+    native::recentre(((if wide { 1100.0 } else { 640.0 }) * ui.window().scale_factor()) as i32);
+}
+
+/// Scrolls the result list just enough to show the selected row (and its group header).
+fn keep_selected_in_view(ui: &Launcher, m: &LauncherModel) {
+    let index = m.selected_index();
+    let top = m.row_top(index);
+    let header = if m.headers().get(index).is_some_and(|h| !h.is_empty()) {
+        kbach_search::HEADER_HEIGHT
+    } else {
+        0.0
+    };
+    let scrolled = -ui.get_list_scroll();
+    let height = ui.get_list_height();
+    if top - header < scrolled || index == 0 {
+        ui.set_list_scroll(-(top - header));
+    } else if height > 0.0 && top + kbach_search::ROW_HEIGHT > scrolled + height {
+        ui.set_list_scroll(-(top + kbach_search::ROW_HEIGHT + 6.0 - height));
+    }
+}
+
+/// The actions the Actions list offers for a row.
+fn actions_for(_row: &Row) -> Vec<ActionItem> {
+    [
+        ("open", "Open", "\u{E8E5}", "Enter"),
+        ("reveal", "Show in folder", "\u{E838}", "Ctrl+Enter"),
+        ("copy-path", "Copy path", "\u{E8C8}", "Ctrl+C"),
+        ("copy-name", "Copy name", "\u{E8C8}", ""),
+    ]
+    .into_iter()
+    .map(|(id, label, glyph, keys)| ActionItem {
+        id: id.into(),
+        label: label.into(),
+        glyph: glyph.into(),
+        keys: keys.into(),
+    })
+    .collect()
+}
+
+fn copy_text(text: &str) {
+    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+        let _ = clipboard.set_text(text.to_owned());
+    }
 }
 
 fn start_preview_worker(

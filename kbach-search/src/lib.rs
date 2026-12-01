@@ -79,6 +79,10 @@ impl PreviewSelection {
     }
 }
 
+/// Launcher list geometry, shared with `ui/launcher.slint`.
+pub const ROW_HEIGHT: f32 = 52.0;
+pub const HEADER_HEIGHT: f32 = 30.0;
+
 pub enum Message {
     KeywordResults { query: String, rows: Vec<Row> },
     MeaningResults { query: String, rows: Vec<Row> },
@@ -166,6 +170,47 @@ impl LauncherModel {
             self.preview.clear();
         }
     }
+    pub fn selected_index(&self) -> usize {
+        self.rows
+            .iter()
+            .position(|r| Some(&r.id) == self.selected.as_ref())
+            .unwrap_or(0)
+    }
+    pub fn selected_row(&self) -> Option<&Row> {
+        self.rows.iter().find(|r| Some(&r.id) == self.selected.as_ref())
+    }
+    /// The group header shown above each row, or "" when the row continues its group.
+    pub fn headers(&self) -> Vec<&'static str> {
+        let mut last = "";
+        self.rows
+            .iter()
+            .map(|_| {
+                let group = "Files";
+                if group == last {
+                    ""
+                } else {
+                    last = group;
+                    group
+                }
+            })
+            .collect()
+    }
+    /// Where a row starts in the list, counting the group headers above it, in logical pixels.
+    pub fn row_top(&self, index: usize) -> f32 {
+        self.headers()
+            .iter()
+            .take(index + 1)
+            .enumerate()
+            .map(|(i, h)| {
+                let header = if h.is_empty() { 0.0 } else { HEADER_HEIGHT };
+                if i < index {
+                    header + ROW_HEIGHT
+                } else {
+                    header
+                }
+            })
+            .sum()
+    }
     pub fn move_selection(&mut self, delta: isize) {
         if self.rows.is_empty() {
             return;
@@ -181,8 +226,9 @@ impl LauncherModel {
                 .clone(),
         );
     }
+    /// Ctrl+1..9 open the first nine rows.
     pub fn shortcut(&self, number: usize) -> Option<&Row> {
-        if (1..=5).contains(&number) {
+        if (1..=9).contains(&number) {
             self.rows.get(number - 1)
         } else {
             None
@@ -222,7 +268,7 @@ impl SummonDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn row(id: &str, tier: u8) -> Row {
+    pub(crate) fn row(id: &str, tier: u8) -> Row {
         Row {
             id: id.into(),
             name: id.into(),
@@ -259,7 +305,8 @@ mod tests {
         });
         assert_eq!(m.rows.len(), 3);
         assert_eq!(m.shortcut(1).map(|r| r.id.as_str()), Some("c"));
-        assert!(m.shortcut(6).is_none());
+        assert_eq!(m.shortcut(3).map(|r| r.id.as_str()), Some("b"));
+        assert!(m.shortcut(4).is_none() && m.shortcut(0).is_none());
     }
     #[test]
     fn rerunning_the_same_query_keeps_the_selection() {
@@ -492,4 +539,71 @@ fn display_paths_hide_verbatim_prefixes() {
         r"\\server\share\file"
     );
     assert_eq!(display_path("/tmp/file"), "/tmp/file");
+}
+
+/// `D:\Samnang\Project\Catalog` -> `D:\Samn...ject\Catalog`: Listary's middle ellipsis, keeping
+/// more of the end, which names the folder.
+pub fn elide_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 5 {
+        return text.to_owned();
+    }
+    let keep = max - 3;
+    let head = keep * 2 / 5;
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push_str("...");
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+#[test]
+fn elide_middle_keeps_both_ends_of_a_folder() {
+    assert_eq!(elide_middle(r"C:\Users\Admin", 40), r"C:\Users\Admin");
+    let out = elide_middle(r"D:\Samnang\Project\Khmer New Year\Catalog", 24);
+    assert_eq!(out.chars().count(), 24);
+    assert!(out.starts_with(r"D:\Sam") && out.ends_with(r"Year\Catalog") && out.contains("..."));
+    assert_eq!(elide_middle("ឯកសារ​ថ្មី​ទាំងអស់", 10).chars().count(), 10);
+}
+
+/// Khmer names are set in the Khmer font at 16 px.
+pub fn has_khmer(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{1780}'..='\u{17FF}').contains(&c) || ('\u{19E0}'..='\u{19FF}').contains(&c))
+}
+
+/// `48210` -> `48,210`.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[test]
+fn counts_and_scripts_read_naturally() {
+    assert_eq!(thousands(0), "0");
+    assert_eq!(thousands(999), "999");
+    assert_eq!(thousands(48_210), "48,210");
+    assert_eq!(thousands(1_204_000), "1,204,000");
+    assert!(has_khmer("ផែនការលក់ឆ្នាំ ២០២៦.xlsx"));
+    assert!(!has_khmer("Catalog_2026.pdf"));
+}
+
+#[test]
+fn rows_start_below_their_group_header() {
+    let mut m = LauncherModel::default();
+    m.set_query("a".into());
+    m.apply(Message::KeywordResults {
+        query: "a".into(),
+        rows: vec![tests::row("x", 1), tests::row("y", 1)],
+    });
+    assert_eq!(m.headers(), vec!["Files", ""]);
+    assert_eq!(m.row_top(0), HEADER_HEIGHT);
+    assert_eq!(m.row_top(1), HEADER_HEIGHT + ROW_HEIGHT);
 }
