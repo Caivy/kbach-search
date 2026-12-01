@@ -5,7 +5,10 @@ use kbach_core::{
     locations::{LocationHit, LocationSearch, MatchSource},
     search::{Opts, Rank},
 };
-use kbach_search::{LauncherModel, Message, PreviewRequest, Row};
+use kbach_search::{
+    history::{self, History, Kind, Origin},
+    LauncherModel, Message, PreviewRequest, Row,
+};
 use std::{
     collections::HashSet,
     sync::{mpsc, Arc, Mutex},
@@ -60,6 +63,9 @@ fn run() -> anyhow::Result<()> {
     let look = Look::detect();
     look.apply(&ui.global::<Theme>());
     ui.invoke_apply_theme(config.lock().map(|c| dark_theme(c.theme)).unwrap_or(false));
+    let demo = std::env::args().any(|a| a == "--demo-screenshot");
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let live = start_live_sources(ui.as_weak(), demo);
     #[cfg(windows)]
     {
         let weak = ui.as_weak();
@@ -74,8 +80,10 @@ fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     let _instance = {
         let summon = ui.as_weak();
+        let summon_live = live.clone();
         let instance = native::start(move |request| {
             let weak = summon.clone();
+            let live = summon_live.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     if matches!(request, native::Summon::Toggle)
@@ -88,6 +96,8 @@ fn run() -> anyhow::Result<()> {
                         log("summon: showing launcher");
                         let _ = ui.show();
                         native::position();
+                        ui.invoke_refresh_recent();
+                        let _ = live.send(());
                     }
                 }
             });
@@ -395,15 +405,26 @@ fn run() -> anyhow::Result<()> {
     });
     let qm = model.clone();
     let qw = ui.as_weak();
+    let qc = config.clone();
     let query_preview = preview.clone();
     ui.on_search(move |q| {
         if let Some(ui) = qw.upgrade() {
             ui.set_query_khmer(kbach_search::has_khmer(q.as_str()));
             ui.set_actions_open(false);
         }
+        let recent = qc
+            .lock()
+            .map(|c| recent_rows(q.as_str(), &c))
+            .unwrap_or_default();
         if let Ok(mut m) = qm.lock() {
             m.set_query(q.to_string());
-            if q.trim().is_empty() {
+            // Recent matches show at once; with none, the old rows stay until search results land.
+            let show = q.trim().is_empty() || !recent.is_empty();
+            m.apply(Message::Recent {
+                query: q.to_string(),
+                rows: recent,
+            });
+            if show {
                 if let Some(ui) = qw.upgrade() {
                     show_rows(&ui, &mut m, &query_preview);
                 }
@@ -446,24 +467,28 @@ fn run() -> anyhow::Result<()> {
                         }
                     }
                     "open" | "reveal" | "c" => {
-                        if let Some(row) =
-                            m.rows.iter().find(|r| Some(&r.id) == m.selected.as_ref())
-                        {
-                            if action == "open" {
-                                open_file(&row.path);
-                            } else if action == "reveal" {
-                                let _ = std::process::Command::new("explorer.exe")
-                                    .arg(format!("/select,{}", row.path))
-                                    .spawn();
-                            } else {
-                                copy_text(&kbach_search::display_path(&row.path));
+                        if let Some(row) = m.selected_row().cloned() {
+                            match action.as_str() {
+                                "open" => open_row(&row),
+                                "reveal" => reveal_row(&row),
+                                _ => copy_text(&kbach_search::display_path(&row.path)),
                             }
+                        }
+                    }
+                    "remove" => {
+                        if let Some(row) = m.selected_row().cloned() {
+                            if let Ok(mut h) = HISTORY.lock() {
+                                h.remove(std::path::Path::new(&row.id), history::now());
+                                save_history(h.clone());
+                            }
+                            drop(m);
+                            ui.invoke_refresh_recent();
                         }
                     }
                     number => {
                         if let Ok(n) = number.parse::<usize>() {
-                            if let Some(row) = m.shortcut(n) {
-                                open_file(&row.path);
+                            if let Some(row) = m.shortcut(n).cloned() {
+                                open_row(&row);
                             }
                         }
                     }
@@ -474,8 +499,26 @@ fn run() -> anyhow::Result<()> {
     let om = model.clone();
     ui.on_open(move |i| {
         if let Ok(m) = om.lock() {
-            if let Some(row) = m.rows.get(i as usize) {
-                open_file(&row.path);
+            if let Some(row) = m.rows.get(i as usize).cloned() {
+                drop(m);
+                open_row(&row);
+            }
+        }
+    });
+    let hm = model.clone();
+    let hw = ui.as_weak();
+    let hc = config.clone();
+    let history_preview = preview.clone();
+    ui.on_refresh_recent(move || {
+        if let Some(ui) = hw.upgrade() {
+            let query = ui.get_query().to_string();
+            let rows = hc
+                .lock()
+                .map(|c| recent_rows(&query, &c))
+                .unwrap_or_default();
+            if let Ok(mut m) = hm.lock() {
+                m.apply(Message::Recent { query, rows });
+                show_rows(&ui, &mut m, &history_preview);
             }
         }
     });
@@ -548,9 +591,11 @@ fn run() -> anyhow::Result<()> {
             }
         }
     });
+    ui.invoke_refresh_recent();
     if std::env::args().any(|a| a == "--demo-screenshot") {
         // PROTOTYPE: KBACH_DEMO_FOLDER / KBACH_DEMO_QUERY stress the layouts with longer passages.
         let folder = std::env::var("KBACH_DEMO_FOLDER").unwrap_or_else(|_| "../demo/corpus".into());
+        demo_history(std::path::Path::new(&folder));
         let location = kbach_core::location::SearchLocation::folder(std::path::Path::new(&folder))?;
         let mut emb = embed::Embedder::load_with_cpu(&model_path(), true)?;
         let (events, _rx) = mpsc::channel();
@@ -579,9 +624,14 @@ fn run() -> anyhow::Result<()> {
         ui.set_settings(std::env::var_os("KBACH_SETTINGS").is_some());
         if std::env::var_os("KBACH_EMPTY").is_some() {
             ui.set_query("".into());
+            ui.invoke_refresh_recent();
         }
         if let (None, Ok(mut m)) = (std::env::var_os("KBACH_EMPTY"), model.lock()) {
             m.set_query(query.into());
+            m.apply(Message::Recent {
+                query: query.into(),
+                rows: recent_rows(query, &Config::default()),
+            });
             m.apply(Message::MeaningResults {
                 query: query.into(),
                 rows: hits.into_iter().map(row_from_hit).collect(),
@@ -856,6 +906,20 @@ fn app_icon(name: &str) -> slint::Image {
     })
 }
 
+/// Explorer's folder icon (UI thread only).
+fn folder_icon() -> slint::Image {
+    thread_local! {
+        static ICON: slint::Image = {
+            #[cfg(windows)]
+            let pixels = native::folder_icon();
+            #[cfg(not(windows))]
+            let pixels: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> = None;
+            pixels.map(slint::Image::from_rgba8).unwrap_or_default()
+        };
+    }
+    ICON.with(Clone::clone)
+}
+
 fn row_from_hit(result: LocationHit) -> Row {
     let LocationHit {
         path,
@@ -873,7 +937,7 @@ fn row_from_hit(result: LocationHit) -> Row {
     Row {
         name_spans,
         passage_spans,
-        id: path.to_string_lossy().into(),
+        id: kbach_search::display_path(&path.to_string_lossy()),
         name: path
             .file_name()
             .unwrap_or_default()
@@ -889,6 +953,7 @@ fn row_from_hit(result: LocationHit) -> Row {
         passage_location,
         passage: hit.snippet,
         rank,
+        recent: None,
     }
 }
 
@@ -928,6 +993,19 @@ fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<Previe
     set_wide(ui, wide);
     ui.set_selected(m.selected_index() as i32);
     let headers = m.headers();
+    let visits: std::collections::HashMap<std::path::PathBuf, history::Visit> =
+        if m.rows.iter().any(|r| r.recent.is_some()) {
+            HISTORY
+                .lock()
+                .map(|h| h.visits())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| (v.path.clone(), v))
+                .collect()
+        } else {
+            Default::default()
+        };
+    let now = history::now();
     let rows: Vec<ResultRow> = m
         .rows
         .iter()
@@ -939,15 +1017,33 @@ fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<Previe
                 .and_then(|m| m.modified().ok())
                 .map(human_date)
                 .unwrap_or_default();
-            let found = format!("{}, {modified}", found_by(&r.source));
+            let visit = r
+                .recent
+                .and_then(|_| visits.get(std::path::Path::new(&r.id)));
+            let folder = visit.map_or_else(
+                || meta.as_ref().is_some_and(|m| m.is_dir()),
+                |v| v.kind == Kind::Folder,
+            );
+            let what = match visit {
+                Some(v) => v.origin.describe(&history::age(now - v.last)),
+                None => format!("{}, {modified}", found_by(&r.source)),
+            };
             ResultRow {
-                extension: extension(&r.name).into(),
-                icon: app_icon(&r.name),
+                extension: if folder {
+                    Default::default()
+                } else {
+                    extension(&r.name).into()
+                },
+                icon: if folder {
+                    folder_icon()
+                } else {
+                    app_icon(&r.name)
+                },
                 name: styled(&r.name, &r.name_spans, dark),
                 khmer: kbach_search::has_khmer(&r.name),
-                meta: meta_line(&found, &r.path, wide).into(),
+                meta: meta_line(&what, &r.path, wide).into(),
                 header: header.into(),
-                folder: false,
+                folder,
                 path: kbach_search::display_path(&r.path).into(),
                 source: r.source.clone().into(),
                 location: r.location.clone().into(),
@@ -1014,14 +1110,16 @@ fn keep_selected_in_view(ui: &Launcher, m: &LauncherModel) {
 }
 
 /// The actions the Actions list offers for a row.
-fn actions_for(_row: &Row) -> Vec<ActionItem> {
+fn actions_for(row: &Row) -> Vec<ActionItem> {
     [
         ("open", "Open", "\u{E8E5}", "Enter"),
         ("reveal", "Show in folder", "\u{E838}", "Ctrl+Enter"),
         ("copy-path", "Copy path", "\u{E8C8}", "Ctrl+C"),
         ("copy-name", "Copy name", "\u{E8C8}", ""),
+        ("remove", "Remove from recent", "\u{E711}", ""),
     ]
     .into_iter()
+    .filter(|(id, ..)| *id != "remove" || row.recent.is_some())
     .map(|(id, label, glyph, keys)| ActionItem {
         id: id.into(),
         label: label.into(),
@@ -1029,6 +1127,173 @@ fn actions_for(_row: &Row) -> Vec<ActionItem> {
         keys: keys.into(),
     })
     .collect()
+}
+
+/// Recent files and folders, stored and live. Lock it after the launcher model, never before.
+static HISTORY: std::sync::LazyLock<Mutex<History>> =
+    std::sync::LazyLock::new(|| Mutex::new(History::load(&History::path())));
+/// The demo screenshot shows a made-up history and must never write the real one.
+static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// History rows for what is typed: the recent list for an empty query (when suggestions are on),
+/// otherwise the visits whose name kinda matches.
+fn recent_rows(query: &str, config: &Config) -> Vec<Row> {
+    let empty = query.trim().is_empty();
+    if empty && !config.suggest_recent {
+        return vec![];
+    }
+    HISTORY
+        .lock()
+        .map(|h| {
+            h.suggest(
+                query,
+                &config.recent_sources,
+                history::now(),
+                if empty { 30 } else { 20 },
+            )
+            .iter()
+            .map(Row::recent)
+            .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Remembers a file or folder opened from kbach-search or picked in the Explorer bar.
+fn record(path: &str, origin: Origin) {
+    let path = std::path::PathBuf::from(kbach_search::display_path(path));
+    let kind = if path.is_dir() {
+        Kind::Folder
+    } else {
+        Kind::File
+    };
+    if let Ok(mut h) = HISTORY.lock() {
+        h.record(&path, kind, origin, history::now());
+        save_history(h.clone());
+    }
+}
+
+fn save_history(history: History) {
+    if DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _saving = SAVING.lock();
+        if let Err(e) = history.save(&History::path()) {
+            log(&format!("history: {e:#}"));
+        }
+    });
+}
+
+/// Opens a file with its app, or a folder in Explorer, and records it.
+fn open_row(row: &Row) {
+    if std::path::Path::new(&row.path).is_dir() {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(kbach_search::display_path(&row.path))
+            .spawn();
+    } else {
+        open_file(&row.path);
+    }
+    record(&row.path, Origin::Kbach);
+}
+
+/// Shows the row selected in its folder, and records both.
+fn reveal_row(row: &Row) {
+    let path = kbach_search::display_path(&row.path);
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{path}"))
+        .spawn();
+    record(&path, Origin::Kbach);
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        record(&parent.to_string_lossy(), Origin::Kbach);
+    }
+}
+
+/// Reads Windows Recent, Downloads and Desktop on a background thread each time it is poked (on
+/// summon), merges them into the history and refreshes the list.
+fn start_live_sources(weak: slint::Weak<Launcher>, demo: bool) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    if demo {
+        return tx;
+    }
+    let _ = tx.send(());
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        native::com_init();
+        #[allow(unused_mut, unused_variables)]
+        let mut since = 0;
+        while rx.recv().is_ok() {
+            while rx.try_recv().is_ok() {}
+            #[allow(unused_mut)]
+            let mut visits: Vec<history::Visit> = vec![];
+            #[cfg(windows)]
+            {
+                let started = history::now();
+                visits.extend(native::windows_recent(since));
+                since = started;
+                let [downloads, desktop] = native::downloads_and_desktop();
+                for (folder, origin) in [(downloads, Origin::Downloads), (desktop, Origin::Desktop)] {
+                    if let Some(folder) = folder {
+                        visits.extend(history::newest_entries(&folder, origin, 20));
+                    }
+                }
+            }
+            if visits.is_empty() {
+                continue;
+            }
+            if let Ok(mut h) = HISTORY.lock() {
+                h.merge_live(visits);
+            }
+            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_refresh_recent());
+        }
+    });
+    tx
+}
+
+/// A made-up history over the demo corpus for `--demo-screenshot`, one row per origin.
+fn demo_history(folder: &std::path::Path) {
+    DEMO.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Ok(folder) = std::fs::canonicalize(folder) else {
+        return;
+    };
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+        .unwrap_or_default();
+    files.sort();
+    let now = history::now();
+    let hour = 3600;
+    let mut h = History::default();
+    let ages = [
+        (Origin::WindowsRecent, 17 * hour),
+        (Origin::Kbach, 19 * hour),
+        (Origin::Downloads, 20 * hour),
+        (Origin::Desktop, 3 * 24 * hour),
+        (Origin::ExplorerBar, 26 * hour),
+    ];
+    for (path, (origin, age)) in files.iter().zip(ages.iter().cycle()) {
+        let visit = history::Visit {
+            path: path.clone(),
+            kind: Kind::File,
+            origin: *origin,
+            last: now - age,
+            count: 1,
+        };
+        if origin.stored() {
+            h.record(&visit.path, visit.kind, visit.origin, visit.last);
+        } else {
+            h.merge_live([visit]);
+        }
+    }
+    h.merge_live([history::Visit {
+        path: folder.clone(),
+        kind: Kind::Folder,
+        origin: Origin::WindowsRecent,
+        last: now - 20 * hour,
+        count: 1,
+    }]);
+    if let Ok(mut history) = HISTORY.lock() {
+        *history = h;
+    }
 }
 
 fn copy_text(text: &str) {

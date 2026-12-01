@@ -65,6 +65,8 @@ export component Launcher inherits Window {
     forward-focus: input;
     callback search(string); callback add-folder(); callback open(int);
     callback options();
+    // Re-reads the history for the current query (on summon, and after it changes).
+    callback refresh-recent();
     // The selected row's actions, which replace the list while `actions-open`.
     in property <[ActionItem]> action-items;
     in property <string> actions-title;
@@ -148,7 +150,7 @@ export component Launcher inherits Window {
                             Rectangle { height: 52px;
                                 Rectangle { x: 6px; width: parent.width - 12px; border-radius: 6px; background: i == root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent; }
                                 HorizontalLayout { padding-left: 18px; padding-right: 18px; spacing: 12px;
-                                    VerticalLayout { alignment: center; FileIcon { size: 32px; icon: row.icon; ext: row.extension; } }
+                                    VerticalLayout { alignment: center; FileIcon { size: 32px; icon: row.icon; ext: row.extension; folder: row.folder; } }
                                     VerticalLayout { alignment: center; spacing: 0px; horizontal-stretch: 1; min-width: 0px;
                                         Clipped { text: row.name; font: row.khmer ? Theme.khmer-font : Theme.latin-font; size: row.khmer ? 16px : 15px; ink: Theme.ink; lines: 1; }
                                         Text { text: row.meta; font-size: 12px; color: Theme.sub; overflow: elide; }
@@ -189,7 +191,7 @@ export component Launcher inherits Window {
             if root.wide && root.selected < root.rows.length: VerticalLayout { horizontal-stretch: 1; min-width: 0px;
                 Rectangle { background: Theme.window; VerticalLayout { padding-bottom: 10px;
                     HorizontalLayout { padding-left: 20px; padding-right: 18px; padding-top: 14px; padding-bottom: 6px; spacing: 14px;
-                        VerticalLayout { alignment: center; FileIcon { size: 36px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; } }
+                        VerticalLayout { alignment: center; FileIcon { size: 36px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; folder: root.rows[root.selected].folder; } }
                         VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
                             Clipped { text: root.rows[root.selected].name; font: root.rows[root.selected].khmer ? Theme.khmer-font : Theme.latin-font; size: 16px; ink: Theme.ink; lines: 1; }
                             HorizontalLayout { spacing: 14px;
@@ -208,7 +210,7 @@ export component Launcher inherits Window {
                 Rectangle { vertical-stretch: 1; background: Theme.rail; clip: true;
                     if root.preview-kind == 4: Text { text: "Loading preview"; font-size: 13px; color: Theme.faint; }
                     if root.preview-kind == 0: VerticalLayout { alignment: center; spacing: 14px; padding: 40px;
-                        HorizontalLayout { alignment: center; FileIcon { size: 64px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; } }
+                        HorizontalLayout { alignment: center; FileIcon { size: 64px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; folder: root.rows[root.selected].folder; } }
                         Text { text: root.preview-message; font-size: 13.5px; color: Theme.sub; wrap: word-wrap; horizontal-alignment: center; }
                     }
                     if root.preview-kind == 1: Image { x: 20px; y: 20px; width: parent.width - 40px; height: parent.height - 40px; source: root.preview-image; image-fit: contain; image-rendering: smooth; }

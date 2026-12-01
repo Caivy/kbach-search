@@ -330,16 +330,27 @@ impl Drop for Instance {
 /// The icon Explorer shows for files with this extension: the registered app's, such as Excel's for
 /// `.xlsx`. Asked by extension only, so no file is opened. 32×32 straight-alpha RGBA.
 pub fn extension_icon(ext: &str) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
-    use windows::{
-        core::PCWSTR,
-        Win32::{Storage::FileSystem::FILE_ATTRIBUTE_NORMAL, UI::Shell::*},
-    };
-    let name: Vec<u16> = format!("file.{ext}").encode_utf16().chain([0]).collect();
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    shell_icon(&format!("file.{ext}"), FILE_ATTRIBUTE_NORMAL)
+}
+
+/// Explorer's folder icon, asked without touching any folder.
+pub fn folder_icon() -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    shell_icon("folder", FILE_ATTRIBUTE_DIRECTORY)
+}
+
+fn shell_icon(
+    name: &str,
+    attributes: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use windows::{core::PCWSTR, Win32::UI::Shell::*};
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let mut info = SHFILEINFOW::default();
     let found = unsafe {
         SHGetFileInfoW(
             PCWSTR(name.as_ptr()),
-            FILE_ATTRIBUTE_NORMAL,
+            attributes,
             Some(&mut info),
             std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
@@ -353,6 +364,101 @@ pub fn extension_icon(ext: &str) -> Option<slint::SharedPixelBuffer<slint::Rgba8
         let _ = DestroyIcon(info.hIcon);
     }
     pixels
+}
+
+/// COM for this worker thread (shell links, Explorer windows).
+pub fn com_init() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+/// Files and folders Windows lists under Recent whose shortcut changed after `since` (Unix
+/// seconds), the newest 200, resolved with `IShellLinkW` without opening the target. Needs
+/// `com_init` on this thread.
+pub fn windows_recent(since: i64) -> Vec<kbach_search::history::Visit> {
+    use kbach_search::history::{unix, Kind, Origin, Visit};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::{
+        core::{Interface, PCWSTR},
+        Win32::{System::Com::*, UI::Shell::*},
+    };
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return vec![];
+    };
+    let dir = std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\Recent");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let mut links: Vec<(std::path::PathBuf, i64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            {
+                return None;
+            }
+            let when = unix(entry.metadata().ok()?.modified().ok()?);
+            (when > since).then_some((path, when))
+        })
+        .collect();
+    links.sort_by(|a, b| b.1.cmp(&a.1));
+    links.truncate(200);
+    let Ok(link) =
+        (unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return vec![];
+    };
+    let Ok(file) = link.cast::<IPersistFile>() else {
+        return vec![];
+    };
+    links
+        .into_iter()
+        .filter_map(|(shortcut, when)| {
+            let wide: Vec<u16> = shortcut
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let mut target = [0u16; 1024];
+            unsafe {
+                file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+                link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+            }
+            let len = target.iter().position(|&c| c == 0).unwrap_or(0);
+            if len == 0 {
+                return None;
+            }
+            let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&target[..len]));
+            let meta = std::fs::metadata(&path).ok()?;
+            Some(Visit {
+                path,
+                kind: if meta.is_dir() {
+                    Kind::Folder
+                } else {
+                    Kind::File
+                },
+                origin: Origin::WindowsRecent,
+                last: when,
+                count: 1,
+            })
+        })
+        .collect()
+}
+
+/// The Downloads and Desktop folders, wherever the person moved them.
+pub fn downloads_and_desktop() -> [Option<std::path::PathBuf>; 2] {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+    let known = |id: &windows::core::GUID| unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let out = path.to_string().ok().map(std::path::PathBuf::from);
+        CoTaskMemFree(Some(path.0 as *const _));
+        out
+    };
+    [known(&FOLDERID_Downloads), known(&FOLDERID_Desktop)]
 }
 
 fn icon_pixels(icon: HICON) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {

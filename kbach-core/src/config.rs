@@ -37,13 +37,48 @@ pub enum ThemeChoice {
     Dark,
     System,
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Where the launcher's recent files come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentSources {
+    /// Files opened from kbach-search and picked in the Explorer bar.
+    pub kbach: bool,
+    pub windows_recent: bool,
+    pub downloads: bool,
+    pub desktop: bool,
+}
+impl Default for RecentSources {
+    fn default() -> Self {
+        Self {
+            kbach: true,
+            windows_recent: true,
+            downloads: true,
+            desktop: true,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub locations: Vec<SearchLocation>,
     pub force_cpu: bool,
     pub start_with_windows: bool,
     pub theme: ThemeChoice,
+    /// Show recent files before anything is typed.
+    pub suggest_recent: bool,
+    pub recent_sources: RecentSources,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            locations: vec![],
+            force_cpu: false,
+            start_with_windows: false,
+            theme: ThemeChoice::Light,
+            suggest_recent: true,
+            recent_sources: RecentSources::default(),
+        }
+    }
 }
 impl Config {
     pub fn path() -> PathBuf {
@@ -81,6 +116,7 @@ mod tests {
         let config: Config = toml::from_str(old).unwrap();
         assert!(config.force_cpu);
         assert_eq!(config.theme, ThemeChoice::Light);
+        assert!(config.suggest_recent && config.recent_sources.windows_recent);
         let round: Config =
             toml::from_str(&toml::to_string_pretty(&Config { theme: ThemeChoice::System, ..config }).unwrap())
                 .unwrap();

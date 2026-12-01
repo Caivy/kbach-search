@@ -1,4 +1,5 @@
 //! Platform-independent launcher behavior.
+pub mod history;
 pub mod preview;
 use kbach_core::{
     embed::Device, passage_location::PassageLocation, scan::IndexStage, search::HitRank,
@@ -17,7 +18,31 @@ pub struct Row {
     pub rank: HitRank,
     pub name_spans: Vec<(usize, usize)>,
     pub passage_spans: Vec<(usize, usize)>,
+    /// Set for a recently opened file or folder: its fuzzy score times frecency. Rows with one
+    /// sort first.
+    pub recent: Option<f32>,
 }
+impl Row {
+    /// A row for a recent file or folder that no search has found (yet).
+    pub fn recent(suggestion: &history::Suggestion) -> Self {
+        let path = suggestion.visit.path.to_string_lossy().into_owned();
+        Self {
+            id: path.clone(),
+            name: history::file_name(&suggestion.visit.path),
+            path,
+            source: RECENT.into(),
+            location: String::new(),
+            passage_location: PassageLocation::Unspecified,
+            passage: String::new(),
+            rank: HitRank::default(),
+            name_spans: suggestion.spans.clone(),
+            passage_spans: vec![],
+            recent: Some(suggestion.score),
+        }
+    }
+}
+/// The `source` of a row that only the history found.
+pub const RECENT: &str = "Recent";
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewRequest {
     pub path: String,
@@ -86,14 +111,19 @@ pub const HEADER_HEIGHT: f32 = 30.0;
 pub enum Message {
     KeywordResults { query: String, rows: Vec<Row> },
     MeaningResults { query: String, rows: Vec<Row> },
+    /// History matches for the query, made on the UI thread on each keystroke.
+    Recent { query: String, rows: Vec<Row> },
 }
 pub struct LauncherModel {
     pub query: String,
+    /// What the list shows: recent matches first, then search hits.
     pub rows: Vec<Row>,
     pub selected: Option<String>,
     pub stage: IndexStage,
     pub device: Device,
     preview: PreviewSelection,
+    hits: Vec<Row>,
+    recent: Vec<Row>,
 }
 impl Default for LauncherModel {
     fn default() -> Self {
@@ -104,6 +134,8 @@ impl Default for LauncherModel {
             stage: IndexStage::Idle,
             device: Device::Cpu,
             preview: PreviewSelection::default(),
+            hits: vec![],
+            recent: vec![],
         }
     }
 }
@@ -115,6 +147,8 @@ impl LauncherModel {
         }
         self.query = query;
         self.rows.clear();
+        self.hits.clear();
+        self.recent.clear();
         self.selected = None;
         self.preview.clear();
     }
@@ -138,26 +172,60 @@ impl LauncherModel {
             .as_ref()
             .is_some_and(|current| current.generation == request.generation)
     }
+    /// Keyword results replace the hits, meaning results merge into them, and recent matches
+    /// replace the recent rows. A hit for a recent path keeps its spans and source and takes the
+    /// recent score. Recent rows sort first by score; the rest keep the `HitRank` order. The empty
+    /// query lists the recent rows as given, newest first.
     pub fn apply(&mut self, message: Message) {
-        let (query, rows, merge) = match message {
-            Message::KeywordResults { query, rows } => (query, rows, false),
-            Message::MeaningResults { query, rows } => (query, rows, true),
+        let (query, rows) = match message {
+            Message::KeywordResults { query, rows } if query == self.query => {
+                self.hits.clear();
+                (query, rows)
+            }
+            Message::MeaningResults { query, rows } | Message::KeywordResults { query, rows } => {
+                (query, rows)
+            }
+            Message::Recent { query, rows } => {
+                if query == self.query {
+                    self.recent = rows;
+                }
+                (query, vec![])
+            }
         };
         if query != self.query {
             return;
         }
-        if !merge {
-            self.rows.clear();
-        }
         for row in rows {
-            if let Some(old) = self.rows.iter_mut().find(|r| r.id == row.id) {
+            if let Some(old) = self.hits.iter_mut().find(|r| r.id == row.id) {
                 *old = row;
             } else {
-                self.rows.push(row);
+                self.hits.push(row);
             }
         }
-        self.rows
-            .sort_by(|a, b| a.rank.compare(&b.rank).then(a.id.cmp(&b.id)));
+        if self.query.trim().is_empty() {
+            self.rows = self.recent.clone();
+        } else {
+            self.rows = self.hits.clone();
+            for recent in &self.recent {
+                if let Some(hit) = self.rows.iter_mut().find(|r| r.id == recent.id) {
+                    hit.recent = recent.recent;
+                } else {
+                    self.rows.push(recent.clone());
+                }
+            }
+            self.rows.sort_by(|a, b| {
+                b.recent
+                    .is_some()
+                    .cmp(&a.recent.is_some())
+                    .then(
+                        b.recent
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.recent.unwrap_or(0.0)),
+                    )
+                    .then(a.rank.compare(&b.rank))
+                    .then(a.id.cmp(&b.id))
+            });
+        }
         self.rows.truncate(50);
         if !self
             .rows
@@ -182,10 +250,17 @@ impl LauncherModel {
     /// The group header shown above each row, or "" when the row continues its group.
     pub fn headers(&self) -> Vec<&'static str> {
         let mut last = "";
+        let empty = self.query.trim().is_empty();
         self.rows
             .iter()
-            .map(|_| {
-                let group = "Files";
+            .map(|row| {
+                let group = if empty {
+                    "Recent files"
+                } else if row.recent.is_some() {
+                    "Recent"
+                } else {
+                    "Files"
+                };
                 if group == last {
                     ""
                 } else {
@@ -283,7 +358,59 @@ mod tests {
             },
             name_spans: vec![],
             passage_spans: vec![],
+            recent: None,
         }
+    }
+    fn recent(id: &str, score: f32) -> Row {
+        Row {
+            source: RECENT.into(),
+            recent: Some(score),
+            ..row(id, 0)
+        }
+    }
+    #[test]
+    fn recent_matches_rank_first_and_absorb_hits_for_the_same_file() {
+        let mut m = LauncherModel::default();
+        m.set_query("cat".into());
+        m.apply(Message::Recent {
+            query: "cat".into(),
+            rows: vec![recent("old", 0.2), recent("hit", 0.9)],
+        });
+        assert_eq!(m.selected.as_deref(), Some("hit"));
+        let mut hit = row("hit", 3);
+        hit.source = "Text".into();
+        hit.name_spans = vec![(0, 3)];
+        m.apply(Message::KeywordResults {
+            query: "cat".into(),
+            rows: vec![row("best", 5), hit],
+        });
+        let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["hit", "old", "best"]);
+        assert_eq!(m.rows[0].source, "Text", "the hit keeps its source and spans");
+        assert_eq!(m.rows[0].name_spans, vec![(0, 3)]);
+        assert_eq!(m.rows[0].recent, Some(0.9));
+        assert_eq!(m.headers(), vec!["Recent", "", "Files"]);
+        // A keyword refresh keeps the recent rows; a new query drops them.
+        m.apply(Message::KeywordResults {
+            query: "cat".into(),
+            rows: vec![row("best", 5)],
+        });
+        assert_eq!(m.rows.len(), 3);
+        m.set_query("cats".into());
+        assert!(m.rows.is_empty());
+    }
+    #[test]
+    fn the_empty_query_lists_recent_files_newest_first() {
+        let mut m = LauncherModel::default();
+        m.set_query("x".into());
+        m.set_query(String::new());
+        m.apply(Message::Recent {
+            query: String::new(),
+            rows: vec![recent("new", 0.1), recent("older", 0.9)],
+        });
+        let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["new", "older"]);
+        assert_eq!(m.headers(), vec!["Recent files", ""]);
     }
     #[test]
     fn selection_survives_merge_and_stale_results_are_dropped() {

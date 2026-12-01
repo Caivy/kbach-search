@@ -4,6 +4,7 @@ import { Theme } from "theme.slint";
 export component FileIcon inherits Rectangle {
     in property <image> icon;
     in property <string> ext;
+    in property <bool> folder;
     in property <length> size: 32px;
     width: size;
     height: size;
@@ -18,7 +19,15 @@ export component FileIcon inherits Rectangle {
         background: Theme.dark ? #2a2e36 : #f1f3f6;
         border-width: 1px;
         border-color: Theme.card-border;
-        Text {
+        if root.folder: Text {
+            text: "\u{E8B7}";
+            font-family: Theme.icon-font;
+            font-size: root.size * 0.55;
+            color: Theme.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        if !root.folder: Text {
             text: root.ext;
             font-size: root.size * 0.24;
             font-weight: 600;
