@@ -1,8 +1,7 @@
-import { LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { FileIcon, Clipped, ActionButton, Glyph, ChromeButton } from "widgets.slint";
 
-export struct LocationChoice { label: string, checked: bool }
 // One launcher row. `header` names the group this row starts ("Recent", "Files"), or is empty.
 export struct ResultRow { name: styled-text, khmer: bool, meta: string, header: string, folder: bool, path: string, source: string, location: string, extension: string, icon: image, modified: string, size: string }
 export struct ActionItem { id: string, label: string, glyph: string, keys: string }
@@ -41,22 +40,12 @@ export component Launcher inherits Window {
     in property <float> pdf-before-aspect;
     in property <string> pdf-note;
     callback sheet-tab(int);
-    in-out property <bool> settings: false;
-    in property <[LocationChoice]> locations;
     in property <bool> has-locations: false;
-    in-out property <bool> gpu: true;
-    in-out property <bool> autostart: false;
-    in-out property <string> exclusions;
-    in property <[string]> excluded-folders;
-    callback edit-excluded(int, string);
-    callback remove-excluded(int);
-    callback add-excluded();
-    callback choose-location(int, bool);
-    callback save-settings(bool, bool, string);
     callback reindex();
 
     in property <string> status: "Press Ctrl twice to show this window";
     in property <string> summon-warning;
+    // Where meaning search runs ("Meaning search on CPU"); the Options window shows it.
     in property <string> device;
     in-out property <string> query;
     // The query holds Khmer, so the box switches to the Khmer font.
@@ -85,7 +74,6 @@ export component Launcher inherits Window {
             if root.actions-open { root.actions-open = false; return accept; }
             root.action("hide"); return accept;
         }
-        if root.settings { return reject; }
         if root.actions-open {
             if event.text == Key.UpArrow { root.action-selected = Math.max(0, root.action-selected - 1); return accept; }
             if event.text == Key.DownArrow { root.action-selected = Math.min(root.action-items.length - 1, root.action-selected + 1); return accept; }
@@ -116,22 +104,7 @@ export component Launcher inherits Window {
         Rectangle { height: 1px; background: Theme.divider; }
         HorizontalLayout { vertical-stretch: 1;
             Rectangle { width: root.wide ? 460px : root.width - 16px; clip: true;
-                if root.settings: ScrollView { width: parent.width; height: parent.height; VerticalLayout { padding: 22px; spacing: 12px;
-                    Text { text: "Search locations"; font-size: 15px; font-weight: 600; color: Theme.ink; }
-                    for location[i] in root.locations: CheckBox { text: location.label; checked: location.checked; toggled => { root.choose-location(i, self.checked); } }
-                    Button { text: "Add a folder"; clicked => { root.add-folder(); } }
-                    Text { text: "Excluded folders"; font-size: 14px; color: Theme.ink; }
-                    for folder[i] in root.excluded-folders: HorizontalLayout {
-                        LineEdit { text: folder; edited => { root.edit-excluded(i, self.text); } }
-                        Button { text: "Remove"; clicked => { root.remove-excluded(i); } }
-                    }
-                    Button { text: "Add excluded folder"; clicked => { root.add-excluded(); } }
-                    CheckBox { text: "Use GPU for meaning search"; checked <=> root.gpu; toggled => { root.save-settings(root.gpu, root.autostart, root.exclusions); root.search(root.query); } }
-                    CheckBox { text: "Start with Windows"; checked <=> root.autostart; toggled => { root.save-settings(root.gpu, root.autostart, root.exclusions); } }
-                    Button { text: "Start indexing / Reindex"; clicked => { root.save-settings(root.gpu, root.autostart, root.exclusions); root.settings = false; input.focus(); root.reindex(); } }
-                    Button { text: "Back to search"; clicked => { root.settings = false; input.focus(); } }
-                } }
-                if !root.settings && root.rows.length == 0: VerticalLayout { padding-left: 18px; padding-right: 18px; spacing: 6px; alignment: start;
+                if root.rows.length == 0: VerticalLayout { padding-left: 18px; padding-right: 18px; spacing: 6px; alignment: start;
                     Text { height: 30px; text: root.query == "" ? "Recent files" : "Files"; font-size: 13px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
                     Text { text: !root.has-locations ? "Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English." : root.query == "" ? "Files you open from kbach-search show up here." : "No files match. Try fewer words, part of a file name, or the same idea in Khmer or English."; wrap: word-wrap; font-size: 13px; color: Theme.sub; }
                     if !root.has-locations: HorizontalLayout { alignment: start; padding-top: 8px;
@@ -141,7 +114,7 @@ export component Launcher inherits Window {
                         }
                     }
                 }
-                list := ScrollView { width: parent.width; height: parent.height; visible: !root.settings && root.rows.length > 0;
+                list := ScrollView { width: parent.width; height: parent.height; visible: root.rows.length > 0;
                     VerticalLayout { alignment: start; padding-bottom: 6px;
                         for row[i] in root.rows: VerticalLayout {
                             if row.header != "": Rectangle { height: 30px;

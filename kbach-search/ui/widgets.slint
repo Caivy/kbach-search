@@ -136,3 +136,58 @@ export component ChromeButton inherits Rectangle {
         }
     }
 }
+
+// Listary's switch: an accent pill with a white knob on the right when on.
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    callback toggled(bool);
+    width: 40px;
+    height: 20px;
+    border-radius: 10px;
+    background: checked ? Theme.accent : Theme.window;
+    border-width: checked ? 0px : 1px;
+    border-color: Theme.sub;
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 4px : 4px;
+        y: (parent.height - self.height) / 2;
+        width: root.checked ? 12px : 10px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.checked ? Theme.on-accent : Theme.sub;
+    }
+    TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// A plain or accent push button for the Options window.
+export component PushButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    callback clicked();
+    height: 30px;
+    min-width: 86px;
+    border-radius: 4px;
+    background: primary ? (touch.has-hover ? Theme.accent.darker(10%) : Theme.accent) : (touch.has-hover ? Theme.hover : Theme.window);
+    border-width: primary ? 0px : 1px;
+    border-color: Theme.card-border;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        Text {
+            text: root.label;
+            font-size: 14px;
+            color: root.primary ? Theme.on-accent : Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}

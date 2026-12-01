@@ -67,6 +67,10 @@ pub struct Config {
     /// Show recent files before anything is typed.
     pub suggest_recent: bool,
     pub recent_sources: RecentSources,
+    /// Dock the launcher bar under File Explorer windows.
+    pub explorer_bar: bool,
+    /// Dock the launcher bar under Open and Save dialogs.
+    pub dialog_bar: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -77,6 +81,8 @@ impl Default for Config {
             theme: ThemeChoice::Light,
             suggest_recent: true,
             recent_sources: RecentSources::default(),
+            explorer_bar: true,
+            dialog_bar: true,
         }
     }
 }
@@ -117,6 +123,7 @@ mod tests {
         assert!(config.force_cpu);
         assert_eq!(config.theme, ThemeChoice::Light);
         assert!(config.suggest_recent && config.recent_sources.windows_recent);
+        assert!(config.explorer_bar && config.dialog_bar);
         let round: Config =
             toml::from_str(&toml::to_string_pretty(&Config { theme: ThemeChoice::System, ..config }).unwrap())
                 .unwrap();

@@ -1,6 +1,7 @@
 //! Platform-independent launcher behavior.
 pub mod history;
 pub mod preview;
+pub mod settings;
 use kbach_core::{
     embed::Device, passage_location::PassageLocation, scan::IndexStage, search::HitRank,
 };

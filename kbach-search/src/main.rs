@@ -20,7 +20,8 @@ mod native;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 slint::slint! {
     export { Theme } from "../ui/theme.slint";
-    export { Launcher, LocationChoice, ResultRow, ActionItem, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
+    export { Launcher, ResultRow, ActionItem, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
+    export { Options, LocationChoice } from "../ui/options.slint";
 }
 fn main() -> anyhow::Result<()> {
     // Setup runs this once so Windows Defender scans the new executable during install, not at first launch.
@@ -138,9 +139,7 @@ fn run() -> anyhow::Result<()> {
                             let _ = ui.show();
                             native::position();
                         } else if event.id == ids[1] {
-                            ui.set_settings(true);
-                            let _ = ui.show();
-                            native::position();
+                            ui.invoke_options();
                         } else if event.id == ids[2] {
                             ui.invoke_reindex();
                         } else if event.id == ids[3] {
@@ -152,154 +151,19 @@ fn run() -> anyhow::Result<()> {
         );
         (tray, timer)
     };
-    ui.set_settings(first_run);
-    ui.set_exclusions(
-        kbach_core::config::default_excluded()
-            .iter()
-            .map(|p| p.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into(),
-    );
-    ui.set_gpu(!config.lock().map(|c| c.force_cpu).unwrap_or(false));
-    ui.set_autostart(config.lock().map(|c| c.start_with_windows).unwrap_or(false));
-    let choices = Arc::new(Mutex::new(
-        Vec::<kbach_core::location::SearchLocation>::new(),
-    ));
-    {
-        use kbach_core::location::{Root, SearchLocation, SystemVolumes, VolumePlatform};
-        if let Ok(volumes) = SystemVolumes.volumes() {
-            if let Ok(mut choices) = choices.lock() {
-                for v in volumes {
-                    if first_run && v.fixed {
-                        if let Ok(mut c) = config.lock() {
-                            c.locations.push(kbach_core::location::SearchLocation {
-                                id: format!("volume-{:08x}", v.serial),
-                                root: Root::Volume {
-                                    serial: v.serial,
-                                    label: v.label.clone(),
-                                    mount: Some(v.mount.clone()),
-                                },
-                                excluded: kbach_core::config::default_excluded(),
-                            });
-                        }
-                    }
-                    choices.push(SearchLocation {
-                        id: format!("volume-{:08x}", v.serial),
-                        root: Root::Volume {
-                            serial: v.serial,
-                            label: v.label,
-                            mount: Some(v.mount),
-                        },
-                        excluded: kbach_core::config::default_excluded(),
-                    });
-                }
-                if let Ok(c) = config.lock() {
-                    choices.extend(
-                        c.locations
-                            .iter()
-                            .filter(|l| matches!(l.root, Root::Folder(_)))
-                            .cloned(),
-                    );
-                    ui.set_locations(ModelRc::new(VecModel::from(
-                        choices
-                            .iter()
-                            .map(|l| LocationChoice {
-                                label: location_label(l).into(),
-                                checked: c.locations.iter().any(|x| x.id == l.id),
-                            })
-                            .collect::<Vec<_>>(),
-                    )));
-                    ui.set_has_locations(!c.locations.is_empty());
-                }
-            }
+    // First run: every fixed drive starts switched on, and Options opens on File search. Nothing
+    // is indexed until Options is saved.
+    if first_run {
+        if let Ok(mut c) = config.lock() {
+            c.locations
+                .extend(drives().into_iter().filter(|(_, fixed)| *fixed).map(|(l, _)| l));
         }
     }
-    let exclusions = Arc::new(Mutex::new(
-        config
-            .lock()
-            .ok()
-            .and_then(|c| c.locations.first().map(|l| l.excluded.clone()))
-            .unwrap_or_else(kbach_core::config::default_excluded),
-    ));
-    refresh_exclusions(&ui, &exclusions);
-    for remove in [false, true] {
-        let items = exclusions.clone();
-        let weak = ui.as_weak();
-        if remove {
-            ui.on_remove_excluded(move |i| {
-                if let Ok(mut rows) = items.lock() {
-                    if (i as usize) < rows.len() {
-                        rows.remove(i as usize);
-                    }
-                }
-                if let Some(ui) = weak.upgrade() {
-                    refresh_exclusions(&ui, &items);
-                    ui.invoke_save_settings(ui.get_gpu(), ui.get_autostart(), ui.get_exclusions());
-                }
-            });
-        } else {
-            ui.on_edit_excluded(move |i, text| {
-                if let Ok(mut rows) = items.lock() {
-                    if let Some(row) = rows.get_mut(i as usize) {
-                        *row = std::path::PathBuf::from(text.as_str());
-                    }
-                }
-                if let Some(ui) = weak.upgrade() {
-                    refresh_exclusions(&ui, &items);
-                    ui.invoke_save_settings(ui.get_gpu(), ui.get_autostart(), ui.get_exclusions());
-                }
-            });
-        }
-    }
-    let items = exclusions.clone();
-    let ew = ui.as_weak();
-    ui.on_add_excluded(move || {
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            if let Ok(mut rows) = items.lock() {
-                rows.push(folder);
-            }
-            if let Some(ui) = ew.upgrade() {
-                refresh_exclusions(&ui, &items);
-                ui.invoke_save_settings(ui.get_gpu(), ui.get_autostart(), ui.get_exclusions());
-            }
-        }
-    });
-    let cc = config.clone();
-    let ch = choices.clone();
-    let cw = ui.as_weak();
-    ui.on_choose_location(move |i, checked| {
-        if let (Ok(mut c), Ok(choices)) = (cc.lock(), ch.lock()) {
-            if let Some(l) = choices.get(i as usize) {
-                c.locations.retain(|x| x.id != l.id);
-                if checked {
-                    c.locations.push(l.clone());
-                }
-                let _ = c.save(&Config::path());
-                if let Some(ui) = cw.upgrade() {
-                    ui.set_has_locations(!c.locations.is_empty());
-                }
-            }
-        }
-    });
-    let sc = config.clone();
-    ui.on_save_settings(move |gpu, autostart, excluded| {
-        if let Ok(mut c) = sc.lock() {
-            c.force_cpu = !gpu;
-            c.start_with_windows = autostart;
-            #[cfg(windows)]
-            if let Err(e) = native::autostart(autostart) {
-                log(&format!("autostart: {e:#}"));
-            }
-            for l in &mut c.locations {
-                l.excluded = excluded
-                    .lines()
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .collect();
-            }
-            let _ = c.save(&Config::path());
-        }
+    ui.set_has_locations(config.lock().is_ok_and(|c| !c.locations.is_empty()));
+    let options = OptionsCtl::new(&ui, config.clone(), &look)?;
+    let oc = options.clone();
+    ui.on_options(move || {
+        oc.open(None);
     });
     let ic = config.clone();
     let iw = ui.as_weak();
@@ -522,14 +386,6 @@ fn run() -> anyhow::Result<()> {
             }
         }
     });
-    let ow = ui.as_weak();
-    ui.on_options(move || {
-        if let Some(ui) = ow.upgrade() {
-            ui.set_actions_open(false);
-            ui.set_settings(true);
-            set_wide(&ui, false);
-        }
-    });
     let cw = ui.as_weak();
     ui.on_caret_at_end(move |offset| {
         cw.upgrade()
@@ -559,34 +415,20 @@ fn run() -> anyhow::Result<()> {
         }
     });
     let fw = ui.as_weak();
-    let fc = choices.clone();
     ui.on_add_folder(move || {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             if let Ok(location) = kbach_core::location::SearchLocation::folder(&folder) {
                 if let Ok(mut c) = config.lock() {
                     if !c.locations.iter().any(|l| l.id == location.id) {
-                        c.locations.push(location.clone());
+                        c.locations.push(location);
                     }
-                    if let (Some(ui), Ok(mut choices)) = (fw.upgrade(), fc.lock()) {
-                        if !choices.iter().any(|l| l.id == location.id) {
-                            choices.push(location);
-                        }
-                        ui.set_locations(ModelRc::new(VecModel::from(
-                            choices
-                                .iter()
-                                .map(|l| LocationChoice {
-                                    label: location_label(l).into(),
-                                    checked: c.locations.iter().any(|x| x.id == l.id),
-                                })
-                                .collect::<Vec<_>>(),
-                        )));
+                    if let Some(ui) = fw.upgrade() {
                         ui.set_has_locations(!c.locations.is_empty());
                     }
                     if let Err(e) = c.save(&Config::path()) {
                         log(&format!("save: {e:#}"));
                     }
-                    let c = c.clone();
-                    start_index(c, fw.clone());
+                    start_index(c.clone(), fw.clone());
                 }
             }
         }
@@ -621,7 +463,6 @@ fn run() -> anyhow::Result<()> {
         )?;
         ui.set_query(query.into());
         ui.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
-        ui.set_settings(std::env::var_os("KBACH_SETTINGS").is_some());
         if std::env::var_os("KBACH_EMPTY").is_some() {
             ui.set_query("".into());
             ui.invoke_refresh_recent();
@@ -642,15 +483,27 @@ fn run() -> anyhow::Result<()> {
             ui.invoke_open_actions();
         }
     }
+    // KBACH_OPTIONS=<page> captures the Options window on that page instead of the launcher.
+    let options_page = demo
+        .then(|| std::env::var("KBACH_OPTIONS").ok()?.parse::<i32>().ok())
+        .flatten();
+    if let Some(page) = options_page {
+        options.open(Some(page));
+    }
     let screenshot_timer = slint::Timer::default();
     if std::env::args().any(|a| a == "--demo-screenshot") {
         let weak = ui.as_weak();
+        let options_window = options.window.clone();
         screenshot_timer.start(
             slint::TimerMode::SingleShot,
             Duration::from_secs(2),
             move || {
                 if let Some(ui) = weak.upgrade() {
-                    match ui.window().take_snapshot() {
+                    let snapshot = match (options_page, options_window.upgrade()) {
+                        (Some(_), Some(options)) => options.window().take_snapshot(),
+                        _ => ui.window().take_snapshot(),
+                    };
+                    match snapshot {
                         Ok(buffer) => {
                             let path = std::env::var("KBACH_SCREENSHOT").unwrap_or_else(|_| {
                                 "../docs/verification/phase-c-launcher.png".into()
@@ -672,11 +525,14 @@ fn run() -> anyhow::Result<()> {
             },
         );
     }
-    if !std::env::args().any(|a| a == "--background") {
+    if !std::env::args().any(|a| a == "--background") && options_page.is_none() {
         ui.show()?;
         // winit creates the native window once the event loop starts; position it after that.
         #[cfg(windows)]
         slint::invoke_from_event_loop(native::position)?;
+    }
+    if first_run && !demo {
+        options.open(Some(2));
     }
     slint::run_event_loop_until_quit()?;
     Ok(())
@@ -813,7 +669,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    ui.set_status(text.into());
+                    mirror_status(&ui, text.into());
                     let query = ui.get_query();
                     if rerun && !query.trim().is_empty() {
                         ui.invoke_search(query);
@@ -842,7 +698,8 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             };
             let _ = device_window.upgrade_in_event_loop(move |ui| {
                 if !device_cancel.load(Ordering::Relaxed) {
-                    ui.set_device(label.into());
+                    ui.set_device(label.clone().into());
+                    with_options(|o| o.set_device(label.into()));
                 }
             });
             embedder
@@ -863,7 +720,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             let message = format!("Indexing stopped: {e:#}");
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if !cancel.load(Ordering::Relaxed) {
-                    ui.set_status(message.into());
+                    mirror_status(&ui, message.into());
                 }
             });
         }
@@ -989,7 +846,7 @@ fn human_date(t: std::time::SystemTime) -> String {
 /// Pushes the model's rows and selection to the window, and previews the selected file.
 fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<PreviewRequest>) {
     let dark = ui.global::<Theme>().get_dark();
-    let wide = !ui.get_settings() && !m.query.trim().is_empty() && !m.rows.is_empty();
+    let wide = !m.query.trim().is_empty() && !m.rows.is_empty();
     set_wide(ui, wide);
     ui.set_selected(m.selected_index() as i32);
     let headers = m.headers();
@@ -1456,24 +1313,6 @@ fn styled(text: &str, spans: &[(usize, usize)], dark: bool) -> slint::StyledText
         .unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
 }
 
-fn refresh_exclusions(ui: &Launcher, items: &Mutex<Vec<std::path::PathBuf>>) {
-    if let Ok(rows) = items.lock() {
-        let strings = rows
-            .iter()
-            .map(|p| slint::SharedString::from(p.to_string_lossy().as_ref()))
-            .collect::<Vec<_>>();
-        ui.set_exclusions(
-            strings
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into(),
-        );
-        ui.set_excluded_folders(ModelRc::new(VecModel::from(strings)));
-    }
-}
-
 fn location_label(location: &kbach_core::location::SearchLocation) -> String {
     let mount = location
         .mount()
@@ -1575,5 +1414,288 @@ fn dark_theme(choice: kbach_core::config::ThemeChoice) -> bool {
         ThemeChoice::System => native::dark(),
         #[cfg(not(windows))]
         ThemeChoice::System => false,
+    }
+}
+
+/// This machine's drives as search locations, each with whether it is fixed (not removable).
+fn drives() -> Vec<(kbach_core::location::SearchLocation, bool)> {
+    use kbach_core::location::{Root, SearchLocation, SystemVolumes, VolumePlatform};
+    SystemVolumes
+        .volumes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| {
+            (
+                SearchLocation {
+                    id: format!("volume-{:08x}", v.serial),
+                    root: Root::Volume {
+                        serial: v.serial,
+                        label: v.label,
+                        mount: Some(v.mount),
+                    },
+                    excluded: kbach_core::config::default_excluded(),
+                },
+                v.fixed,
+            )
+        })
+        .collect()
+}
+
+thread_local! {
+    /// The Options window, kept alive for the whole run, so index status reaches it while it is
+    /// open (UI thread only).
+    static OPTIONS: std::cell::RefCell<Option<Options>> = Default::default();
+}
+
+fn with_options(f: impl FnOnce(&Options)) {
+    if let Some(options) = OPTIONS.with(|o| o.borrow().as_ref().map(|w| w.clone_strong())) {
+        f(&options);
+    }
+}
+
+fn mirror_status(ui: &Launcher, text: slint::SharedString) {
+    ui.set_status(text.clone());
+    with_options(|o| o.set_status(text));
+}
+
+/// The Options window and the draft `Settings` it edits. Apply and OK save the draft; Cancel and
+/// closing drop it.
+#[derive(Clone)]
+struct OptionsCtl {
+    window: slint::Weak<Options>,
+    launcher: slint::Weak<Launcher>,
+    config: Arc<Mutex<Config>>,
+    draft: std::rc::Rc<std::cell::RefCell<Option<kbach_search::settings::Settings>>>,
+}
+
+impl OptionsCtl {
+    fn new(launcher: &Launcher, config: Arc<Mutex<Config>>, look: &Look) -> anyhow::Result<Self> {
+        let window = Options::new()?;
+        look.apply(&window.global::<Theme>());
+        window.invoke_apply_theme(launcher.global::<Theme>().get_dark());
+        window.set_version(env!("CARGO_PKG_VERSION").into());
+        let ctl = Self {
+            window: window.as_weak(),
+            launcher: launcher.as_weak(),
+            config,
+            draft: Default::default(),
+        };
+        OPTIONS.with(|o| *o.borrow_mut() = Some(window.clone_strong()));
+        let c = ctl.clone();
+        window.on_ok(move || {
+            c.save();
+            c.close();
+        });
+        let c = ctl.clone();
+        window.on_apply(move || c.save());
+        let c = ctl.clone();
+        window.on_cancel(move || c.close());
+        let c = ctl.clone();
+        window.window().on_close_requested(move || {
+            *c.draft.borrow_mut() = None;
+            slint::CloseRequestResponse::HideWindow
+        });
+        let c = ctl.clone();
+        window.on_choose_location(move |i, on| {
+            c.edit(|d| d.set_location(i as usize, on));
+        });
+        let c = ctl.clone();
+        window.on_remove_location(move |i| {
+            c.edit(|d| d.remove_folder(i as usize));
+            c.show_lists();
+        });
+        let c = ctl.clone();
+        window.on_add_folder(move || {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                match kbach_core::location::SearchLocation::folder(&folder) {
+                    Ok(location) => c.edit(|d| d.add_folder(location)),
+                    Err(e) => log(&format!("add folder: {e:#}")),
+                }
+                c.show_lists();
+            }
+        });
+        let c = ctl.clone();
+        window.on_add_excluded(move || {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                c.edit(|d| d.excluded.push(folder));
+                c.show_lists();
+            }
+        });
+        let c = ctl.clone();
+        window.on_edit_excluded(move |i, text| {
+            c.edit(|d| {
+                if let Some(folder) = d.excluded.get_mut(i as usize) {
+                    *folder = std::path::PathBuf::from(text.as_str());
+                }
+            });
+        });
+        let c = ctl.clone();
+        window.on_remove_excluded(move |i| {
+            c.edit(|d| {
+                if (i as usize) < d.excluded.len() {
+                    d.excluded.remove(i as usize);
+                }
+            });
+            c.show_lists();
+        });
+        let c = ctl.clone();
+        window.on_reindex(move || {
+            if let Some(launcher) = c.launcher.upgrade() {
+                launcher.invoke_reindex();
+            }
+        });
+        let c = ctl.clone();
+        window.on_clear_history(move || {
+            if let Ok(mut h) = HISTORY.lock() {
+                h.clear(history::now());
+                save_history(h.clone());
+            }
+            if let Some(launcher) = c.launcher.upgrade() {
+                launcher.invoke_refresh_recent();
+            }
+            if let Some(window) = c.window.upgrade() {
+                window.set_history_note("History cleared".into());
+            }
+        });
+        Ok(ctl)
+    }
+
+    /// Opens on `page`, or where it was, with a fresh draft of the saved settings.
+    fn open(&self, page: Option<i32>) {
+        let (Some(window), Some(launcher)) = (self.window.upgrade(), self.launcher.upgrade())
+        else {
+            return;
+        };
+        let saved = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let draft = kbach_search::settings::Settings::new(
+            &saved,
+            drives().into_iter().map(|(l, _)| l).collect(),
+        );
+        use kbach_core::config::ThemeChoice;
+        window.set_autostart(saved.start_with_windows);
+        window.set_gpu(!saved.force_cpu);
+        window.set_theme(match saved.theme {
+            ThemeChoice::Light => 0,
+            ThemeChoice::Dark => 1,
+            ThemeChoice::System => 2,
+        });
+        window.set_suggest_recent(saved.suggest_recent);
+        window.set_source_kbach(saved.recent_sources.kbach);
+        window.set_source_windows(saved.recent_sources.windows_recent);
+        window.set_source_downloads(saved.recent_sources.downloads);
+        window.set_source_desktop(saved.recent_sources.desktop);
+        window.set_explorer_bar(saved.explorer_bar);
+        window.set_dialog_bar(saved.dialog_bar);
+        window.set_device(launcher.get_device());
+        let status = launcher.get_status();
+        // The launcher's summon hint stands in until an index run reports.
+        window.set_status(if status.starts_with("Press Ctrl") {
+            "Not indexed yet".into()
+        } else {
+            status
+        });
+        window.set_history_note(Default::default());
+        if let Some(page) = page {
+            window.set_page(page);
+        }
+        *self.draft.borrow_mut() = Some(draft);
+        self.show_lists();
+        if let Err(e) = window.show() {
+            log(&format!("options: {e}"));
+        }
+    }
+
+    fn close(&self) {
+        *self.draft.borrow_mut() = None;
+        if let Some(window) = self.window.upgrade() {
+            let _ = window.hide();
+        }
+    }
+
+    fn edit(&self, f: impl FnOnce(&mut kbach_search::settings::Settings)) {
+        if let Some(draft) = self.draft.borrow_mut().as_mut() {
+            f(draft);
+        }
+    }
+
+    fn show_lists(&self) {
+        let (Some(window), Some(draft)) = (self.window.upgrade(), self.draft.borrow().clone())
+        else {
+            return;
+        };
+        let locations: Vec<LocationChoice> = (0..draft.choices.len())
+            .map(|i| LocationChoice {
+                label: location_label(&draft.choices[i]).into(),
+                checked: draft.is_on(i),
+                removable: draft.removable(i),
+            })
+            .collect();
+        let excluded: Vec<slint::SharedString> = draft
+            .excluded
+            .iter()
+            .map(|p| p.to_string_lossy().as_ref().into())
+            .collect();
+        window.set_locations(ModelRc::new(VecModel::from(locations)));
+        window.set_excluded(ModelRc::new(VecModel::from(excluded)));
+    }
+
+    /// Saves the draft: config, autostart, theme, and a reindex only when the locations or their
+    /// excluded folders changed.
+    fn save(&self) {
+        let (Some(window), Some(launcher)) = (self.window.upgrade(), self.launcher.upgrade())
+        else {
+            return;
+        };
+        let Some(mut draft) = self.draft.borrow().clone() else {
+            return;
+        };
+        use kbach_core::config::ThemeChoice;
+        let c = &mut draft.config;
+        c.start_with_windows = window.get_autostart();
+        c.force_cpu = !window.get_gpu();
+        c.theme = match window.get_theme() {
+            1 => ThemeChoice::Dark,
+            2 => ThemeChoice::System,
+            _ => ThemeChoice::Light,
+        };
+        c.suggest_recent = window.get_suggest_recent();
+        c.recent_sources.kbach = window.get_source_kbach();
+        c.recent_sources.windows_recent = window.get_source_windows();
+        c.recent_sources.downloads = window.get_source_downloads();
+        c.recent_sources.desktop = window.get_source_desktop();
+        c.explorer_bar = window.get_explorer_bar();
+        c.dialog_bar = window.get_dialog_bar();
+        let first_save = !Config::path().exists();
+        let new = draft.to_config();
+        let Ok(mut config) = self.config.lock() else {
+            return;
+        };
+        let old = config.clone();
+        let reindex = draft.needs_reindex(&old) || (first_save && !new.locations.is_empty());
+        if new.start_with_windows != old.start_with_windows || first_save {
+            #[cfg(windows)]
+            if let Err(e) = native::autostart(new.start_with_windows) {
+                log(&format!("autostart: {e:#}"));
+            }
+        }
+        *config = new.clone();
+        drop(config);
+        if let Err(e) = new.save(&Config::path()) {
+            log(&format!("save: {e:#}"));
+        }
+        *self.draft.borrow_mut() = Some(kbach_search::settings::Settings::new(
+            &new,
+            draft.choices.clone(),
+        ));
+        let dark = dark_theme(new.theme);
+        launcher.invoke_apply_theme(dark);
+        window.invoke_apply_theme(dark);
+        launcher.set_has_locations(!new.locations.is_empty());
+        if reindex {
+            start_index(new.clone(), launcher.as_weak());
+        } else if new.force_cpu != old.force_cpu {
+            launcher.invoke_search(launcher.get_query());
+        }
+        launcher.invoke_refresh_recent();
     }
 }
