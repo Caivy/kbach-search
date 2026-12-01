@@ -1,4 +1,5 @@
 //! Platform-independent launcher behavior.
+pub mod bar;
 pub mod history;
 pub mod preview;
 pub mod settings;
@@ -734,4 +735,17 @@ fn rows_start_below_their_group_header() {
     assert_eq!(m.headers(), vec!["Files", ""]);
     assert_eq!(m.row_top(0), HEADER_HEIGHT);
     assert_eq!(m.row_top(1), HEADER_HEIGHT + ROW_HEIGHT);
+}
+
+/// Compiles `ui/bar.slint` in the library's tests, so the bar's markup is checked without the
+/// launcher binary.
+#[cfg(test)]
+mod bar_markup {
+    slint::slint! {
+        export { Bar, BarRow } from "../ui/bar.slint";
+    }
+    #[test]
+    fn the_bar_markup_compiles() {
+        let _ = std::any::type_name::<Bar>();
+    }
 }

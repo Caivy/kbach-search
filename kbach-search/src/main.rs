@@ -6,6 +6,7 @@ use kbach_core::{
     search::{Opts, Rank},
 };
 use kbach_search::{
+    bar::{Pending, SearchRequest, Surface},
     history::{self, History, Kind, Origin},
     LauncherModel, Message, PreviewRequest, Row,
 };
@@ -15,6 +16,8 @@ use std::{
     time::Duration,
 };
 #[cfg(windows)]
+mod explorer;
+#[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -22,7 +25,10 @@ slint::slint! {
     export { Theme } from "../ui/theme.slint";
     export { Launcher, ResultRow, ActionItem, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
     export { Options, LocationChoice } from "../ui/options.slint";
+    export { Bar, BarRow } from "../ui/bar.slint";
 }
+mod barctl;
+use barctl::{with_bar, BarCtl};
 fn main() -> anyhow::Result<()> {
     // Setup runs this once so Windows Defender scans the new executable during install, not at first launch.
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -58,6 +64,9 @@ fn run() -> anyhow::Result<()> {
     if std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-femtovg");
     }
+    // COM on the UI thread: the Explorer bar reads File Explorer windows through IShellWindows.
+    #[cfg(windows)]
+    native::com_init();
     let ui = Launcher::new()?;
     let first_run = !Config::path().exists();
     let config = Arc::new(Mutex::new(Config::load(&Config::path())?));
@@ -78,6 +87,10 @@ fn run() -> anyhow::Result<()> {
             slint::CloseRequestResponse::KeepWindowShown
         });
     }
+    #[cfg(windows)]
+    explorer::on_events(|event| {
+        let _ = slint::invoke_from_event_loop(move || with_bar(|bar| bar.on_event(event, true)));
+    });
     #[cfg(windows)]
     let _instance = {
         let summon = ui.as_weak();
@@ -179,71 +192,116 @@ fn run() -> anyhow::Result<()> {
     }
     let model = Arc::new(Mutex::new(LauncherModel::default()));
     let preview = start_preview_worker(ui.as_weak(), model.clone());
-    let (tx, rx) = mpsc::channel::<String>();
+    let bar = Bar::new()?;
+    look.apply(&bar.global::<Theme>());
+    bar.invoke_apply_theme(ui.global::<Theme>().get_dark());
+    let bar_model = Arc::new(Mutex::new(LauncherModel::default()));
+    let (tx, rx) = mpsc::channel::<SearchRequest>();
     let weak = ui.as_weak();
+    let bar_weak = bar.as_weak();
+    let worker_bar_model = bar_model.clone();
     let worker_config = config.clone();
     let worker_model = model.clone();
     let worker_preview = preview.clone();
+    // One search worker for both windows: requests carry their surface, and each reply goes to that
+    // surface's own model. The bar's keyword searches are served while a launcher meaning search
+    // waits out its debounce.
     std::thread::spawn(move || {
+        let reply = |surface: Surface, query: &str, meaning: bool, rows: Vec<Row>| {
+            let query = query.to_owned();
+            match surface {
+                Surface::Launcher => {
+                    let wm = worker_model.clone();
+                    let preview = worker_preview.clone();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if let Ok(mut m) = wm.lock() {
+                            m.apply(if meaning {
+                                Message::MeaningResults { query, rows }
+                            } else {
+                                Message::KeywordResults { query, rows }
+                            });
+                            show_rows(&ui, &mut m, &preview);
+                        }
+                    });
+                }
+                Surface::Bar => {
+                    let bm = worker_bar_model.clone();
+                    let _ = bar_weak.upgrade_in_event_loop(move |_| {
+                        if let Ok(mut m) = bm.lock() {
+                            m.apply(Message::KeywordResults { query, rows });
+                        }
+                        with_bar(|bar| bar.show_search());
+                    });
+                }
+            }
+        };
         let mut search = LocationSearch::new(&model_path());
-        let mut pending = None;
-        while let Some(query) = pending.take().or_else(|| rx.recv().ok()) {
-            let query = rx.try_iter().last().unwrap_or(query);
-            if query.trim().is_empty() {
+        let mut pending = Pending::default();
+        loop {
+            if pending.is_empty() {
+                match rx.recv() {
+                    Ok(request) => pending.push(request),
+                    Err(_) => return,
+                }
+            }
+            while let Ok(request) = rx.try_recv() {
+                pending.push(request);
+            }
+            let Some(request) = pending.take_next() else {
+                continue;
+            };
+            if request.query.trim().is_empty() {
                 continue;
             }
             let Ok(c) = worker_config.lock().map(|c| c.clone()) else {
-                break;
+                return;
             };
-            for meaning in [false, true] {
-                if meaning {
-                    match rx.recv_timeout(Duration::from_millis(350)) {
-                        Ok(q) => {
-                            pending = Some(q);
+            let rows = find(&mut search, &c, &request.query, false);
+            reply(request.surface, &request.query, false, rows);
+            if !request.meaning {
+                continue;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(350);
+            let mut superseded = false;
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(left) {
+                    Ok(newer) => {
+                        pending.push(newer);
+                        if pending.has(request.surface) {
+                            superseded = true;
                             break;
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Err(_) => {}
+                        if let Some(other) = pending.take_next() {
+                            if !other.query.trim().is_empty() {
+                                let rows = find(&mut search, &c, &other.query, false);
+                                reply(other.surface, &other.query, false, rows);
+                            }
+                        }
                     }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
-                let mut seen_paths = HashSet::new();
-                let rows = search
-                    .search(
-                        &c.locations,
-                        c.force_cpu,
-                        &query,
-                        Opts {
-                            meaning,
-                            rank: Rank::Digup,
-                            top: 50,
-                            gate: 1.5,
-                        },
-                        |error| {
-                            log(&format!("search: {error:#}"));
-                            Ok(())
-                        },
-                    )
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|result| seen_paths.insert(result.path.clone()))
-                    .map(row_from_hit)
-                    .collect();
-                let wm = worker_model.clone();
-                let preview = worker_preview.clone();
-                let q = query.clone();
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    if let Ok(mut m) = wm.lock() {
-                        m.apply(if meaning {
-                            Message::MeaningResults { query: q, rows }
-                        } else {
-                            Message::KeywordResults { query: q, rows }
-                        });
-                        show_rows(&ui, &mut m, &preview);
-                    }
-                });
             }
+            if superseded {
+                continue;
+            }
+            let rows = find(&mut search, &c, &request.query, true);
+            reply(request.surface, &request.query, true, rows);
         }
     });
+    let demo_folder = std::env::var("KBACH_DEMO_FOLDER").unwrap_or_else(|_| "../demo/corpus".into());
+    BarCtl::register(
+        &bar,
+        bar_model.clone(),
+        config.clone(),
+        tx.clone(),
+        options.clone(),
+        demo.then(|| demo_folder.clone()),
+    );
     let sm = model.clone();
     let sw = ui.as_weak();
     let select_preview = preview.clone();
@@ -294,7 +352,11 @@ fn run() -> anyhow::Result<()> {
                 }
             }
         }
-        let _ = tx.send(q.to_string());
+        let _ = tx.send(SearchRequest {
+            surface: Surface::Launcher,
+            query: q.to_string(),
+            meaning: true,
+        });
     });
     let am = model.clone();
     let aw = ui.as_weak();
@@ -436,7 +498,7 @@ fn run() -> anyhow::Result<()> {
     ui.invoke_refresh_recent();
     if std::env::args().any(|a| a == "--demo-screenshot") {
         // PROTOTYPE: KBACH_DEMO_FOLDER / KBACH_DEMO_QUERY stress the layouts with longer passages.
-        let folder = std::env::var("KBACH_DEMO_FOLDER").unwrap_or_else(|_| "../demo/corpus".into());
+        let folder = demo_folder.clone();
         demo_history(std::path::Path::new(&folder));
         let location = kbach_core::location::SearchLocation::folder(std::path::Path::new(&folder))?;
         let mut emb = embed::Embedder::load_with_cpu(&model_path(), true)?;
@@ -463,6 +525,7 @@ fn run() -> anyhow::Result<()> {
         )?;
         ui.set_query(query.into());
         ui.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
+        bar.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         if std::env::var_os("KBACH_EMPTY").is_some() {
             ui.set_query("".into());
             ui.invoke_refresh_recent();
@@ -483,6 +546,35 @@ fn run() -> anyhow::Result<()> {
             ui.invoke_open_actions();
         }
     }
+    // KBACH_BAR=quick|history|<query> captures the Explorer bar instead of the launcher.
+    let bar_demo = demo.then(|| std::env::var("KBACH_BAR").ok()).flatten();
+    if let Some(which) = &bar_demo {
+        let hits = if matches!(which.as_str(), "quick" | "history") {
+            vec![]
+        } else {
+            let location =
+                kbach_core::location::SearchLocation::folder(std::path::Path::new(&demo_folder))?;
+            let mut seen = HashSet::new();
+            kbach_core::locations::search_with_cpu(
+                &[location],
+                &model_path(),
+                which,
+                Opts {
+                    meaning: false,
+                    rank: Rank::Digup,
+                    top: 50,
+                    gate: 1.5,
+                },
+                true,
+            )?
+            .into_iter()
+            .filter(|hit| seen.insert(hit.path.clone()))
+            .map(row_from_hit)
+            .collect()
+        };
+        bar.show()?;
+        with_bar(|b| b.demo(which, hits));
+    }
     // KBACH_OPTIONS=<page> captures the Options window on that page instead of the launcher.
     let options_page = demo
         .then(|| std::env::var("KBACH_OPTIONS").ok()?.parse::<i32>().ok())
@@ -494,13 +586,16 @@ fn run() -> anyhow::Result<()> {
     if std::env::args().any(|a| a == "--demo-screenshot") {
         let weak = ui.as_weak();
         let options_window = options.window.clone();
+        let bar_weak = bar.as_weak();
+        let bar_shot = bar_demo.is_some();
         screenshot_timer.start(
             slint::TimerMode::SingleShot,
             Duration::from_secs(2),
             move || {
                 if let Some(ui) = weak.upgrade() {
-                    let snapshot = match (options_page, options_window.upgrade()) {
-                        (Some(_), Some(options)) => options.window().take_snapshot(),
+                    let snapshot = match (options_page, options_window.upgrade(), bar_weak.upgrade()) {
+                        (Some(_), Some(options), _) => options.window().take_snapshot(),
+                        (None, _, Some(bar)) if bar_shot => bar.window().take_snapshot(),
                         _ => ui.window().take_snapshot(),
                     };
                     match snapshot {
@@ -525,7 +620,21 @@ fn run() -> anyhow::Result<()> {
             },
         );
     }
-    if !std::env::args().any(|a| a == "--background") && options_page.is_none() {
+    // Slint has to believe the bar is shown; from then on Windows shows and hides it natively as
+    // it docks under File Explorer and Open/Save dialogs.
+    #[cfg(windows)]
+    {
+        bar.show()?;
+        slint::invoke_from_event_loop(|| {
+            if let Some(window) = explorer::bar_window() {
+                explorer::hide(window);
+            }
+        })?;
+    }
+    if !std::env::args().any(|a| a == "--background")
+        && options_page.is_none()
+        && bar_demo.is_none()
+    {
         ui.show()?;
         // winit creates the native window once the event loop starts; position it after that.
         #[cfg(windows)]
@@ -536,6 +645,33 @@ fn run() -> anyhow::Result<()> {
     }
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+/// One search for the worker: file names (and, with `meaning`, similar meaning) across the saved
+/// locations, one row per file.
+fn find(search: &mut LocationSearch, c: &Config, query: &str, meaning: bool) -> Vec<Row> {
+    let mut seen_paths = HashSet::new();
+    search
+        .search(
+            &c.locations,
+            c.force_cpu,
+            query,
+            Opts {
+                meaning,
+                rank: Rank::Digup,
+                top: 50,
+                gate: 1.5,
+            },
+            |error| {
+                log(&format!("search: {error:#}"));
+                Ok(())
+            },
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|result| seen_paths.insert(result.path.clone()))
+        .map(row_from_hit)
+        .collect()
 }
 
 fn open_file(path: &str) {
@@ -1690,6 +1826,7 @@ impl OptionsCtl {
         let dark = dark_theme(new.theme);
         launcher.invoke_apply_theme(dark);
         window.invoke_apply_theme(dark);
+        with_bar(|b| b.apply_theme(dark));
         launcher.set_has_locations(!new.locations.is_empty());
         if reindex {
             start_index(new.clone(), launcher.as_weak());

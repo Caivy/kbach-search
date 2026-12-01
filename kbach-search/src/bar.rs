@@ -1,0 +1,206 @@
+//! Platform-independent logic for the Explorer bar: list geometry, search request routing
+//! between the launcher and the bar, and Explorer folder URLs.
+
+/// The box row's height, including its 1 px border top and bottom (logical px).
+pub const BOX_HEIGHT: f32 = 38.0;
+pub const ROW_HEIGHT: f32 = 32.0;
+pub const HEADER_HEIGHT: f32 = 24.0;
+/// Up to 8 result rows.
+pub const MAX_ROWS: usize = 8;
+
+/// Which window a search answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Surface {
+    Launcher,
+    Bar,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchRequest {
+    pub surface: Surface,
+    pub query: String,
+    /// The bar asks for keyword (file name) results only.
+    pub meaning: bool,
+}
+
+/// Returns the dropdown height in logical pixels.
+pub fn list_height(rows: usize, headers: usize, hint: bool) -> f32 {
+    if rows > 0 {
+        1.0 + 8.0 + rows as f32 * ROW_HEIGHT + headers as f32 * HEADER_HEIGHT
+    } else if hint {
+        1.0 + 8.0 + ROW_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+/// Returns the full bar window height in logical pixels.
+pub fn window_height(rows: usize, headers: usize, hint: bool, open: bool) -> f32 {
+    if open {
+        BOX_HEIGHT + list_height(rows, headers, hint)
+    } else {
+        BOX_HEIGHT
+    }
+}
+
+/// Holds the latest pending search for each surface.
+#[derive(Default, Debug)]
+pub struct Pending {
+    bar: Option<SearchRequest>,
+    launcher: Option<SearchRequest>,
+}
+
+impl Pending {
+    /// Replaces the pending search for the request's surface.
+    pub fn push(&mut self, request: SearchRequest) {
+        match request.surface {
+            Surface::Bar => self.bar = Some(request),
+            Surface::Launcher => self.launcher = Some(request),
+        }
+    }
+
+    /// Takes the next pending search, prioritizing the bar.
+    pub fn take_next(&mut self) -> Option<SearchRequest> {
+        self.bar.take().or_else(|| self.launcher.take())
+    }
+
+    /// Checks whether the surface has a pending search.
+    pub fn has(&self, surface: Surface) -> bool {
+        match surface {
+            Surface::Bar => self.bar.is_some(),
+            Surface::Launcher => self.launcher.is_some(),
+        }
+    }
+
+    /// Checks whether both surfaces have no pending search.
+    pub fn is_empty(&self) -> bool {
+        self.bar.is_none() && self.launcher.is_none()
+    }
+}
+
+/// Converts an Explorer file URL to a Windows path.
+pub fn file_url_to_path(url: &str) -> Option<String> {
+    let (scheme, path) = url.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+
+    let path = path.strip_prefix("///").unwrap_or(path);
+    if path.is_empty() {
+        return None;
+    }
+
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            byte
+        };
+        decoded.push(byte);
+    }
+
+    let path = String::from_utf8(decoded).ok()?;
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &path[1..],
+        _ => &path,
+    };
+    Some(path.replace('/', "\\"))
+}
+
+/// Formats the folder label for the quick switch list.
+pub fn quick_switch_name(location_name: &str) -> String {
+    format!("{location_name} (File Explorer)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_height_accounts_for_rows_headers_and_hint() {
+        assert_eq!(list_height(2, 1, false), 97.0);
+        assert_eq!(list_height(2, 1, true), 97.0);
+        assert_eq!(list_height(0, 1, true), 41.0);
+        assert_eq!(list_height(0, 1, false), 0.0);
+    }
+
+    #[test]
+    fn window_height_includes_the_list_only_when_open() {
+        assert_eq!(window_height(1, 1, false, true), 103.0);
+        assert_eq!(window_height(1, 1, false, false), BOX_HEIGHT);
+        assert_eq!(window_height(0, 0, false, true), BOX_HEIGHT);
+        assert_eq!(window_height(0, 0, true, true), 79.0);
+    }
+
+    #[test]
+    fn pending_replaces_old_requests_and_takes_the_bar_first() {
+        let launcher = SearchRequest {
+            surface: Surface::Launcher,
+            query: "launcher".into(),
+            meaning: true,
+        };
+        let old_bar = SearchRequest {
+            surface: Surface::Bar,
+            query: "old".into(),
+            meaning: false,
+        };
+        let new_bar = SearchRequest {
+            query: "new".into(),
+            ..old_bar.clone()
+        };
+
+        let mut pending = Pending::default();
+        assert!(pending.is_empty());
+        pending.push(launcher.clone());
+        assert!(!pending.has(Surface::Bar));
+        pending.push(old_bar);
+        pending.push(new_bar.clone());
+        assert!(pending.has(Surface::Bar));
+        assert!(pending.has(Surface::Launcher));
+        assert!(!pending.is_empty());
+
+        assert_eq!(pending.take_next(), Some(new_bar));
+        assert!(!pending.has(Surface::Bar));
+        assert_eq!(pending.take_next(), Some(launcher));
+        assert!(!pending.has(Surface::Launcher));
+        assert_eq!(pending.take_next(), None);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn file_urls_convert_to_windows_paths() {
+        for (url, path) in [
+            (
+                "file:///C:/Users/A%20B/Downloads",
+                r"C:\Users\A B\Downloads",
+            ),
+            ("file://server/share/x", r"\\server\share\x"),
+            ("FILE:///C:/", "C:\\"),
+            ("file:///C:/%E1%9E%80", r"C:\ក"),
+        ] {
+            assert_eq!(file_url_to_path(url).as_deref(), Some(path), "{url}");
+        }
+    }
+
+    #[test]
+    fn empty_non_file_and_invalid_utf8_urls_are_rejected() {
+        for url in [
+            "",
+            "file:",
+            "file:///",
+            "https://example.com",
+            "file:///C:/%FF",
+        ] {
+            assert_eq!(file_url_to_path(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn quick_switch_name_identifies_file_explorer() {
+        assert_eq!(quick_switch_name("Downloads"), "Downloads (File Explorer)");
+    }
+}

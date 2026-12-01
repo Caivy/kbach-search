@@ -81,6 +81,8 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
         match hook {
             Ok(hook) => {
                 super::log("summon: keyboard hook installed");
+                // The Explorer bar's WinEvent hooks share this thread's message loop.
+                super::explorer::install_hooks();
                 let _ = ready.send(Ok(()));
                 let mut msg = MSG::default();
                 loop {

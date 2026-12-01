@@ -1,0 +1,153 @@
+# Listary-style redesign: verification
+
+Evidence for the five commits on `feat/listary-redesign`. The spec is [docs/plan/listary-style-redesign.md](../../plan/listary-style-redesign.md); the reference screenshots are in `docs/plan/listary-ref/`.
+
+All screenshots were captured on Linux with the demo corpus (`demo/corpus`) and a made-up demo history. Segoe Fluent Icons and Segoe MDL2 Assets do not exist on this host, so glyphs (search, footer buttons, Options nav icons) show as placeholder shapes. Windows renders the real glyphs.
+
+## Commit 1: `2e65847` one Theme global for every colour, light by default
+
+Moves the Slint markup into `kbach-search/ui/{theme,widgets,launcher}.slint`, imported by the `slint!` macro. Every colour comes from a `Theme` global instead of the launcher's own `surface/rule/ink` properties. `Config.theme` (light, dark, system) is added; config files written before it load as light. Fonts resolve to Segoe UI Variable Text, Segoe UI or Inter, with Segoe Fluent Icons or MDL2 Assets for glyphs. Match highlights use the new accent.
+
+These two captures still show the layout from before commit 2 (footer reads "Settings", preview header has a Copy path button).
+
+![Light theme, query ការ with three results and the preview pane](1-theme-light.png)
+`1-theme-light.png`: light theme (the default). Three results with the match spans in the accent blue, the selected row tinted, a chrome-coloured footer.
+
+![Dark theme, same query](1-theme-dark.png)
+`1-theme-dark.png`: the same screen with the dark tokens applied (`KBACH_DARK`).
+
+## Commit 2: `0ff3155` Listary layout with grouped rows, footer and an Actions list
+
+Search box with placeholder and search glyph, 30 px group headers, 52 px inset rows with a 32 px icon, 15 px name (16 px for Khmer), a meta line (what found the file, when it changed, middle-elided folder) and `Ctrl+1..9`. The footer holds a menu (Add folder, Reindex, Quit), the index status, Options and Actions. Right arrow at the end of the query, or the Actions button, slides in the selected row's actions over 120 ms; Left or Esc goes back. The window is 640 px wide for the recent list or no results and 1100 px with the preview, keeping its top edge and recentring horizontally.
+
+![Launcher with a query and results](2-launcher-results.png)
+`2-launcher-results.png`: query ការ. A "Files" group header, three rows with meta lines such as "File name, 28 Nov 2026 - /home/na.../demo/corpus", `Ctrl+1..3` on the right, the preview pane at 1100 px, and the footer with Options and Actions.
+
+![Launcher with an empty query and no recent files](2-launcher-empty.png)
+`2-launcher-empty.png`: empty query, empty history (`KBACH_EMPTY`). 640 px wide, "Recent files" header and the line "Files you open from kbach-search show up here."
+
+![Actions list for the selected file](2-launcher-actions.png)
+`2-launcher-actions.png`: the Actions list (`KBACH_ACTIONS`) for the first result: Open (Enter), Show in folder (Ctrl+Enter), Copy path (Ctrl+C), Copy name. "Remove from recent" does not exist yet; commit 3 adds it.
+
+## Commit 3: `60cee36` remember recent files and folders and rank them first
+
+New `history` module: visits upserted by path with a count and last time, frecency `(1 + ln count) * 0.5^(age_hours / 72)`, and a case-insensitive fuzzy subsequence score (0.5 is the match bar). kbach's opens and Show in folder are saved to `history.json` (newest 500). Windows Recent shortcuts, Downloads and Desktop are read on summon on a background thread and merged live. `LauncherModel` takes `Message::Recent` on each keystroke, so a search hit for a recent path takes the recent score and recent rows sort first. Folders get Explorer's folder icon and open in Explorer. Config gains `suggest_recent` and `recent_sources`.
+
+![Empty query listing recent files, newest first](3-recent-files.png)
+`3-recent-files.png`: empty query with the demo history. "Recent files" header, rows with meta lines "Opened 17h ago", "Opened in kbach 19h ago", "Downloaded 20h ago", a folder row (`corpus`) with the folder icon, and `Ctrl+1..7`.
+
+![Query with a Recent group above a Files group](3-recent-first.png)
+`3-recent-first.png`: query ការ. Two history matches under "Recent" ("Downloaded 20h ago", "On the Desktop, 3d ago") rank above the plain search hit under "Files".
+
+## Commit 4: `09a8ea9` separate Options window editing a draft of the settings
+
+A second Slint window, Options (1080x630, native frame): a 220 px chrome sidebar with glyph and label nav items, Listary-style cards with switches, and an OK, Cancel, Apply footer. Pages: General, Appearance, File search, Launcher, Explorer bar, About. The window edits a draft `Settings` value; Apply and OK save config, autostart and theme, and reindex only when locations or excluded folders changed; Cancel and closing drop it. The launcher's inline settings panel is removed; the footer's Options button and the tray's Settings item open the window, and first run opens it on File search. Config gains `explorer_bar` and `dialog_bar`.
+
+![Options, General page](4-options-general.png)
+`4-options-general.png` (`KBACH_OPTIONS=0`): Start with Windows (off), Use the GPU for meaning search (on), Reindex now with the index status "Not indexed yet".
+
+![Options, Appearance page](4-options-appearance.png)
+`4-options-appearance.png` (`KBACH_OPTIONS=1`): Theme radio group with Light selected, Dark, Follow Windows.
+
+![Options, File search page](4-options-file-search.png)
+`4-options-file-search.png` (`KBACH_OPTIONS=2`): search locations with a toggle, Add folder, and the list of excluded folders each with Remove.
+
+![Options, Launcher page](4-options-launcher.png)
+`4-options-launcher.png` (`KBACH_OPTIONS=3`): "Show recent files before I type", the four "Where recent files come from" switches, and Clear history.
+
+![Options, Explorer bar page](4-options-explorer-bar.png)
+`4-options-explorer-bar.png` (`KBACH_OPTIONS=4`): "Show under File Explorer" and "Show under Open and Save dialogs", with a one-line description of the bar. The About page has no screenshot.
+
+## Commit 5: Explorer bar
+
+A third Slint window, `Bar` (480 px, no frame), docks under File Explorer windows and Open/Save dialogs, each behind its Options toggle. `explorer.rs` runs out-of-context WinEvent hooks (foreground, location change) on the summon hook thread, classifies the target (`CabinetWClass`, or `#32770` with a file name box), and places the bar owned by the target, centred under its bottom edge or inside it. Empty box: Quick switch rows for the other folders open in Explorer (`IShellWindows`), the first on Ctrl+G. Typing: history matches at once, then keyword-only file name results from the shared search worker, which now takes `SearchRequest { surface, query, meaning }` and replies to that surface's own model. Picking navigates Explorer through `IWebBrowser2::Navigate2`, or writes the path into a dialog's file name box and presses OK, and records the pick as "Picked in the Explorer bar". Esc hands focus back to the target.
+
+![Bar with an empty box: one Quick switch row](5-bar-quick.png)
+`5-bar-quick.png` (`KBACH_BAR=quick`): the placeholder "Jump to a folder or file", the history and Options buttons, and one Quick switch row "corpus (File Explorer)" with Ctrl+G. Off Windows the demo corpus stands in for the open Explorer folder.
+
+![Bar history list](5-bar-history.png)
+`5-bar-history.png` (`KBACH_BAR=history`): the history button's list, a "Folder" section then a "File" section, each row with its parent folder on the right.
+
+![Bar history list, dark](5-bar-history-dark.png)
+`5-bar-history-dark.png`: the same with `KBACH_DARK`.
+
+![Bar results for a query](5-bar-search.png)
+`5-bar-search.png` (`KBACH_BAR=ការ`): two history matches under "Recent" above a file name hit under "Files", with the match spans in the accent colour.
+
+## Spec deviations
+
+Commits 1 to 4:
+
+- No `build.rs`/`slint-build`. The separate `.slint` files are imported by the `slint!` macro (`export { X } from "../ui/x.slint"`), which tracks the imported files. This avoids building `i-slint-compiler` a second time.
+- `Config` fields landed in the commit that uses them: `theme` in commit 1, `suggest_recent` and `recent_sources` in commit 3, `explorer_bar` and `dialog_bar` in commit 4. `RecentSources` is `{ kbach, windows_recent, downloads, desktop }`; the `kbach` toggle covers both the `Kbach` and `ExplorerBar` origins.
+- `History` has two fields beyond `visits`: `hidden: Vec<(PathBuf, i64)>` (Remove from recent hides live entries up to that time) and `cleared: i64`, plus a non-serialised `live` list for Windows Recent, Downloads and Desktop. Extra API: `suggest()`, `merge_live()`, `remove()`, `clear()`, `find()`, `visits()`.
+- `LauncherModel` keeps `hits` and `recent` separately and rebuilds `rows`; history-only rows have `source == "Recent"`. Row ids are display paths without the `\\?\` prefix, so a hit and a visit of the same file merge.
+- The Actions list opens on Right arrow only when the caret is at the end of the query, so Right still moves the caret while editing. "Remove from recent" shows only for recent rows.
+- The preview header lost its Copy path button (it is in Actions and on Ctrl+C) to fit the 1100 px layout.
+- The footer status shows "{n} files ready" from the scan count; the GPU device label moved to Options > General.
+
+Commit 5:
+
+- The history button's "Folder"/"File" list shows in the bar's own list, not a popup: a `PopupWindow` would be clipped to the 38 px window. It holds up to 4 folders and fills to 8 rows with files.
+- Quick switch rows have no group header and no folder detail, as in Listary (`dialog-bar.png`).
+- The search worker serves a bar keyword search while a launcher meaning search waits out its 350 ms debounce; the bar's request goes first when both are pending.
+- On Windows the bar is shown once at startup and hidden natively, so Slint keeps it alive; from then on `ShowWindow`/`SetWindowPos` show and hide it.
+- No Windows run of the bar was possible from this Linux host: hooks, placement, `IShellWindows`, `Navigate2` and the dialog pick are build-checked against windows 0.61.3 only. The Linux captures cover the bar's markup and list logic.
+
+## Reproduce the screenshots
+
+Build the debug binary, then run from `kbach-search/`:
+
+```sh
+cd kbach-search
+KBACH_SCREENSHOT=../docs/verification/listary/2-launcher-results.png \
+  ../target/debug/kbach-search --demo-screenshot
+```
+
+`--demo-screenshot` uses a made-up history over `demo/corpus` and never writes the real `history.json`. The default query is ការ (override with `KBACH_DEMO_QUERY`, and the corpus folder with `KBACH_DEMO_FOLDER`). Environment variables:
+
+| Variable | Effect |
+|---|---|
+| `KBACH_SCREENSHOT=<png>` | Where to write the capture. |
+| `KBACH_EMPTY` | Empty query and empty history (the 640 px layout). |
+| `KBACH_DARK` | Apply the dark theme. |
+| `KBACH_ACTIONS` | Open the Actions list for the selected row. |
+| `KBACH_OPTIONS=<page>` | Capture the Options window on that page: 0 General, 1 Appearance, 2 File search, 3 Launcher, 4 Explorer bar, 5 About. |
+| `KBACH_BAR=quick\|history\|<query>` | Capture the Explorer bar: quick-switch list, history list, or the results for `<query>`. |
+
+Set `SLINT_BACKEND=winit-software` for the Options and bar captures. With the default femtovg renderer, `take_snapshot` fails for those windows on this host.
+
+## Test and build output
+
+`cargo test -p kbach-search`:
+
+```
+warning: `kbach-search` (lib test) generated 1 warning
+warning: `kbach-search` (bin "kbach-search" test) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 2.48s
+     Running unittests src/lib.rs (target/debug/build/kbach-search/e2ce21d575bffb55/out/kbach_search-e2ce21d575bffb55)
+test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+     Running unittests src/main.rs (target/debug/build/kbach-search/120509f2c351dfa7/out/kbach_search-120509f2c351dfa7)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+`cargo test -p kbach-core`:
+
+```
+     Running unittests src/lib.rs (target/debug/build/kbach-core/c06f6504ccff4fc3/out/kbach_core-c06f6504ccff4fc3)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/locations.rs (target/debug/build/kbach-core/c6c86ca144075432/out/locations-c6c86ca144075432)
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+     Running tests/ref_vectors.rs (target/debug/build/kbach-core/a38a11ad468d2798/out/ref_vectors-a38a11ad468d2798)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.52s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+`cargo xwin build --locked --release -p kbach-search --target x86_64-pc-windows-msvc` (the one warning is the `slint!` edition notice, also on `main`):
+
+```
+
+warning: `kbach-search` (bin "kbach-search") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 29.71s
+```
