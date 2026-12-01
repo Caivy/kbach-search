@@ -4,6 +4,17 @@ Goal: kbach-search looks and feels like Listary, light theme first. Settings mov
 
 Reference screenshots (Listary 6): `docs/plan/listary-ref/*.png`.
 
+## Design rules
+
+The brief fixes the look (Listary), so the work is fidelity plus a few deliberate choices. A mockup of these rules: `docs/plan/listary-ref/mockup.png`.
+
+- Type: Latin text in "Segoe UI Variable Text" (falling back to "Segoe UI", then the bundled Inter off Windows). The launcher bar docks beside Explorer and Windows dialogs, so it has to read as the same UI. Khmer stays in the bundled Noto Sans Khmer; an installed MiSans still overrides both. Scale: 22 search, 15 row name, 13 section header and footer, 12 meta, 22/600 Options page title, 14 Options nav and card rows.
+- Khmer needs vertical room: a Khmer name is set at 16 px in the same 52 px row, and no text box clips descenders or coeng subscripts (test with `ផែនការលក់ឆ្នាំ ២០២៦.xlsx`).
+- Icons: glyphs from the system "Segoe Fluent Icons" font, falling back to "Segoe MDL2 Assets", not drawn paths or emoji. Menu E700, Options E713, search E721, history E81C, favourite E734, tools E90F, General E713, Appearance E790, File search E721, Launcher E7C8, Explorer bar E8B7, About E946. 16 px, `sub` colour, `accent` on the selected nav item.
+- Quiet chrome, one loud thing: everything is neutral except the accent on match spans and the selected row. The preview pane is the part that is kbach's own; it keeps its paper-on-rail look.
+- Copy, sentence case, plain verbs. Meta origins read as what happened: "Opened 17h ago", "Opened in kbach 2d ago", "Downloaded 20h ago", "On the Desktop, 3d ago", "Picked in the Explorer bar 1h ago". Footer status: "48,210 files ready" / "Indexing 1,204 of 9,880 files", never joined with middle dots. Options labels: "Show recent files before I type", "Where recent files come from", "Files I opened from kbach-search". Bar placeholder "Jump to a folder or file"; its quick-switch row names the real Explorer folder ("Downloads (File Explorer)"), and with no Explorer window open it says "Open a folder in File Explorer to jump to it here".
+- Motion: none, except the Actions list replacing the results, which slides in from the right over 120 ms.
+
 ## 1. Theme
 
 One Slint `global Theme` holds every colour. Light is the default; the Options window offers Light, Dark, or Follow Windows. Replace the `surface/rule/ink/...` properties on `Launcher` with `Theme.*`.
@@ -29,10 +40,10 @@ Keep the existing match-source colours (text, meaning) and preview colours, move
 
 Listary's layout: search box, a section header, rows, a footer.
 
-- Search box: 60 px, placeholder "Search files, folders and contents" 22 px faint, a magnifier drawn on the right. Divider below.
+- Search box: 60 px, placeholder "Search files, folders and contents" 22 px faint, a search glyph on the right. Divider below.
 - Section header, 30 px, 13 px semibold: "Recent files" when the query is empty, otherwise one header per group: "Recent" (history matches) and "Files".
 - Row, 52 px, inset 6 px with 6 px corner radius: 32 px icon (the Explorer icon for the extension, or the folder icon for folders), name 15 px ink with match spans in accent, meta line 12 px sub. Right side: `Ctrl+N` for the first 9 rows, 13 px faint. Selected row `selected`, hovered row `hover`.
-- Meta line: `{origin}, {age} ago - {folder}` for history rows (origins: "Opened in kbach", "Recent", "Downloads", "Desktop", "Explorer bar"), `{match source}, {modified date} - {folder}` for search rows. The folder elides in the middle like Listary (`D:\Samn...ject\Catalog`).
+- Meta line: `{origin}, {age} ago - {folder}` for history rows (wording in Design rules), `{match source}, {modified date} - {folder}` for search rows. The folder elides in the middle like Listary (`D:\Samn...ject\Catalog`).
 - Footer, 44 px, `chrome`: a menu button on the left (Add folder, Reindex, Quit), the index status as small faint text, then "Options ⚙" (opens the Options window) and "Actions →" on the right.
 - Actions: Right arrow or the Actions button swaps the list for the selected item's actions (Open, Show in folder, Copy path, Copy name, Remove from recent). Left arrow or Esc goes back.
 - Width: the window is 640 px wide while it shows the recent list or no results, and widens to 1100 px with the existing preview pane on the right while a query has results. Keep the top edge fixed and recentre horizontally. Height stays 520 px.
