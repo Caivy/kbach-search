@@ -6,7 +6,7 @@ Kbach Search indexes TXT, Markdown, DOCX, XLSX, PPTX, and PDF. Scanned PDFs requ
 
 ## Run on Windows
 
-Extract the full portable ZIP, run `kbach-search.exe`, then choose your search locations in Settings and select **Start indexing**. Keep the model and runtime files beside the executable in the extracted folder.
+Run `kbach-search-windows-x64-setup.exe` for a per-user install (administrator rights only if the Visual C++ runtime is missing; see [Windows installer](docs/windows-installer.md)), or extract the full portable ZIP and run `kbach-search.exe`, then choose your search locations in Settings and select **Start indexing**. Keep the model and runtime files beside the executable in the extracted folder.
 
 See the [Windows run checklist](docs/windows-run-checklist.md) for launcher shortcuts and manual verification.
 
@@ -39,7 +39,7 @@ On Linux, install `cargo-xwin`, `curl`, `unzip`, and `zip`, and install the defa
 ./scripts/package-windows.sh
 ```
 
-The script creates `dist/kbach-search-windows-x64.zip` with the launcher, Granite model, ONNX Runtime with DirectML support, PDFium, and fonts.
+The script creates `dist/kbach-search-windows-x64.zip` with the launcher, Granite model, ONNX Runtime with DirectML support, PDFium, and fonts. The same staged folder, `dist/kbach-search-windows-x64/`, feeds the offline setup installer. With NSIS (`makensis`) installed the script also writes `dist/kbach-search-windows-x64-setup.exe`; build only the installer from an existing staging folder with `./scripts/package-windows-installer.sh`. See [Windows installer](docs/windows-installer.md) for install, uninstall, and signing notes.
 
 ## Repository layout
 

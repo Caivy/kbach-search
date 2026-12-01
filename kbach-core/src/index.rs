@@ -571,7 +571,6 @@ impl Index {
         let force = self.meta("extract_version").as_deref() != Some(EXTRACT_VERSION);
         stats.directories_read = report.directories_read;
         stats.directories_reused = report.directories_reused;
-        let mut tx = begin_immediate(&self.conn)?;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(
                 std::thread::available_parallelism()
@@ -655,6 +654,7 @@ impl Index {
                         }
                     })
                 });
+                let mut prepared_batch = Vec::with_capacity(paths.len());
                 for (path, prepared) in receive {
                     crate::scan::check_cancel(cancel)?;
                     let rel = path
@@ -663,6 +663,12 @@ impl Index {
                         .replace('\\', "/");
                     seen.push(rel.clone());
                     progress(&format!("  reading {rel}"));
+                    prepared_batch.push((path, rel, prepared));
+                }
+                crate::scan::check_cancel(cancel)?;
+                let tx = begin_immediate(&self.conn)?;
+                for (path, rel, prepared) in prepared_batch {
+                    crate::scan::check_cancel(cancel)?;
                     let PreparedFile {
                         size,
                         mtime,
@@ -766,15 +772,15 @@ impl Index {
                         stats.passages_added += 1;
                     }
                 }
+                crate::scan::check_cancel(cancel)?;
+                tx.commit()?;
                 Ok(())
             })?;
-            crate::scan::check_cancel(cancel)?;
-            tx.commit()?;
             batch_ready(self)?;
-            tx = begin_immediate(&self.conn)?;
         }
         crate::scan::check_cancel(cancel)?;
         let seen_set: std::collections::HashSet<&String> = seen.iter().collect();
+        let tx = begin_immediate(&self.conn)?;
         for (rel, (id, ..)) in &known {
             crate::scan::check_cancel(cancel)?;
             if !seen_set.contains(rel) {
@@ -976,6 +982,42 @@ mod tests {
             span_loc("paragraph 2", "table 1 row 3"),
             "paragraph 2 – table 1 row 3"
         );
+    }
+
+    #[test]
+    fn embeddings_can_commit_during_file_extraction() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join(".index.sqlite");
+        std::fs::write(
+            dir.path().join("existing.txt"),
+            "This document describes local market trends.",
+        )?;
+        let mut index = Index::open(dir.path(), Some(&db))?;
+        index.scan(|_| {})?;
+
+        let writer = Index::open(dir.path(), Some(&db))?;
+        writer.conn.busy_timeout(std::time::Duration::ZERO)?;
+        writer
+            .conn
+            .execute("INSERT INTO meta VALUES('fingerprint', 'test-model')", [])?;
+        let pending = writer.pending_passages(false, Some(1))?;
+        let passage = pending.first().expect("one pending passage");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        std::fs::write(dir.path().join("new.txt"), "Another searchable document.")?;
+
+        let mut stored = None;
+        index.scan(|progress| {
+            if progress == "  reading new.txt" {
+                stored = Some(writer.commit_vectors(
+                    std::iter::once((passage, &[0.5; 4][..])),
+                    "test-model",
+                    &cancel,
+                ));
+            }
+        })?;
+
+        assert_eq!(stored.expect("new file reported during extraction")?, 1);
+        Ok(())
     }
 
     #[test]

@@ -31,15 +31,27 @@ if [[ ! -f "$pdfium_cache/win/bin/pdfium.dll" ]]; then
 fi
 cp "$pdfium_cache/win/bin/pdfium.dll" "$stage/"
 cp "$pdfium_cache/win/LICENSE" "$stage/PDFium-LICENSE.txt"
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' kbach-search/Cargo.toml | head -n1)
+printf '%s\n' "$version" > "$stage/VERSION.txt"
 cat > "$stage/README.txt" <<'TEXT'
 kbach-search preview
-Unzip the complete folder and run kbach-search.exe. Choose search locations in Settings and Start indexing.
+Unzip the complete folder and run kbach-search.exe. Needs the Microsoft Visual C++ Redistributable (x64), which the setup installer bundles. Choose search locations in Settings and Start indexing.
 Press Ctrl twice to summon. The tray menu provides Open, Settings, Reindex, Quit.
 Renderer override: set SLINT_BACKEND=winit-software if the default GPU renderer cannot start.
 Logs: %LOCALAPPDATA%\kbach-search\logs\launcher.log
 This preview is incomplete; see docs/verification/phase-c.md in the source repository.
 TEXT
 (cd "$stage" && zip -qr "$work/kbach-search-windows-x64.zip" .)
+rm -rf "$repo/dist/kbach-search-windows-x64"
 mkdir -p "$repo/dist/kbach-search-windows-x64"
 cp -a "$stage/." "$repo/dist/kbach-search-windows-x64/"
 mv -f "$work/kbach-search-windows-x64.zip" "$repo/dist/"
+case "${KBACH_INSTALLER:-auto}" in
+    0) ;;
+    1) "$repo/scripts/package-windows-installer.sh" ;;
+    *) if command -v "${MAKENSIS:-makensis}" >/dev/null; then
+           "$repo/scripts/package-windows-installer.sh"
+       else
+           echo "makensis not found; skipped the installer (portable ZIP is ready)" >&2
+       fi ;;
+esac
