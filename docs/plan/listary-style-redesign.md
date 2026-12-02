@@ -110,7 +110,7 @@ Typing a letter while browsing a folder in File Explorer opens a 440 px panel in
   1. Entries of the Explorer window's folder (`IShellWindows`, the active tab's `LocationURL`), fuzzy-matched with `history::fuzzy`, no path shown. A location with no file path, such as This PC, has none.
   2. Entries of its subfolders, breadth-first to depth 3, at most 5,000 entries and 150 ms, walked on a background thread and cached per folder for 30 s. The path shown is relative to the folder.
   3. History matches, then file name hits from the index, with middle-elided absolute folders.
-  Groups 1 and 2 are each ranked by fuzzy score.
+  Groups 1 and 2 are ranked together by fuzzy score, the folder's own entries 0.05 ahead, so a prefix match in a subfolder (`model.onnx` for "mod") beats letters scattered through a name in the folder. The folder's own entries list every subsequence match ("models" for "d"); a subfolder's must clear the history's 0.5 match bar.
 - Actions: Enter navigates the Explorer window's active tab to a folder (`IWebBrowser2::Navigate2`, every optional argument an empty `VARIANT` since the call crosses into Explorer's process; `IShellBrowser::BrowseObject` on the same tab if that fails) or opens a file. Ctrl+Enter selects a file in that window (`IShellFolderViewDual::SelectItem`), first navigating to its folder if the window shows another. Ctrl+1..9 picks a row. Picks are recorded with origin `ExplorerBar`.
 
 Options > Explorer bar: "Type to search in File Explorer" (`explorer_type_search`) and "Show the bar under Open and Save dialogs" (`dialog_bar`).

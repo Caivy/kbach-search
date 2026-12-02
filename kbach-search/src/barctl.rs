@@ -324,7 +324,7 @@ impl BarCtl {
     }
 
     /// Typing: history matches at once, file name results when the worker replies. In the panel
-    /// the folder's own entries come first.
+    /// the folder's and its subfolders' entries come first.
     fn on_search(&self, query: &str) {
         let Some(bar) = self.window.upgrade() else {
             return;
@@ -393,8 +393,8 @@ impl BarCtl {
         self.set_rows(Mode::Search, rows, "No matches yet");
     }
 
-    /// The panel's rows: the Explorer folder's entries, its subfolders', then the history and
-    /// index rows of the bar model, the first nine on Ctrl+1..9.
+    /// The panel's rows: the Explorer folder's and its subfolders' entries ranked together, then
+    /// the history and index rows of the bar model, the first nine on Ctrl+1..9.
     fn show_panel(&self) {
         let Some(bar) = self.window.upgrade() else {
             return;

@@ -120,10 +120,16 @@ pub struct Hit {
 /// Paths longer than this are middle-elided, to fit the row's 170 px detail column.
 const DETAIL: usize = 26;
 
-/// The panel's rows: the folder's own entries, then its subfolders' (each group by fuzzy score),
-/// then the history and index rows in their given order. One row per path, at most `limit`.
+/// The lead an entry of the folder itself has over a subfolder's entry with the same fuzzy score.
+const HERE: f32 = 0.05;
+
+/// The panel's rows: the folder's own entries and its subfolders' ranked together by fuzzy score,
+/// the folder's own a little ahead (`HERE`), then the history and index rows in their given order.
+/// The folder's own entries list every subsequence match; a subfolder's must clear
+/// `history::MATCH`, so letters scattered through deep names do not crowd out good matches. One
+/// row per path, at most `limit`.
 pub fn rows(query: &str, entries: &[Entry], found: Vec<Found>, limit: usize) -> Vec<Hit> {
-    let mut local: Vec<(bool, f32, usize, String, Hit)> = entries
+    let mut local: Vec<(f32, usize, String, Hit)> = entries
         .iter()
         .filter_map(|e| {
             let (score, spans) = history::fuzzy(query, &e.name)?;
@@ -132,6 +138,9 @@ pub fn rows(query: &str, entries: &[Entry], found: Vec<Found>, limit: usize) -> 
             } else {
                 1 + e.parent.matches(MAIN_SEPARATOR_STR).count()
             };
+            if depth > 0 && score < history::MATCH {
+                return None;
+            }
             let hit = Hit {
                 name: e.name.clone(),
                 spans,
@@ -139,14 +148,14 @@ pub fn rows(query: &str, entries: &[Entry], found: Vec<Found>, limit: usize) -> 
                 path: e.path.to_string_lossy().into_owned(),
                 folder: e.folder,
             };
-            Some((depth > 0, score, depth, e.name.to_lowercase(), hit))
+            let rank = if depth == 0 { score + HERE } else { score };
+            Some((rank, depth, e.name.to_lowercase(), hit))
         })
         .collect();
     local.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(b.1.total_cmp(&a.1))
-            .then(a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
+        b.0.total_cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
     let elsewhere = found.into_iter().map(|f| {
         let shown = display_path(&f.path);
@@ -275,19 +284,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rows_list_the_folder_then_its_subfolders_then_elsewhere_one_row_per_path() {
+    /// A demo copy of kbach-search's install folder, as in the reference capture.
+    fn install_folder() -> Vec<Entry> {
         let models = format!("models{MAIN_SEPARATOR_STR}granite-r1-107m");
-        let entries = vec![
+        vec![
             entry("", "DirectML.dll", false),
+            entry("", "kbach-search.exe", false),
             entry("", "models", true),
             entry("", "onnxruntime.dll", false),
+            entry("", "onnxruntime_providers_shared.dll", false),
             entry("", "README.txt", false),
-            entry("", "kbach-search.exe", false),
             entry("models", "granite-r1-107m", true),
             entry(&models, "model.onnx", false),
             entry(&models, "tokenizer.json", false),
-        ];
+        ]
+    }
+
+    #[test]
+    fn rows_rank_the_folder_and_its_subfolders_then_elsewhere_one_row_per_path() {
+        let entries = install_folder();
         let elsewhere = Path::new("D:")
             .join("Samnang")
             .join("[01] Catalogue 2026")
@@ -315,24 +330,43 @@ mod tests {
         assert_eq!(
             names,
             [
-                // The folder itself, the prefix match first, then by score and name.
+                // The folder itself, every subsequence match: the prefix match first, then by
+                // score and name. "models" stays, as in the reference.
                 "DirectML.dll",
                 "onnxruntime.dll",
+                "onnxruntime_providers_shared.dll",
                 "models",
                 "README.txt",
-                // A subfolder.
-                "model.onnx",
-                // Elsewhere.
+                // model.onnx's scattered "d" in a subfolder is under the match bar. Elsewhere.
                 "WKing D20.png",
             ]
         );
         assert_eq!(hits[0].detail, "");
         assert_eq!(hits[0].spans, vec![(0, 1)]);
-        assert_eq!(hits[4].detail, models);
         assert!(hits[5].detail.contains("...") && hits[5].detail.ends_with("Product png"));
         assert_eq!(hits[5].detail.chars().count(), DETAIL);
         assert_eq!(rows("d", &entries, vec![], 2).len(), 2);
         assert!(rows("xyz", &entries, vec![], MAX_ROWS).is_empty());
+    }
+
+    #[test]
+    fn a_prefix_match_in_a_subfolder_beats_a_scattered_match_in_the_folder() {
+        let hits = rows("mod", &install_folder(), vec![], MAX_ROWS);
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["models", "model.onnx", "onnxruntime_providers_shared.dll"]
+        );
+        assert_eq!(
+            hits[1].detail,
+            format!("models{MAIN_SEPARATOR_STR}granite-r1-107m")
+        );
+        assert_eq!(hits[1].spans, vec![(0, 3)]);
+        // The same score in the folder and a subfolder: the folder's own entry first.
+        let entries = vec![entry("docs", "notes.txt", false), entry("", "notes.txt", false)];
+        let hits = rows("notes", &entries, vec![], MAX_ROWS);
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].detail.as_str(), hits[1].detail.as_str()), ("", "docs"));
     }
 
     #[test]
