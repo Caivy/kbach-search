@@ -162,7 +162,7 @@ impl BarCtl {
         self.place();
     }
 
-    /// Docks the bar under its target at its current height (Windows only).
+    /// Docks the bar under its target, its list on the side with room (Windows only).
     fn place(&self) {
         #[cfg(windows)]
         {
@@ -177,13 +177,18 @@ impl BarCtl {
             };
             let s = self.state.borrow();
             let scale = bar.window().scale_factor();
+            let physical = |logical: f32| (logical * scale).round() as i32;
             let height = bar::window_height(s.items.len(), s.headers, s.hint, s.open);
-            explorer::place(
+            let row = physical(bar::BOX_HEIGHT);
+            let above = explorer::place(
                 window,
                 target,
-                (480.0 * scale).round() as i32,
-                (height * scale).round() as i32,
+                physical(480.0),
+                row,
+                physical(height) - row,
             );
+            drop(s);
+            bar.set_list_above(above);
         }
     }
 
@@ -528,11 +533,12 @@ impl BarCtl {
     }
 
     /// The demo capture: the bar's list for `KBACH_BAR` (quick, history, or a query searched with
-    /// these file name results).
+    /// these file name results), above the search row with `KBACH_BAR_ABOVE`.
     pub(crate) fn demo(&self, which: &str, hits: Vec<Row>) {
         let Some(bar) = self.window.upgrade() else {
             return;
         };
+        bar.set_list_above(std::env::var_os("KBACH_BAR_ABOVE").is_some());
         match which {
             "quick" => self.quick(),
             "history" => self.history(),

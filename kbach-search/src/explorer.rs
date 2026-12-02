@@ -199,15 +199,18 @@ fn frame(window: HWND) -> RECT {
     rect
 }
 
-/// Docks the bar under the target, centred on its bottom edge, or inside that edge when the work
-/// area has no room below. `width` and `height` are the bar's physical size once its list is laid
-/// out. The bar is owned by the target, so it follows its z-order and hides when it minimises.
-pub fn place(bar: isize, target: isize, width: i32, height: i32) {
+/// Docks the bar's search row under the target, centred on its bottom edge, or inside that edge
+/// when the work area has no room below for the collapsed bar. The row stays put while the list
+/// opens and closes: the list opens below it, or above it when the window would cross the work
+/// area's bottom. `width`, `row_height` and `list_height` are physical pixels, `list_height` 0
+/// while the list is closed. Returns whether the list is above. The bar is owned by the target,
+/// so it follows its z-order and hides when it minimises.
+pub fn place(bar: isize, target: isize, width: i32, row_height: i32, list_height: i32) -> bool {
     let (bar, target) = (hwnd(bar), hwnd(target));
     unsafe {
         if IsIconic(target).as_bool() || !IsWindowVisible(target).as_bool() {
             hide(bar.0 as isize);
-            return;
+            return false;
         }
         let frame = frame(target);
         let mut info = MONITORINFO {
@@ -222,11 +225,9 @@ pub fn place(bar: isize, target: isize, width: i32, height: i32) {
         };
         let x = (frame.left + (frame.right - frame.left - width) / 2)
             .clamp(work.left, (work.right - width).max(work.left));
-        let y = if frame.bottom + height <= work.bottom {
-            frame.bottom
-        } else {
-            (frame.bottom - height - 8).max(work.top)
-        };
+        let row = kbach_search::bar::row_y(frame.bottom, row_height, work.top, work.bottom);
+        let side =
+            kbach_search::bar::list_side(row, row_height, list_height, work.top, work.bottom);
         SetWindowLongPtrW(bar, GWLP_HWNDPARENT, target.0 as isize);
         let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
         SetWindowLongPtrW(bar, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
@@ -234,11 +235,12 @@ pub fn place(bar: isize, target: isize, width: i32, height: i32) {
             bar,
             Some(HWND_TOP),
             x,
-            y,
+            side.y,
             0,
             0,
             SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        side.above
     }
 }
 

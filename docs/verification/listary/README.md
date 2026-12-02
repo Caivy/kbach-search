@@ -71,6 +71,9 @@ A third Slint window, `Bar` (480 px, no frame), docks under File Explorer window
 ![Bar history list, dark](5-bar-history-dark.png)
 `5-bar-history-dark.png`: the same with `KBACH_DARK`.
 
+![Bar history list opened above the search row](5-bar-history-above.png)
+`5-bar-history-above.png` (`KBACH_BAR=history KBACH_BAR_ABOVE=1`): the same list opened above the search row, as it does when the docked window reaches the bottom of the work area. The search row keeps its docked position; only the list changes side.
+
 ![Bar results for a query](5-bar-search.png)
 `5-bar-search.png` (`KBACH_BAR=ការ`): two history matches under "Recent" above a file name hit under "Files", with the match spans in the accent colour.
 
@@ -114,6 +117,7 @@ KBACH_SCREENSHOT=../docs/verification/listary/2-launcher-results.png \
 | `KBACH_ACTIONS` | Open the Actions list for the selected row. |
 | `KBACH_OPTIONS=<page>` | Capture the Options window on that page: 0 General, 1 Appearance, 2 File search, 3 Launcher, 4 Explorer bar, 5 About. |
 | `KBACH_BAR=quick\|history\|<query>` | Capture the Explorer bar: quick-switch list, history list, or the results for `<query>`. |
+| `KBACH_BAR_ABOVE` | With `KBACH_BAR`, open the bar's list above its search row. |
 
 Set `SLINT_BACKEND=winit-software` for the Options and bar captures. With the default femtovg renderer, `take_snapshot` fails for those windows on this host.
 

@@ -44,6 +44,46 @@ pub fn window_height(rows: usize, headers: usize, hint: bool, open: bool) -> f32
     }
 }
 
+/// The search row's top edge: just under the docked window's bottom edge when the collapsed bar
+/// fits above the work area's bottom, otherwise 8 px inside that edge. It stays there while the
+/// list opens and closes. Physical pixels.
+pub fn row_y(target_bottom: i32, row_height: i32, work_top: i32, work_bottom: i32) -> i32 {
+    if target_bottom + row_height <= work_bottom {
+        target_bottom
+    } else {
+        (target_bottom - row_height - 8).max(work_top)
+    }
+}
+
+/// Which side of the search row the list opens on, and the window's top edge (physical px).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListSide {
+    pub above: bool,
+    pub y: i32,
+}
+
+/// Opens the list below the search row at `row_y` when the whole window fits above the work
+/// area's bottom, otherwise above the row, so the row itself never moves. When neither side has
+/// room, the list takes the roomier side and the window is clamped into the work area.
+pub fn list_side(
+    row_y: i32,
+    row_height: i32,
+    list_height: i32,
+    work_top: i32,
+    work_bottom: i32,
+) -> ListSide {
+    let height = row_height + list_height;
+    let fits_below = row_y + height <= work_bottom;
+    let fits_above = row_y - list_height >= work_top;
+    let roomier_above = row_y - work_top > work_bottom - (row_y + row_height);
+    let above = !fits_below && (fits_above || roomier_above);
+    let y = if above { row_y - list_height } else { row_y };
+    ListSide {
+        above,
+        y: y.min(work_bottom - height).max(work_top),
+    }
+}
+
 /// Holds the latest pending search for each surface.
 #[derive(Default, Debug)]
 pub struct Pending {
@@ -152,6 +192,62 @@ mod tests {
         assert_eq!(window_height(1, 1, false, false), BOX_HEIGHT);
         assert_eq!(window_height(0, 0, false, true), BOX_HEIGHT);
         assert_eq!(window_height(0, 0, true, true), 79.0);
+    }
+
+    #[test]
+    fn the_search_row_docks_under_the_window_or_inside_its_bottom_edge() {
+        assert_eq!(row_y(600, 38, 0, 1040), 600);
+        assert_eq!(row_y(1002, 38, 0, 1040), 1002);
+        // A maximised window reaches the taskbar: the row goes 8 px inside its bottom edge.
+        assert_eq!(row_y(1040, 38, 0, 1040), 994);
+        assert_eq!(row_y(20, 38, 30, 40), 30);
+    }
+
+    #[test]
+    fn the_list_opens_below_the_search_row_when_it_fits() {
+        assert_eq!(
+            list_side(600, 38, 300, 0, 1040),
+            ListSide {
+                above: false,
+                y: 600
+            }
+        );
+        assert_eq!(
+            list_side(994, 38, 0, 0, 1040),
+            ListSide {
+                above: false,
+                y: 994
+            }
+        );
+    }
+
+    #[test]
+    fn the_list_opens_above_the_search_row_when_there_is_no_room_below() {
+        // The row keeps its place: the window starts the list's height above it.
+        assert_eq!(
+            list_side(994, 38, 300, 0, 1040),
+            ListSide {
+                above: true,
+                y: 694
+            }
+        );
+    }
+
+    #[test]
+    fn with_no_room_on_either_side_the_list_takes_the_roomier_one_inside_the_work_area() {
+        // 400 px work area, 300 px list. Row at 150: 212 px below, 150 above.
+        assert_eq!(
+            list_side(150, 38, 300, 0, 400),
+            ListSide {
+                above: false,
+                y: 62
+            }
+        );
+        // Row at 250: 112 px below, 250 above.
+        assert_eq!(
+            list_side(250, 38, 300, 0, 400),
+            ListSide { above: true, y: 0 }
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-// The Explorer bar: a 36 px search row, and under it a list of rows while `list-open`.
-// The interface of `Bar` is fixed; Rust depends on it.
+// The Explorer bar: a 36 px search row, and a list of rows while `list-open`, under the row or,
+// with `list-above`, over it. The interface of `Bar` is fixed; Rust depends on it.
 import { Theme } from "theme.slint";
 import { FileIcon, Clipped, Glyph } from "widgets.slint";
 import { Palette } from "std-widgets.slint";
@@ -22,6 +22,100 @@ component IconButton inherits Rectangle {
 
 export struct BarRow { name: styled-text, khmer: bool, detail: string, header: string, icon: image, folder: bool, extension: string, keys: string }
 
+// The list of rows: the hint when there are none, else rows with optional group headers.
+component BarList inherits VerticalLayout {
+    in property <[BarRow]> rows;
+    in property <string> hint;
+    in property <int> selected;
+    callback pick(int);
+    padding-top: 4px;
+    padding-bottom: 4px;
+    spacing: 0px;
+    alignment: start;
+    if root.rows.length == 0 && root.hint != "": Rectangle {
+        height: 32px;
+        Text {
+            x: 14px;
+            width: parent.width - 28px;
+            height: parent.height;
+            text: root.hint;
+            font-size: 13px;
+            color: Theme.sub;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    for row[i] in root.rows: VerticalLayout {
+        spacing: 0px;
+        if row.header != "": Rectangle {
+            height: 24px;
+            Text {
+                x: 14px;
+                width: parent.width - 28px;
+                height: parent.height;
+                text: row.header;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.sub;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            height: 32px;
+            Rectangle {
+                x: 4px;
+                width: parent.width - 8px;
+                border-radius: 4px;
+                background: i == root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+            }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    FileIcon { size: 16px; icon: row.icon; ext: row.extension; folder: row.folder; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    Clipped {
+                        text: row.name;
+                        font: row.khmer ? Theme.khmer-font : Theme.latin-font;
+                        size: row.khmer ? 14px : 13px;
+                        ink: Theme.ink;
+                        lines: 1;
+                    }
+                }
+                // The folder gives way to the name: at most 170 px.
+                if row.detail != "": Text {
+                    horizontal-stretch: 0;
+                    min-width: 0px;
+                    max-width: 170px;
+                    text: row.detail;
+                    font-size: 12px;
+                    color: Theme.sub;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if row.keys != "": Text {
+                    text: row.keys;
+                    font-size: 12px;
+                    color: Theme.faint;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+            touch := TouchArea {
+                clicked => {
+                    root.pick(i);
+                }
+            }
+        }
+    }
+}
+
 export component Bar inherits Window {
     title: "kbach-search bar";
     no-frame: true;
@@ -35,6 +129,7 @@ export component Bar inherits Window {
     in property <string> hint;
     in property <bool> list-open;
     in property <length> list-height;
+    in property <bool> list-above;
     in-out property <int> selected;
     in-out property <string> query;
     in property <bool> query-khmer;
@@ -65,6 +160,15 @@ export component Bar inherits Window {
                 padding: 1px;
                 spacing: 0px;
                 alignment: start;
+                if root.list-open && root.list-above: BarList {
+                    rows: root.rows;
+                    hint: root.hint;
+                    selected: root.selected;
+                    pick(i) => {
+                        root.pick(i);
+                    }
+                }
+                if root.list-open && root.list-above: Rectangle { height: 1px; background: Theme.divider; }
                 Rectangle {
                     height: 36px;
                     HorizontalLayout {
@@ -120,93 +224,13 @@ export component Bar inherits Window {
                         }
                     }
                 }
-                if root.list-open: Rectangle { height: 1px; background: Theme.divider; }
-                if root.list-open: VerticalLayout {
-                    padding-top: 4px;
-                    padding-bottom: 4px;
-                    spacing: 0px;
-                    alignment: start;
-                    if root.rows.length == 0 && root.hint != "": Rectangle {
-                        height: 32px;
-                        Text {
-                            x: 14px;
-                            width: parent.width - 28px;
-                            height: parent.height;
-                            text: root.hint;
-                            font-size: 13px;
-                            color: Theme.sub;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-                    for row[i] in root.rows: VerticalLayout {
-                        spacing: 0px;
-                        if row.header != "": Rectangle {
-                            height: 24px;
-                            Text {
-                                x: 14px;
-                                width: parent.width - 28px;
-                                height: parent.height;
-                                text: row.header;
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: Theme.sub;
-                                vertical-alignment: center;
-                            }
-                        }
-                        Rectangle {
-                            height: 32px;
-                            Rectangle {
-                                x: 4px;
-                                width: parent.width - 8px;
-                                border-radius: 4px;
-                                background: i == root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
-                            }
-                            HorizontalLayout {
-                                padding-left: 14px;
-                                padding-right: 14px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    FileIcon { size: 16px; icon: row.icon; ext: row.extension; folder: row.folder; }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    Clipped {
-                                        text: row.name;
-                                        font: row.khmer ? Theme.khmer-font : Theme.latin-font;
-                                        size: row.khmer ? 14px : 13px;
-                                        ink: Theme.ink;
-                                        lines: 1;
-                                    }
-                                }
-                                // The folder gives way to the name: at most 170 px.
-                                if row.detail != "": Text {
-                                    horizontal-stretch: 0;
-                                    min-width: 0px;
-                                    max-width: 170px;
-                                    text: row.detail;
-                                    font-size: 12px;
-                                    color: Theme.sub;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                if row.keys != "": Text {
-                                    text: row.keys;
-                                    font-size: 12px;
-                                    color: Theme.faint;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            touch := TouchArea {
-                                clicked => {
-                                    root.pick(i);
-                                }
-                            }
-                        }
+                if root.list-open && !root.list-above: Rectangle { height: 1px; background: Theme.divider; }
+                if root.list-open && !root.list-above: BarList {
+                    rows: root.rows;
+                    hint: root.hint;
+                    selected: root.selected;
+                    pick(i) => {
+                        root.pick(i);
                     }
                 }
             }
