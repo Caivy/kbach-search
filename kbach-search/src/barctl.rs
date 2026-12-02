@@ -379,8 +379,8 @@ impl BarCtl {
         }
     }
 
-    /// Opens a row: in a dialog through its file name box, in Explorer by navigating there, and
-    /// records the pick.
+    /// Opens a row: in a dialog through its file name box, in Explorer by navigating there. Only a
+    /// pick that went through is recorded.
     fn pick(&self, index: usize) {
         #[cfg(windows)]
         let Some(target) = self.live_target() else {
@@ -389,34 +389,45 @@ impl BarCtl {
         let Some(item) = self.state.borrow().items.get(index).cloned() else {
             return;
         };
-        record(&item.path, Origin::ExplorerBar);
         if let Some(bar) = self.window.upgrade() {
             bar.set_query(Default::default());
             bar.set_query_khmer(false);
         }
         self.close_list();
         #[cfg(windows)]
+        let opened = Self::open(Some(target), &item);
+        #[cfg(not(windows))]
+        let opened = Self::open(None, &item);
+        if opened {
+            record(&item.path, Origin::ExplorerBar);
+        } else {
+            log("bar: pick did not go through, not recorded");
+        }
+    }
+
+    /// Opens the item through the docked dialog or Explorer window, otherwise in a new Explorer
+    /// window or the file's app. Returns whether it went through.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn open(target: Option<(isize, bool)>, item: &Item) -> bool {
+        #[cfg(windows)]
         match target {
-            (dialog, true) => {
-                if !explorer::dialog_pick(dialog, &item.path) {
-                    log("bar: dialog pick failed");
-                }
-                return;
-            }
-            (window, false) if item.folder => {
+            Some((dialog, true)) => return explorer::dialog_pick(dialog, &item.path),
+            Some((window, false)) if item.folder => {
                 if explorer::navigate(window, &item.path) {
                     explorer::focus(window);
-                    return;
+                    return true;
                 }
             }
             _ => {}
         }
         if item.folder {
-            let _ = std::process::Command::new("explorer.exe")
+            std::process::Command::new("explorer.exe")
                 .arg(&item.path)
-                .spawn();
+                .spawn()
+                .is_ok()
         } else {
             open_file(&item.path);
+            true
         }
     }
 
