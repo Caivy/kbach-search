@@ -8,7 +8,7 @@ use std::sync::{
     OnceLock,
 };
 use windows::{
-    core::{w, Interface, BSTR, PCWSTR},
+    core::{w, Interface, BSTR, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
@@ -521,20 +521,29 @@ fn tab_window(browser: &IWebBrowser2) -> Option<HWND> {
 }
 
 /// The browser of this File Explorer window's active tab. Windows 11 tabs share one top-level
-/// window, whose first `ShellTabWindowClass` child is the active tab.
+/// window, whose first `ShellTabWindowClass` child is the active tab. When no tab matches it,
+/// the window's first tab, and the log says so.
 fn browser(target: isize) -> Option<IWebBrowser2> {
     let active =
         unsafe { FindWindowExW(Some(hwnd(target)), None, w!("ShellTabWindowClass"), PCWSTR::null()) }
             .ok();
     let mut first = None;
+    let mut tabs = 0;
     for browser in shell_windows() {
         if browser_window(&browser) != target {
             continue;
         }
+        tabs += 1;
         if active.is_some() && tab_window(&browser) == active {
             return Some(browser);
         }
         first.get_or_insert(browser);
+    }
+    if first.is_some() && (active.is_some() || tabs > 1) {
+        super::log(&format!(
+            "bar: no tab of window {target:#x} matched its active tab ({}), using the first of {tabs}",
+            if active.is_some() { "found" } else { "no ShellTabWindowClass" }
+        ));
     }
     first
 }
@@ -620,14 +629,61 @@ pub fn open_folders() -> Vec<OpenFolder> {
     folders
 }
 
-/// Navigates this File Explorer window's active tab to a folder, through
-/// `IWebBrowser2::Navigate2`.
+/// Navigates this File Explorer window's active tab to a folder: `IWebBrowser2::Navigate2`, or
+/// `IShellBrowser::BrowseObject` on the same tab when that fails. Logs each step that fails, with
+/// its HRESULT.
 pub fn navigate(target: isize, path: &str) -> bool {
-    browser(target).is_some_and(|browser| unsafe {
-        browser
-            .Navigate2(&VARIANT::from(path), None, None, None, None)
-            .is_ok()
-    })
+    let path = kbach_search::display_path(path);
+    let Some(browser) = browser(target) else {
+        super::log(&format!(
+            "bar: navigate: no File Explorer tab belongs to window {target:#x}"
+        ));
+        return false;
+    };
+    // The call crosses into Explorer's process, whose marshaler takes every optional argument as
+    // a pointer it must read: a null one fails with RPC_X_NULL_REF_POINTER (0x800706F4) and the
+    // window never moves. Each points at an empty VARIANT instead.
+    let empty = VARIANT::default();
+    let url = VARIANT::from(path.as_str());
+    let navigated = unsafe {
+        browser.Navigate2(&url, Some(&empty), Some(&empty), Some(&empty), Some(&empty))
+    };
+    let Err(error) = navigated else {
+        return true;
+    };
+    super::log(&format!("bar: navigate: Navigate2 failed: {}", describe(&error)));
+    match browse_object(&browser, &path) {
+        Ok(()) => {
+            super::log("bar: navigate: IShellBrowser::BrowseObject went through instead");
+            true
+        }
+        Err(error) => {
+            super::log(&format!("bar: navigate: {error}"));
+            false
+        }
+    }
+}
+
+/// `IShellBrowser::BrowseObject` on the tab behind this browser, with the folder's ID list from
+/// `SHParseDisplayName`. The error names the step that failed.
+fn browse_object(browser: &IWebBrowser2, path: &str) -> Result<(), String> {
+    fn step(name: &'static str) -> impl Fn(windows::core::Error) -> String {
+        move |error| format!("{name} failed: {}", describe(&error))
+    }
+    let provider: IServiceProvider = browser.cast().map_err(step("IServiceProvider"))?;
+    let shell: IShellBrowser = unsafe { provider.QueryService(&SID_STopLevelBrowser) }
+        .map_err(step("QueryService(SID_STopLevelBrowser)"))?;
+    let mut pidl = std::ptr::null_mut();
+    unsafe { SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None) }
+        .map_err(step("SHParseDisplayName"))?;
+    let browsed = unsafe { shell.BrowseObject(pidl, SBSP_SAMEBROWSER | SBSP_ABSOLUTE) };
+    unsafe { ILFree(Some(pidl)) };
+    browsed.map_err(step("BrowseObject"))
+}
+
+/// An error for the log: its message and HRESULT.
+fn describe(error: &windows::core::Error) -> String {
+    format!("{} ({:#010x})", error.message(), error.code().0 as u32)
 }
 
 /// Writes the path into the dialog's file name box and presses its OK button, which opens a
