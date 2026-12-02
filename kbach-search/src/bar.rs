@@ -1,5 +1,6 @@
 //! Platform-independent logic for the Explorer bar: list geometry, search request routing
 //! between the launcher and the bar, and Explorer folder URLs.
+use crate::Row;
 
 /// The box row's height, including its 1 px border top and bottom (logical px).
 pub const BOX_HEIGHT: f32 = 38.0;
@@ -76,6 +77,12 @@ impl Pending {
     pub fn is_empty(&self) -> bool {
         self.bar.is_none() && self.launcher.is_none()
     }
+}
+
+/// Keeps the search hits that matched by file name: the bar lists files by name only, never by
+/// the words inside them.
+pub fn file_name_hits(rows: Vec<Row>) -> Vec<Row> {
+    rows.into_iter().filter(|row| row.rank.filename).collect()
 }
 
 /// Converts an Explorer file URL to a Windows path.
@@ -169,6 +176,26 @@ mod tests {
         assert!(!pending.has(Surface::Launcher));
         assert_eq!(pending.take_next(), None);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn file_name_hits_drop_words_inside_matches() {
+        let hit = |id: &str, filename: bool| Row {
+            rank: kbach_core::search::HitRank {
+                filename,
+                ..Default::default()
+            },
+            ..crate::tests::row(id, 1)
+        };
+        let ids: Vec<String> = file_name_hits(vec![
+            hit("Khmer chr.txt", true),
+            hit("Customer List.xlsx", false),
+            hit("khmer-chr notes.docx", true),
+        ])
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+        assert_eq!(ids, ["Khmer chr.txt", "khmer-chr notes.docx"]);
     }
 
     #[test]

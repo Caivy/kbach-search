@@ -6,7 +6,7 @@ use kbach_core::{
     search::{Opts, Rank},
 };
 use kbach_search::{
-    bar::{Pending, SearchRequest, Surface},
+    bar::{file_name_hits, Pending, SearchRequest, Surface},
     history::{self, History, Kind, Origin},
     LauncherModel, Message, PreviewRequest, Row,
 };
@@ -226,6 +226,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 Surface::Bar => {
                     let bm = worker_bar_model.clone();
+                    let rows = file_name_hits(rows);
                     let _ = bar_weak.upgrade_in_event_loop(move |_| {
                         if let Ok(mut m) = bm.lock() {
                             m.apply(Message::KeywordResults { query, rows });
@@ -555,7 +556,7 @@ fn run() -> anyhow::Result<()> {
             let location =
                 kbach_core::location::SearchLocation::folder(std::path::Path::new(&demo_folder))?;
             let mut seen = HashSet::new();
-            kbach_core::locations::search_with_cpu(
+            let hits = kbach_core::locations::search_with_cpu(
                 &[location],
                 &model_path(),
                 which,
@@ -570,7 +571,8 @@ fn run() -> anyhow::Result<()> {
             .into_iter()
             .filter(|hit| seen.insert(hit.path.clone()))
             .map(row_from_hit)
-            .collect()
+            .collect();
+            file_name_hits(hits)
         };
         bar.show()?;
         with_bar(|b| b.demo(which, hits));
