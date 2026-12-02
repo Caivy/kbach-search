@@ -107,6 +107,11 @@ pub fn maybe_dialog(window: isize) -> bool {
     class_name(hwnd(window)) == "#32770"
 }
 
+/// The window in the foreground now, or 0 for none.
+pub fn foreground() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
 /// Windows of this process: the launcher, Options, the bar, a folder picker.
 pub fn own(window: isize) -> bool {
     let mut pid = 0;

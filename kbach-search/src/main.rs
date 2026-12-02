@@ -631,6 +631,11 @@ fn run() -> anyhow::Result<()> {
             if let Some(window) = explorer::bar_window() {
                 explorer::hide(window);
             }
+            // File Explorer or a dialog already in front sends no foreground event: dock now.
+            let foreground = explorer::foreground();
+            if foreground != 0 {
+                with_bar(|bar| bar.on_event(explorer::BarEvent::Foreground(foreground), true));
+            }
         })?;
     }
     if !std::env::args().any(|a| a == "--background")
