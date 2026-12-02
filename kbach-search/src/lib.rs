@@ -3,6 +3,7 @@ pub mod bar;
 pub mod history;
 pub mod preview;
 pub mod settings;
+pub mod type_search;
 use kbach_core::{
     embed::Device, passage_location::PassageLocation, scan::IndexStage, search::HitRank,
 };

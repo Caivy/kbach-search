@@ -88,6 +88,8 @@ fn run() -> anyhow::Result<()> {
         });
     }
     #[cfg(windows)]
+    explorer::set_type_search(config.lock().is_ok_and(|c| c.explorer_type_search));
+    #[cfg(windows)]
     explorer::on_events(|event| {
         let _ = slint::invoke_from_event_loop(move || with_bar(|bar| bar.on_event(event, true)));
     });
@@ -547,35 +549,49 @@ fn run() -> anyhow::Result<()> {
             ui.invoke_open_actions();
         }
     }
-    // KBACH_BAR=quick|history|<query> captures the Explorer bar instead of the launcher.
+    // KBACH_BAR=quick|history|type|<query> captures the Explorer bar instead of the launcher;
+    // `type` is the type-to-search panel, `KBACH_DEMO_QUERY` (default "d") typed in File Explorer.
     let bar_demo = demo.then(|| std::env::var("KBACH_BAR").ok()).flatten();
     if let Some(which) = &bar_demo {
-        let hits = if matches!(which.as_str(), "quick" | "history") {
-            vec![]
-        } else {
-            let location =
-                kbach_core::location::SearchLocation::folder(std::path::Path::new(&demo_folder))?;
-            let mut seen = HashSet::new();
-            let hits = kbach_core::locations::search_with_cpu(
-                &[location],
-                &model_path(),
-                which,
-                Opts {
-                    meaning: false,
-                    rank: Rank::Digup,
-                    top: 50,
-                    gate: 1.5,
-                },
-                true,
-            )?
-            .into_iter()
-            .filter(|hit| seen.insert(hit.path.clone()))
-            .map(row_from_hit)
-            .collect();
-            file_name_hits(hits)
+        let query = match which.as_str() {
+            "quick" | "history" => None,
+            "type" => Some(std::env::var("KBACH_DEMO_QUERY").unwrap_or_else(|_| "d".into())),
+            query => Some(query.to_string()),
+        };
+        let hits = match &query {
+            None => vec![],
+            Some(query) => {
+                let location = kbach_core::location::SearchLocation::folder(
+                    std::path::Path::new(&demo_folder),
+                )?;
+                let mut seen = HashSet::new();
+                let hits = kbach_core::locations::search_with_cpu(
+                    &[location],
+                    &model_path(),
+                    query,
+                    Opts {
+                        meaning: false,
+                        rank: Rank::Digup,
+                        top: 50,
+                        gate: 1.5,
+                    },
+                    true,
+                )?
+                .into_iter()
+                .filter(|hit| seen.insert(hit.path.clone()))
+                .map(row_from_hit)
+                .collect();
+                file_name_hits(hits)
+            }
         };
         bar.show()?;
-        with_bar(|b| b.demo(which, hits));
+        match (which.as_str(), query) {
+            ("type", Some(query)) => {
+                let folder = demo_explorer_folder()?;
+                with_bar(|b| b.demo_panel(&folder, &query, hits));
+            }
+            _ => with_bar(|b| b.demo(which, hits)),
+        }
     }
     // KBACH_OPTIONS=<page> captures the Options window on that page instead of the launcher.
     let options_page = demo
@@ -1250,6 +1266,43 @@ fn start_live_sources(weak: slint::Weak<Launcher>, demo: bool) -> mpsc::Sender<(
     tx
 }
 
+/// The type-to-search capture's File Explorer folder, made in the temp folder: an app folder
+/// with a models subfolder, like kbach-search's own install, and a recent file elsewhere.
+fn demo_explorer_folder() -> anyhow::Result<std::path::PathBuf> {
+    let root = std::env::temp_dir().join("kbach-type-demo");
+    let folder = root.join("kbach-search");
+    let models = folder.join("models").join("granite-r1-107m");
+    let elsewhere = root
+        .join("Samnang")
+        .join("[01] Catalogue 2026")
+        .join("Product png");
+    std::fs::create_dir_all(&models)?;
+    std::fs::create_dir_all(&elsewhere)?;
+    for name in [
+        "DirectML.dll",
+        "kbach-search.exe",
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "pdfium.dll",
+        "PDFium-LICENSE.txt",
+        "README.txt",
+    ] {
+        std::fs::write(folder.join(name), "")?;
+    }
+    for name in ["model.onnx", "tokenizer.json", "config.json"] {
+        std::fs::write(models.join(name), "")?;
+    }
+    let picked = elsewhere.join("WKing D20.png");
+    std::fs::write(&picked, "")?;
+    if let Ok(mut history) = HISTORY.lock() {
+        let now = history::now();
+        for hours in [1, 5, 9] {
+            history.record(&picked, Kind::File, Origin::ExplorerBar, now - hours * 3600);
+        }
+    }
+    Ok(folder)
+}
+
 /// A made-up history over the demo corpus for `--demo-screenshot`, one row per origin.
 fn demo_history(folder: &std::path::Path) {
     DEMO.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1727,7 +1780,7 @@ impl OptionsCtl {
         window.set_source_windows(saved.recent_sources.windows_recent);
         window.set_source_downloads(saved.recent_sources.downloads);
         window.set_source_desktop(saved.recent_sources.desktop);
-        window.set_explorer_bar(saved.explorer_bar);
+        window.set_type_search(saved.explorer_type_search);
         window.set_dialog_bar(saved.dialog_bar);
         window.set_device(launcher.get_device());
         let status = launcher.get_status();
@@ -1820,7 +1873,7 @@ impl OptionsCtl {
         c.recent_sources.windows_recent = window.get_source_windows();
         c.recent_sources.downloads = window.get_source_downloads();
         c.recent_sources.desktop = window.get_source_desktop();
-        c.explorer_bar = window.get_explorer_bar();
+        c.explorer_type_search = window.get_type_search();
         c.dialog_bar = window.get_dialog_bar();
         let first_save = !Config::path().exists();
         let new = draft.to_config();
@@ -1849,6 +1902,8 @@ impl OptionsCtl {
         window.invoke_apply_theme(dark);
         self.frame_theme(dark);
         with_bar(|b| b.apply_theme(dark));
+        #[cfg(windows)]
+        explorer::set_type_search(new.explorer_type_search);
         launcher.set_has_locations(!new.locations.is_empty());
         if reindex {
             start_index(new.clone(), launcher.as_weak());

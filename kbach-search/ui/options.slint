@@ -131,7 +131,7 @@ export component Options inherits Window {
     callback clear-history();
     in property <string> history-note;
     // Explorer bar
-    in-out property <bool> explorer-bar: true;
+    in-out property <bool> type-search: true;
     in-out property <bool> dialog-bar: true;
     // About
     in property <string> version;
@@ -242,10 +242,10 @@ export component Options inherits Window {
                         if root.page == 4: VerticalLayout { spacing: 10px;
                             PageTitle { text: "Explorer bar"; }
                             Card {
-                                ToggleRow { label: "Show under File Explorer"; checked <=> root.explorer-bar; }
-                                ToggleRow { label: "Show under Open and Save dialogs"; checked <=> root.dialog-bar; }
+                                ToggleRow { label: "Type to search in File Explorer"; checked <=> root.type-search; }
+                                ToggleRow { label: "Show the bar under Open and Save dialogs"; checked <=> root.dialog-bar; }
                             }
-                            Text { text: "A small search box docks under the window. Type to jump to a recent folder or file, or pick an open Explorer folder."; font-size: 13px; color: Theme.sub; wrap: word-wrap; }
+                            Text { text: "Typing in a File Explorer folder searches it, its subfolders and your recent files from a panel in the window's corner. Under Open and Save dialogs, a search box jumps to recent folders and files, or an open Explorer folder."; font-size: 13px; color: Theme.sub; wrap: word-wrap; }
                         }
                         if root.page == 5: VerticalLayout { spacing: 10px;
                             PageTitle { text: "About"; }

@@ -1,25 +1,28 @@
-//! The Explorer bar's native side: which window it docks under, where it goes, and what picking a
-//! row does there. The hook thread only reports foreground changes, and moves and closes of the
-//! watched window; the UI thread decides what to do with them.
+//! The Explorer bar's native side: which window it docks under, where it goes, what picking a
+//! row does there, and when typing in File Explorer opens the type-to-search panel. The hook
+//! thread only reports foreground changes, moves and closes of the watched window, and typed
+//! text; the UI thread decides what to do with them.
+use kbach_search::type_search::{self, Edges};
 use std::sync::{
-    atomic::{AtomicIsize, Ordering},
+    atomic::{AtomicBool, AtomicIsize, Ordering},
     OnceLock,
 };
 use windows::{
-    core::{w, Interface, PCWSTR},
+    core::{w, Interface, BSTR, PCWSTR},
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{Com::*, Threading::GetCurrentProcessId, Variant::VARIANT},
-        UI::{
-            Accessibility::*, Input::KeyboardAndMouse::IsWindowEnabled, Shell::*,
-            WindowsAndMessaging::*,
+        System::{
+            Com::*,
+            Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
+            Variant::VARIANT,
         },
+        UI::{Accessibility::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 
 /// What the hook thread reports.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum BarEvent {
     /// A window became the foreground window.
     Foreground(isize),
@@ -27,6 +30,8 @@ pub enum BarEvent {
     Moved,
     /// The watched window was destroyed or hidden.
     Gone,
+    /// Text typed into this File Explorer window's file list, for the type-to-search panel.
+    Typed(isize, String),
 }
 
 /// The windows the bar docks under.
@@ -38,6 +43,80 @@ pub enum Target {
 
 static EVENTS: OnceLock<Box<dyn Fn(BarEvent) + Send + Sync>> = OnceLock::new();
 static WATCHED: AtomicIsize = AtomicIsize::new(0);
+static TYPE_SEARCH: AtomicBool = AtomicBool::new(false);
+
+/// Follows the "Type to search in File Explorer" setting.
+pub fn set_type_search(on: bool) {
+    TYPE_SEARCH.store(on, Ordering::Relaxed);
+}
+
+/// The keyboard hook asks this of every key press: true when the key types into File Explorer's
+/// file list, in which case its text has gone to the UI thread for the type-to-search panel and
+/// the hook swallows it, so Explorer's own type-to-select never also acts on it.
+pub fn take_key(vk: u32, scan: u32) -> bool {
+    if !TYPE_SEARCH.load(Ordering::Relaxed) {
+        return false;
+    }
+    let (Some((window, text)), Some(send)) = (typed(vk, scan), EVENTS.get()) else {
+        return false;
+    };
+    send(BarEvent::Typed(window, text));
+    true
+}
+
+/// The text this key press types, and the File Explorer window it types into, when the keyboard
+/// is in that window's file list and no Ctrl, Alt or Win key is held. The text comes from the
+/// Explorer thread's keyboard layout, so a Khmer layout types Khmer. Called from the keyboard
+/// hook: quick user32 calls only, and the non-Explorer case returns after the first two.
+fn typed(vk: u32, scan: u32) -> Option<(isize, String)> {
+    unsafe {
+        let window = GetForegroundWindow();
+        if class_name(window) != "CabinetWClass" {
+            return None;
+        }
+        if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
+        {
+            return None;
+        }
+        let thread = GetWindowThreadProcessId(window, None);
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(thread, &mut info).ok()?;
+        let busy = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
+        let focus = info.hwndFocus;
+        if (info.flags & busy).0 != 0 || focus.is_invalid() || !IsChild(window, focus).as_bool() {
+            return None;
+        }
+        let parent = GetAncestor(focus, GA_PARENT);
+        if !type_search::in_file_list("CabinetWClass", &class_name(focus), &class_name(parent)) {
+            return None;
+        }
+        let text = if vk == VK_PACKET.0 as u32 {
+            // Input injected as Unicode carries its character in the scan code.
+            String::from_utf16_lossy(&[scan as u16])
+        } else {
+            let mut keys = [0u8; 256];
+            if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+                keys[VK_SHIFT.0 as usize] = 0x80;
+            }
+            if GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 {
+                keys[VK_CAPITAL.0 as usize] = 1;
+            }
+            let mut buffer = [0u16; 8];
+            // Flag 4 leaves the keyboard state alone, so a dead key still composes in Explorer.
+            let len = ToUnicodeEx(vk, scan, &keys, &mut buffer, 4, Some(GetKeyboardLayout(thread)));
+            if len <= 0 {
+                return None;
+            }
+            String::from_utf16_lossy(&buffer[..len as usize])
+        };
+        type_search::starts_search(&text).then_some((window.0 as isize, text))
+    }
+}
 
 pub fn on_events(events: impl Fn(BarEvent) + Send + Sync + 'static) {
     let _ = EVENTS.set(Box::new(events));
@@ -130,6 +209,11 @@ pub fn alive(window: isize) -> bool {
     unsafe { IsWindow(Some(window)).as_bool() && IsWindowVisible(window).as_bool() }
 }
 
+/// The window exists, is shown and is not minimised: it can take the keyboard back.
+pub fn restored(window: isize) -> bool {
+    alive(window) && !unsafe { IsIconic(hwnd(window)) }.as_bool()
+}
+
 /// The cursor in this window's client area, in physical px from its top-left corner.
 pub fn cursor_in(window: isize) -> Option<(i32, i32)> {
     let mut point = POINT::default();
@@ -211,6 +295,88 @@ fn frame(window: HWND) -> RECT {
     rect
 }
 
+fn edges(rect: RECT) -> Edges {
+    Edges {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+/// The window's visible frame (physical px).
+pub fn frame_edges(window: isize) -> Edges {
+    edges(frame(hwnd(window)))
+}
+
+/// The work area of the window's monitor, or `fallback` when Windows has none.
+fn work_area(window: HWND, fallback: RECT) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        info.rcWork
+    } else {
+        fallback
+    }
+}
+
+/// Makes the bar a tool window owned by the target, so it follows the target's z-order and
+/// hides when the target minimises.
+fn own_by(bar: HWND, target: HWND) {
+    unsafe {
+        SetWindowLongPtrW(bar, GWLP_HWNDPARENT, target.0 as isize);
+        let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
+        SetWindowLongPtrW(bar, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
+    }
+}
+
+/// Shows the type-to-search panel, `width` by `height` physical px, inside the bottom-right
+/// corner of the Explorer window's frame, `margin` px from its right and bottom edges. Returns
+/// false, showing nothing, when that window is minimised or hidden.
+pub fn place_panel(bar: isize, target: isize, width: i32, height: i32, margin: i32) -> bool {
+    let (bar, target) = (hwnd(bar), hwnd(target));
+    unsafe {
+        if IsIconic(target).as_bool() || !IsWindowVisible(target).as_bool() {
+            return false;
+        }
+        let frame = frame(target);
+        let work = work_area(target, frame);
+        let (x, y) = type_search::panel_origin(edges(frame), edges(work), width, height, margin);
+        own_by(bar, target);
+        let _ = SetWindowPos(
+            bar,
+            Some(HWND_TOP),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        true
+    }
+}
+
+/// Brings this process's window to the front with the keyboard. It joins the foreground thread's
+/// input for the call, as the launcher's summon does, since Windows refuses a plain
+/// `SetForegroundWindow` from a process the user is not typing into.
+pub fn activate(window: isize) -> bool {
+    let window = hwnd(window);
+    unsafe {
+        let theirs = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let mine = GetCurrentThreadId();
+        let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, true).as_bool();
+        let _ = BringWindowToTop(window);
+        let activated = SetForegroundWindow(window).as_bool();
+        if attached {
+            let _ = AttachThreadInput(mine, theirs, false);
+        }
+        activated
+    }
+}
+
 /// Docks the bar's search row under the target, centred on its bottom edge, or inside that edge
 /// when the work area has no room below for the collapsed bar. The row stays put while the list
 /// opens and closes: the list opens below it, or above it when the window would cross the work
@@ -225,24 +391,13 @@ pub fn place(bar: isize, target: isize, width: i32, row_height: i32, list_height
             return false;
         }
         let frame = frame(target);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            info.rcWork
-        } else {
-            frame
-        };
+        let work = work_area(target, frame);
         let x = (frame.left + (frame.right - frame.left - width) / 2)
             .clamp(work.left, (work.right - width).max(work.left));
         let row = kbach_search::bar::row_y(frame.bottom, row_height, work.top, work.bottom);
         let side =
             kbach_search::bar::list_side(row, row_height, list_height, work.top, work.bottom);
-        SetWindowLongPtrW(bar, GWLP_HWNDPARENT, target.0 as isize);
-        let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
-        SetWindowLongPtrW(bar, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
+        own_by(bar, target);
         let _ = SetWindowPos(
             bar,
             Some(HWND_TOP),
@@ -358,6 +513,73 @@ fn browser_window(browser: &IWebBrowser2) -> isize {
     unsafe { browser.HWND() }.map_or(0, |h| h.0)
 }
 
+/// The tab window behind an Explorer browser.
+fn tab_window(browser: &IWebBrowser2) -> Option<HWND> {
+    let provider: IServiceProvider = browser.cast().ok()?;
+    let shell: IShellBrowser = unsafe { provider.QueryService(&SID_STopLevelBrowser) }.ok()?;
+    unsafe { shell.GetWindow() }.ok()
+}
+
+/// The browser of this File Explorer window's active tab. Windows 11 tabs share one top-level
+/// window, whose first `ShellTabWindowClass` child is the active tab.
+fn browser(target: isize) -> Option<IWebBrowser2> {
+    let active =
+        unsafe { FindWindowExW(Some(hwnd(target)), None, w!("ShellTabWindowClass"), PCWSTR::null()) }
+            .ok();
+    let mut first = None;
+    for browser in shell_windows() {
+        if browser_window(&browser) != target {
+            continue;
+        }
+        if active.is_some() && tab_window(&browser) == active {
+            return Some(browser);
+        }
+        first.get_or_insert(browser);
+    }
+    first
+}
+
+/// The folder this File Explorer window shows, or None for a location with no file path, such
+/// as This PC.
+pub fn folder(target: isize) -> Option<String> {
+    let url = unsafe { browser(target)?.LocationURL() }.ok()?.to_string();
+    kbach_search::bar::file_url_to_path(&url)
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    let key = |p: &str| {
+        kbach_search::display_path(p)
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    key(a) == key(b)
+}
+
+/// Selects this file in the Explorer window's active tab, through `IShellFolderViewDual`, when
+/// the tab shows the file's folder. False while it shows another folder or is still loading.
+pub fn select(target: isize, path: &str) -> bool {
+    let file = std::path::Path::new(path);
+    let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
+        return false;
+    };
+    let Some(browser) = browser(target) else {
+        return false;
+    };
+    let select = || -> windows::core::Result<bool> {
+        let view: IShellFolderViewDual = unsafe { browser.Document()? }.cast()?;
+        let folder = unsafe { view.Folder()? };
+        let shown = unsafe { folder.cast::<Folder2>()?.Self_()?.Path()? }.to_string();
+        if !same_folder(&shown, &parent.to_string_lossy()) {
+            return Ok(false);
+        }
+        let item = unsafe { folder.ParseName(&BSTR::from(name.to_string_lossy().as_ref()))? };
+        let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0;
+        unsafe { view.SelectItem(&VARIANT::from(item.cast::<IDispatch>()?), flags)? };
+        Ok(true)
+    };
+    select().unwrap_or(false)
+}
+
 /// Top-level windows, topmost first: `EnumWindows` walks the z-order from the top down.
 fn z_order() -> Vec<isize> {
     unsafe extern "system" fn add(window: HWND, list: LPARAM) -> windows::core::BOOL {
@@ -398,16 +620,14 @@ pub fn open_folders() -> Vec<OpenFolder> {
     folders
 }
 
-/// Navigates this File Explorer window to a folder, through `IWebBrowser2::Navigate2`.
+/// Navigates this File Explorer window's active tab to a folder, through
+/// `IWebBrowser2::Navigate2`.
 pub fn navigate(target: isize, path: &str) -> bool {
-    shell_windows()
-        .iter()
-        .find(|browser| browser_window(browser) == target)
-        .is_some_and(|browser| unsafe {
-            browser
-                .Navigate2(&VARIANT::from(path), None, None, None, None)
-                .is_ok()
-        })
+    browser(target).is_some_and(|browser| unsafe {
+        browser
+            .Navigate2(&VARIANT::from(path), None, None, None, None)
+            .is_ok()
+    })
 }
 
 /// Writes the path into the dialog's file name box and presses its OK button, which opens a

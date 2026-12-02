@@ -67,8 +67,10 @@ pub struct Config {
     /// Show recent files before anything is typed.
     pub suggest_recent: bool,
     pub recent_sources: RecentSources,
-    /// Dock the launcher bar under File Explorer windows.
-    pub explorer_bar: bool,
+    /// Typing in a File Explorer folder opens the type-to-search panel. Config files written
+    /// before it name it `explorer_bar`, the docked bar it replaced.
+    #[serde(alias = "explorer_bar")]
+    pub explorer_type_search: bool,
     /// Dock the launcher bar under Open and Save dialogs.
     pub dialog_bar: bool,
 }
@@ -81,7 +83,7 @@ impl Default for Config {
             theme: ThemeChoice::Light,
             suggest_recent: true,
             recent_sources: RecentSources::default(),
-            explorer_bar: true,
+            explorer_type_search: true,
             dialog_bar: true,
         }
     }
@@ -123,10 +125,17 @@ mod tests {
         assert!(config.force_cpu);
         assert_eq!(config.theme, ThemeChoice::Light);
         assert!(config.suggest_recent && config.recent_sources.windows_recent);
-        assert!(config.explorer_bar && config.dialog_bar);
+        assert!(config.explorer_type_search && config.dialog_bar);
         let round: Config =
             toml::from_str(&toml::to_string_pretty(&Config { theme: ThemeChoice::System, ..config }).unwrap())
                 .unwrap();
         assert_eq!(round.theme, ThemeChoice::System);
+    }
+    #[test]
+    fn the_old_explorer_bar_switch_carries_over_to_type_to_search() {
+        let old: Config = toml::from_str("explorer_bar = false\n").unwrap();
+        assert!(!old.explorer_type_search && old.dialog_bar);
+        let saved = toml::to_string_pretty(&old).unwrap();
+        assert!(saved.contains("explorer_type_search = false") && !saved.contains("explorer_bar"));
     }
 }

@@ -1,8 +1,18 @@
-//! The Explorer bar's controller: what its list shows (quick switch, history, search results),
-//! what a pick does, and, on Windows, which Explorer window or Open/Save dialog it docks under.
+//! The Explorer bar's controller, in two modes: the bar docked under Open/Save dialogs (quick
+//! switch, history and search results), and the type-to-search panel that typing in a File
+//! Explorer folder opens inside that window's bottom-right corner.
 use super::*;
-use kbach_search::bar;
-use std::{cell::RefCell, rc::Rc};
+use kbach_search::{
+    bar,
+    type_search::{self, Edges, Entry, Found},
+};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -18,11 +28,23 @@ struct Item {
     folder: bool,
 }
 
+/// The type-to-search panel's Explorer folder and frame.
+#[derive(Debug)]
+struct Panel {
+    /// None for a location with no file path, such as This PC.
+    folder: Option<PathBuf>,
+    /// The frame the panel was placed in: the panel closes when the window moves.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    frame: Edges,
+}
+
 #[derive(Debug)]
 struct State {
-    /// The docked window and whether it is an Open/Save dialog.
+    /// The docked window: an Open/Save dialog, or the panel's Explorer window.
     #[cfg_attr(not(windows), allow(dead_code))]
-    target: Option<(isize, bool)>,
+    target: Option<isize>,
+    /// Set while the bar is the type-to-search panel.
+    panel: Option<Panel>,
     /// The last window reported in the foreground, for the dialog retry.
     #[cfg_attr(not(windows), allow(dead_code))]
     foreground: isize,
@@ -30,8 +52,13 @@ struct State {
     open: bool,
     /// One per shown row.
     items: Vec<Item>,
-    headers: usize,
-    hint: bool,
+    /// The open list's height (logical px).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    list_height: f32,
+    /// The entries under each folder the panel searched, and when they were walked.
+    walks: HashMap<PathBuf, (Instant, Arc<Vec<Entry>>)>,
+    /// Folders being walked now.
+    walking: HashSet<PathBuf>,
     /// Off Windows, the demo corpus stands in for the one folder open in File Explorer.
     #[cfg_attr(windows, allow(dead_code))]
     demo_folder: Option<String>,
@@ -75,12 +102,14 @@ impl BarCtl {
             tx,
             state: Rc::new(RefCell::new(State {
                 target: None,
+                panel: None,
                 foreground: 0,
                 mode: Mode::Quick,
                 open: false,
                 items: vec![],
-                headers: 0,
-                hint: false,
+                list_height: 0.0,
+                walks: HashMap::new(),
+                walking: HashSet::new(),
                 demo_folder,
             })),
         };
@@ -89,7 +118,7 @@ impl BarCtl {
         let c = ctl.clone();
         window.on_action(move |a| c.on_action(a.as_str()));
         let c = ctl.clone();
-        window.on_pick(move |i| c.pick(i.max(0) as usize));
+        window.on_pick(move |i| c.pick(i.max(0) as usize, false));
         let c = ctl.clone();
         window.on_history(move || c.history());
         window.on_options(move || options.open(Some(4)));
@@ -105,6 +134,10 @@ impl BarCtl {
 
     fn dark(bar: &Bar) -> bool {
         bar.global::<Theme>().get_dark()
+    }
+
+    fn panel(&self) -> bool {
+        self.state.borrow().panel.is_some()
     }
 
     /// A list row: the name with its match spans, the parent folder as detail.
@@ -130,25 +163,31 @@ impl BarCtl {
         }
     }
 
-    /// Shows these rows (or the hint when there are none) and opens the list.
+    /// Shows these rows (or the hint when there are none) and opens the list. The panel shows up
+    /// to 9 rows and scrolls the rest.
     fn set_rows(&self, mode: Mode, rows: Vec<(BarRow, Item)>, hint: &str) {
         let Some(bar) = self.window.upgrade() else {
             return;
         };
         let headers = rows.iter().filter(|(r, _)| !r.header.is_empty()).count();
         let (rows, items): (Vec<BarRow>, Vec<Item>) = rows.into_iter().unzip();
-        let height = bar::list_height(rows.len(), headers, !hint.is_empty());
+        let shown = if self.panel() {
+            rows.len().min(type_search::VISIBLE_ROWS)
+        } else {
+            rows.len()
+        };
+        let height = bar::list_height(shown, headers, !hint.is_empty());
         {
             let mut s = self.state.borrow_mut();
             s.mode = mode;
             s.open = true;
-            s.headers = headers;
-            s.hint = !hint.is_empty();
+            s.list_height = height;
             s.items = items;
         }
         bar.set_rows(ModelRc::new(VecModel::from(rows)));
         bar.set_hint(hint.into());
         bar.set_selected(0);
+        bar.set_list_scroll(0.0);
         bar.set_list_height(height);
         bar.set_list_open(true);
         self.place();
@@ -162,14 +201,15 @@ impl BarCtl {
         self.place();
     }
 
-    /// Docks the bar under its target, its list on the side with room (Windows only).
+    /// Docks the bar under its dialog, its list on the side with room, or shows the panel in its
+    /// Explorer window's corner (Windows only).
     fn place(&self) {
         #[cfg(windows)]
         {
             let Some(bar) = self.window.upgrade() else {
                 return;
             };
-            let Some((target, _)) = self.live_target() else {
+            let Some(target) = self.live_target() else {
                 return;
             };
             let Some(window) = explorer::bar_window() else {
@@ -178,15 +218,20 @@ impl BarCtl {
             let s = self.state.borrow();
             let scale = bar.window().scale_factor();
             let physical = |logical: f32| (logical * scale).round() as i32;
-            let height = bar::window_height(s.items.len(), s.headers, s.hint, s.open);
+            let list = if s.open { s.list_height } else { 0.0 };
+            let height = physical(bar::BOX_HEIGHT + list);
+            if s.panel.is_some() {
+                drop(s);
+                let width = physical(type_search::WIDTH);
+                let margin = physical(type_search::MARGIN);
+                if !explorer::place_panel(window, target, width, height, margin) {
+                    log("bar: the panel's Explorer window is minimised or hidden, closing");
+                    self.detach();
+                }
+                return;
+            }
             let row = physical(bar::BOX_HEIGHT);
-            let above = explorer::place(
-                window,
-                target,
-                physical(bar::WIDTH),
-                row,
-                physical(height) - row,
-            );
+            let above = explorer::place(window, target, physical(bar::WIDTH), row, height - row);
             drop(s);
             bar.set_list_above(above);
         }
@@ -196,7 +241,7 @@ impl BarCtl {
     fn open_folders(&self) -> Vec<(String, String)> {
         #[cfg(windows)]
         {
-            let target = self.state.borrow().target.map(|(t, _)| t);
+            let target = self.state.borrow().target;
             explorer::open_folders()
                 .into_iter()
                 .filter(|f| Some(f.window) != target)
@@ -278,14 +323,19 @@ impl BarCtl {
         self.set_rows(Mode::History, rows, "Nothing opened yet");
     }
 
-    /// Typing: history matches at once, file name results when the worker replies.
+    /// Typing: history matches at once, file name results when the worker replies. In the panel
+    /// the folder's own entries come first.
     fn on_search(&self, query: &str) {
         let Some(bar) = self.window.upgrade() else {
             return;
         };
         bar.set_query_khmer(kbach_search::has_khmer(query));
         if query.trim().is_empty() {
-            self.quick();
+            if self.panel() {
+                self.close_list();
+            } else {
+                self.quick();
+            }
             return;
         }
         let recent = self
@@ -316,6 +366,9 @@ impl BarCtl {
         if bar.get_query().trim().is_empty() {
             return;
         }
+        if self.panel() {
+            return self.show_panel();
+        }
         let dark = Self::dark(&bar);
         let rows = {
             let Ok(m) = self.model.lock() else {
@@ -340,6 +393,107 @@ impl BarCtl {
         self.set_rows(Mode::Search, rows, "No matches yet");
     }
 
+    /// The panel's rows: the Explorer folder's entries, its subfolders', then the history and
+    /// index rows of the bar model, the first nine on Ctrl+1..9.
+    fn show_panel(&self) {
+        let Some(bar) = self.window.upgrade() else {
+            return;
+        };
+        let query = bar.get_query().to_string();
+        if query.trim().is_empty() {
+            return self.close_list();
+        }
+        let (entries, walking) = {
+            let s = self.state.borrow();
+            let folder = s.panel.as_ref().and_then(|p| p.folder.as_ref());
+            (
+                folder.and_then(|f| s.walks.get(f)).map(|(_, e)| e.clone()),
+                folder.is_some_and(|f| s.walking.contains(f)),
+            )
+        };
+        let found: Vec<Found> = self
+            .model
+            .lock()
+            .map(|m| {
+                m.rows
+                    .iter()
+                    .take(type_search::MAX_ROWS)
+                    .map(|r| Found {
+                        name: r.name.clone(),
+                        spans: r.name_spans.clone(),
+                        path: r.path.clone(),
+                        folder: Path::new(&r.path).is_dir(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entries = entries.as_deref().map_or(&[][..], |e| e.as_slice());
+        let hits = type_search::rows(&query, entries, found, type_search::MAX_ROWS);
+        let dark = Self::dark(&bar);
+        let rows = hits
+            .into_iter()
+            .enumerate()
+            .map(|(i, hit)| {
+                let mut row = Self::row(&hit.path, &hit.name, &hit.spans, hit.folder, dark);
+                row.detail = hit.detail.into();
+                if i < type_search::VISIBLE_ROWS {
+                    row.keys = format!("Ctrl+{}", i + 1).into();
+                }
+                let item = Item {
+                    path: hit.path,
+                    folder: hit.folder,
+                };
+                (row, item)
+            })
+            .collect();
+        let hint = if walking {
+            "Searching this folder..."
+        } else {
+            "No matches yet"
+        };
+        self.set_rows(Mode::Search, rows, hint);
+    }
+
+    /// Walks the panel's folder on a background thread, unless a recent walk is cached or one
+    /// is under way. The panel's rows refresh when it lands.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn walk(&self, folder: PathBuf) {
+        {
+            let mut s = self.state.borrow_mut();
+            let fresh = s
+                .walks
+                .get(&folder)
+                .is_some_and(|(at, _)| at.elapsed() < type_search::STALE);
+            if fresh || !s.walking.insert(folder.clone()) {
+                return;
+            }
+        }
+        std::thread::spawn(move || {
+            let entries = type_search::walk(
+                &folder,
+                type_search::DEPTH,
+                type_search::CAP,
+                type_search::BUDGET,
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                with_bar(|bar| bar.walked(folder, Arc::new(entries)))
+            });
+        });
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn walked(&self, folder: PathBuf, entries: Arc<Vec<Entry>>) {
+        let showing = {
+            let mut s = self.state.borrow_mut();
+            s.walking.remove(&folder);
+            s.walks.insert(folder.clone(), (Instant::now(), entries));
+            s.panel.as_ref().is_some_and(|p| p.folder.as_ref() == Some(&folder))
+        };
+        if showing && self.state.borrow().open {
+            self.show_panel();
+        }
+    }
+
     fn on_action(&self, action: &str) {
         let Some(bar) = self.window.upgrade() else {
             return;
@@ -353,24 +507,50 @@ impl BarCtl {
                 let count = self.state.borrow().items.len() as i32;
                 if count > 0 {
                     let step = if action == "up" { -1 } else { 1 };
-                    bar.set_selected((bar.get_selected() + step).rem_euclid(count));
+                    let selected = (bar.get_selected() + step).rem_euclid(count);
+                    bar.set_selected(selected);
+                    // The panel's list scrolls as little as keeps the selection in view.
+                    let first = (-bar.get_list_scroll() / bar::ROW_HEIGHT).round().max(0.0);
+                    let first = type_search::first_visible(
+                        selected as usize,
+                        first as usize,
+                        type_search::VISIBLE_ROWS,
+                    );
+                    bar.set_list_scroll(-(first as f32) * bar::ROW_HEIGHT);
                 }
             }
-            "pick" => self.pick(bar.get_selected().max(0) as usize),
+            "pick" => self.pick(bar.get_selected().max(0) as usize, false),
+            "select" => self.pick(bar.get_selected().max(0) as usize, true),
             "escape" => {
-                self.close_list();
                 #[cfg(windows)]
-                if let Some((target, _)) = self.live_target() {
-                    explorer::focus(target);
+                {
+                    if self.panel() {
+                        // Hides the panel and gives the keyboard back to its Explorer window.
+                        self.detach();
+                        return;
+                    }
+                    self.close_list();
+                    if let Some(target) = self.live_target() {
+                        explorer::focus(target);
+                    }
                 }
+                #[cfg(not(windows))]
+                self.close_list();
             }
             "quick" => {
+                if self.panel() {
+                    return;
+                }
                 if self.state.borrow().mode != Mode::Quick {
                     self.quick();
                 }
-                self.pick(0);
+                self.pick(0, false);
             }
-            _ => {}
+            number => {
+                if let Ok(n @ 1..=9) = number.parse::<usize>() {
+                    self.pick(n - 1, false);
+                }
+            }
         }
     }
 
@@ -378,15 +558,18 @@ impl BarCtl {
     fn open_list(&self, bar: &Bar) {
         let query = bar.get_query();
         if query.trim().is_empty() {
-            self.quick();
+            if !self.panel() {
+                self.quick();
+            }
         } else {
             self.on_search(query.as_str());
         }
     }
 
-    /// Opens a row: in a dialog through its file name box, in Explorer by navigating there. Only a
-    /// pick that went through is recorded.
-    fn pick(&self, index: usize) {
+    /// Opens a row. In a dialog, through its file name box. From the panel, a folder opens in its
+    /// Explorer window and a file in its app, or, with `select` (Ctrl+Enter), selected in that
+    /// window; the panel then closes. Only a pick that went through is recorded.
+    fn pick(&self, index: usize, select: bool) {
         #[cfg(windows)]
         let Some(target) = self.live_target() else {
             return;
@@ -400,9 +583,18 @@ impl BarCtl {
         }
         self.close_list();
         #[cfg(windows)]
-        let opened = Self::open(Some(target), &item);
+        let opened = if self.panel() {
+            let opened = Self::open_in_explorer(target, &item, select);
+            self.detach();
+            opened
+        } else {
+            Self::open(Some(target), &item)
+        };
         #[cfg(not(windows))]
-        let opened = Self::open(None, &item);
+        let opened = {
+            let _ = select;
+            Self::open(None, &item)
+        };
         if opened {
             record(&item.path, Origin::ExplorerBar);
         } else {
@@ -410,20 +602,13 @@ impl BarCtl {
         }
     }
 
-    /// Opens the item through the docked dialog or Explorer window, otherwise in a new Explorer
-    /// window or the file's app. Returns whether it went through.
+    /// Opens the item through the docked dialog, otherwise in a new Explorer window or the file's
+    /// app. Returns whether it went through.
     #[cfg_attr(not(windows), allow(unused_variables))]
-    fn open(target: Option<(isize, bool)>, item: &Item) -> bool {
+    fn open(dialog: Option<isize>, item: &Item) -> bool {
         #[cfg(windows)]
-        match target {
-            Some((dialog, true)) => return explorer::dialog_pick(dialog, &item.path),
-            Some((window, false)) if item.folder => {
-                if explorer::navigate(window, &item.path) {
-                    explorer::focus(window);
-                    return true;
-                }
-            }
-            _ => {}
+        if let Some(dialog) = dialog {
+            return explorer::dialog_pick(dialog, &item.path);
         }
         if item.folder {
             std::process::Command::new("explorer.exe")
@@ -436,14 +621,58 @@ impl BarCtl {
         }
     }
 
-    /// Docks under this window, keeping the typed text only when it is the same window.
+    /// The panel's pick: a folder opens in its Explorer window, a file in its app, or, with
+    /// `select`, selected in that window, which first goes to the file's folder if it shows
+    /// another one.
     #[cfg(windows)]
-    fn attach(&self, target: isize, dialog: bool) {
-        let changed = self.state.borrow().target.map(|(t, _)| t) != Some(target);
-        self.state.borrow_mut().target = Some((target, dialog));
+    fn open_in_explorer(target: isize, item: &Item, select: bool) -> bool {
+        if item.folder {
+            return explorer::navigate(target, &item.path);
+        }
+        if !select {
+            open_file(&item.path);
+            return true;
+        }
+        if explorer::select(target, &item.path) {
+            return true;
+        }
+        let Some(parent) = Path::new(&item.path).parent() else {
+            return false;
+        };
+        if !explorer::navigate(target, &parent.to_string_lossy()) {
+            return false;
+        }
+        Self::select_when_shown(target, item.path.clone(), 30);
+        true
+    }
+
+    /// Selects the file once the Explorer window shows its folder, checking every 100 ms.
+    #[cfg(windows)]
+    fn select_when_shown(target: isize, path: String, tries: u32) {
+        slint::Timer::single_shot(Duration::from_millis(100), move || {
+            if explorer::select(target, &path) {
+                return;
+            }
+            if tries == 0 {
+                log("bar: Ctrl+Enter could not select the file, its folder never showed");
+            } else {
+                Self::select_when_shown(target, path, tries - 1);
+            }
+        });
+    }
+
+    /// Docks under this Open/Save dialog, keeping the typed text only when it is the same one.
+    #[cfg(windows)]
+    fn attach(&self, target: isize) {
+        if self.panel() {
+            self.detach();
+        }
+        let changed = self.state.borrow().target != Some(target);
+        self.state.borrow_mut().target = Some(target);
         explorer::watch(target);
-        if changed {
-            if let Some(bar) = self.window.upgrade() {
+        if let Some(bar) = self.window.upgrade() {
+            bar.set_panel(false);
+            if changed {
                 bar.set_query(Default::default());
                 bar.set_query_khmer(false);
             }
@@ -451,12 +680,65 @@ impl BarCtl {
         self.close_list();
     }
 
-    /// The window the bar is docked under, while it still exists and is shown. A closed or hidden
-    /// target detaches the bar, so it never lingers on screen or acts on a dead window.
+    /// Opens the type-to-search panel in this Explorer window with the typed text, or adds the
+    /// text to the box when the panel is already open there (keys typed before it took the
+    /// keyboard).
     #[cfg(windows)]
-    fn live_target(&self) -> Option<(isize, bool)> {
+    fn typed(&self, window: isize, text: &str) {
+        let Some(bar) = self.window.upgrade() else {
+            return;
+        };
+        if !self.config.lock().is_ok_and(|c| c.explorer_type_search) {
+            return;
+        }
+        if self.panel() && self.state.borrow().target == Some(window) {
+            let query = format!("{}{text}", bar.get_query());
+            bar.set_query(query.as_str().into());
+            bar.invoke_caret_to(query.len() as i32);
+            self.on_search(&query);
+            return;
+        }
+        self.detach();
+        let folder = explorer::folder(window).map(PathBuf::from);
+        log(&format!(
+            "bar: type-to-search in {}",
+            folder
+                .as_ref()
+                .map_or("a location with no folder".into(), |f| f.display().to_string())
+        ));
+        {
+            let mut s = self.state.borrow_mut();
+            s.target = Some(window);
+            s.panel = Some(Panel {
+                folder: folder.clone(),
+                frame: explorer::frame_edges(window),
+            });
+        }
+        explorer::watch(window);
+        if let Some(folder) = folder {
+            self.walk(folder);
+        }
+        bar.set_panel(true);
+        bar.set_list_above(true);
+        bar.set_query(text.into());
+        self.on_search(text);
+        if !self.panel() {
+            return;
+        }
+        if let Some(panel) = explorer::bar_window() {
+            if !explorer::activate(panel) {
+                log("bar: the panel could not take the keyboard");
+            }
+        }
+        bar.invoke_caret_to(text.len() as i32);
+    }
+
+    /// The docked window, while it still exists and is shown. A closed or hidden target detaches
+    /// the bar, so it never lingers on screen or acts on a dead window.
+    #[cfg(windows)]
+    fn live_target(&self) -> Option<isize> {
         let target = self.state.borrow().target?;
-        if explorer::alive(target.0) {
+        if explorer::alive(target) {
             return Some(target);
         }
         log("bar: docked window closed, hiding the bar");
@@ -464,18 +746,31 @@ impl BarCtl {
         None
     }
 
+    /// Hides the bar or the panel. The panel, when it has the keyboard, first gives it back to
+    /// its Explorer window if that is still there.
     #[cfg(windows)]
     fn detach(&self) {
-        let had = self.state.borrow_mut().target.take().is_some();
-        self.state.borrow_mut().open = false;
+        let (target, panel) = {
+            let mut s = self.state.borrow_mut();
+            s.open = false;
+            (s.target.take(), s.panel.take())
+        };
         if let Some(bar) = self.window.upgrade() {
             bar.set_list_open(false);
-        }
-        if had {
-            explorer::watch(0);
-            if let Some(window) = explorer::bar_window() {
-                explorer::hide(window);
+            if panel.is_some() {
+                bar.set_query(Default::default());
+                bar.set_query_khmer(false);
             }
+        }
+        let Some(target) = target else {
+            return;
+        };
+        explorer::watch(0);
+        if let Some(window) = explorer::bar_window() {
+            if panel.is_some() && explorer::foreground() == window && explorer::restored(target) {
+                explorer::focus(target);
+            }
+            explorer::hide(window);
         }
     }
 
@@ -489,14 +784,35 @@ impl BarCtl {
         bar::button_at(x as f32 / scale, y as f32 / scale)
     }
 
-    /// Follows the foreground window: docks under File Explorer and Open/Save dialogs (each behind
-    /// its setting), opens the list when the bar itself is focused, hides otherwise and when the
-    /// docked window closes.
+    /// Follows the hook thread's reports. The bar docks under Open/Save dialogs (behind their
+    /// setting), opens its list when the bar itself is focused, and hides otherwise and when the
+    /// dialog closes. Typing in File Explorer opens the panel, which closes when it loses the
+    /// keyboard or its Explorer window moves, minimises or closes.
     #[cfg(windows)]
     pub(crate) fn on_event(&self, event: explorer::BarEvent, retry: bool) {
         use explorer::{BarEvent, Target};
         let window = match event {
-            BarEvent::Moved => return self.place(),
+            BarEvent::Typed(window, text) => return self.typed(window, &text),
+            BarEvent::Moved => {
+                let moved = {
+                    let s = self.state.borrow();
+                    match (&s.panel, s.target) {
+                        (Some(panel), Some(target)) => {
+                            Some(explorer::frame_edges(target) != panel.frame)
+                        }
+                        _ => None,
+                    }
+                };
+                match moved {
+                    Some(true) => {
+                        log("bar: the panel's Explorer window moved, closing");
+                        self.detach();
+                    }
+                    Some(false) => {}
+                    None => self.place(),
+                }
+                return;
+            }
             BarEvent::Gone => {
                 self.live_target();
                 return;
@@ -505,6 +821,9 @@ impl BarCtl {
         };
         self.state.borrow_mut().foreground = window;
         if Some(window) == explorer::bar_window() {
+            if self.panel() {
+                return;
+            }
             if let Some(bar) = self.window.upgrade() {
                 let open = self.state.borrow().open;
                 if !open && self.live_target().is_some() {
@@ -520,14 +839,9 @@ impl BarCtl {
         if explorer::own(window) {
             return self.detach();
         }
-        let (explorer_bar, dialog_bar) = self
-            .config
-            .lock()
-            .map(|c| (c.explorer_bar, c.dialog_bar))
-            .unwrap_or((false, false));
+        let dialog_bar = self.config.lock().map(|c| c.dialog_bar).unwrap_or(false);
         match explorer::classify(window) {
-            Some(Target::Explorer) if explorer_bar => self.attach(window, false),
-            Some(Target::Dialog) if dialog_bar => self.attach(window, true),
+            Some(Target::Dialog) if dialog_bar => self.attach(window),
             Some(_) => self.detach(),
             None => {
                 self.detach();
@@ -558,21 +872,55 @@ impl BarCtl {
             "history" => self.history(),
             query => {
                 bar.set_query(query.into());
-                bar.set_query_khmer(kbach_search::has_khmer(query));
-                let recent = recent_rows(query, &Config::default());
-                if let Ok(mut m) = self.model.lock() {
-                    m.set_query(query.to_string());
-                    m.apply(Message::Recent {
-                        query: query.to_string(),
-                        rows: recent,
-                    });
-                    m.apply(Message::KeywordResults {
-                        query: query.to_string(),
-                        rows: hits,
-                    });
-                }
-                self.show_search();
+                self.demo_search(query, hits);
             }
         }
+    }
+
+    /// The demo capture of the type-to-search panel (`KBACH_BAR=type`): `query` typed in File
+    /// Explorer on `folder`, with these file name results.
+    pub(crate) fn demo_panel(&self, folder: &Path, query: &str, hits: Vec<Row>) {
+        let Some(bar) = self.window.upgrade() else {
+            return;
+        };
+        let entries = type_search::walk(
+            folder,
+            type_search::DEPTH,
+            type_search::CAP,
+            Duration::from_secs(5),
+        );
+        {
+            let mut s = self.state.borrow_mut();
+            s.walks
+                .insert(folder.to_path_buf(), (Instant::now(), Arc::new(entries)));
+            s.panel = Some(Panel {
+                folder: Some(folder.to_path_buf()),
+                frame: Edges::default(),
+            });
+        }
+        bar.set_panel(true);
+        bar.set_list_above(true);
+        bar.set_query(query.into());
+        self.demo_search(query, hits);
+        bar.invoke_caret_to(query.len() as i32);
+    }
+
+    fn demo_search(&self, query: &str, hits: Vec<Row>) {
+        if let Some(bar) = self.window.upgrade() {
+            bar.set_query_khmer(kbach_search::has_khmer(query));
+        }
+        let recent = recent_rows(query, &Config::default());
+        if let Ok(mut m) = self.model.lock() {
+            m.set_query(query.to_string());
+            m.apply(Message::Recent {
+                query: query.to_string(),
+                rows: recent,
+            });
+            m.apply(Message::KeywordResults {
+                query: query.to_string(),
+                rows: hits,
+            });
+        }
+        self.show_search();
     }
 }

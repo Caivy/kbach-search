@@ -1,5 +1,7 @@
 // The Explorer bar: a 36 px search row, and a list of rows while `list-open`, under the row or,
-// with `list-above`, over it. The interface of `Bar` is fixed; Rust depends on it.
+// with `list-above`, over it. With `panel` it is File Explorer's type-to-search panel instead:
+// 440 px wide, the list always above the box, no buttons, the kbach mark at the box's right.
+// The list scrolls past `list-height`. The interface of `Bar` is fixed; Rust depends on it.
 import { Theme } from "theme.slint";
 import { FileIcon, Clipped, Glyph } from "widgets.slint";
 import { Palette } from "std-widgets.slint";
@@ -116,11 +118,45 @@ component BarList inherits VerticalLayout {
     }
 }
 
+// The list, scrolling when its rows pass `list-height` (the panel's tenth row and on).
+component ScrollingList inherits Flickable {
+    in property <[BarRow]> rows;
+    in property <string> hint;
+    in property <int> selected;
+    callback pick(int);
+    content-height: list.preferred-height;
+    list := BarList {
+        width: root.width;
+        rows: root.rows;
+        hint: root.hint;
+        selected: root.selected;
+        pick(i) => {
+            root.pick(i);
+        }
+    }
+}
+
+// The kbach mark at the right of the panel's box.
+component Mark inherits Rectangle {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background: Theme.accent;
+    Text {
+        text: "k";
+        color: white;
+        font-size: 13px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component Bar inherits Window {
     title: "kbach-search bar";
     no-frame: true;
     background: transparent;
-    width: 480px;
+    width: root.panel ? 440px : 480px;
     height: 38px + (root.list-open ? root.list-height : 0px);
     default-font-family: Theme.latin-font;
     callback apply-theme(bool);
@@ -130,6 +166,8 @@ export component Bar inherits Window {
     in property <bool> list-open;
     in property <length> list-height;
     in property <bool> list-above;
+    in property <bool> panel;
+    in-out property <length> list-scroll;
     in-out property <int> selected;
     in-out property <string> query;
     in property <bool> query-khmer;
@@ -138,6 +176,12 @@ export component Bar inherits Window {
     callback pick(int);
     callback history();
     callback options();
+    // Focuses the box with the caret at this byte offset.
+    callback caret-to(int);
+    caret-to(offset) => {
+        input.focus();
+        input.set-selection-offsets(offset, offset);
+    }
     forward-focus: input;
 
     Rectangle {
@@ -151,7 +195,14 @@ export component Bar inherits Window {
             capture-key-pressed(event) => {
                 if event.text == Key.UpArrow { root.action("up"); return accept; }
                 if event.text == Key.DownArrow { root.action("down"); return accept; }
+                if event.modifiers.control && event.text == Key.Return { root.action("select"); return accept; }
                 if event.text == Key.Return { root.action("pick"); return accept; }
+                if event.modifiers.control && (event.text == "1" || event.text == "2" || event.text == "3"
+                    || event.text == "4" || event.text == "5" || event.text == "6" || event.text == "7"
+                    || event.text == "8" || event.text == "9") {
+                    root.action(event.text);
+                    return accept;
+                }
                 if event.text == Key.Escape { root.action("escape"); return accept; }
                 if event.modifiers.control && event.text == "g" { root.action("quick"); return accept; }
                 return reject;
@@ -160,7 +211,9 @@ export component Bar inherits Window {
                 padding: 1px;
                 spacing: 0px;
                 alignment: start;
-                if root.list-open && root.list-above: BarList {
+                if root.list-open && root.list-above: ScrollingList {
+                    height: root.list-height - 1px;
+                    content-y <=> root.list-scroll;
                     rows: root.rows;
                     hint: root.hint;
                     selected: root.selected;
@@ -172,13 +225,13 @@ export component Bar inherits Window {
                 Rectangle {
                     height: 36px;
                     HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 4px;
+                        padding-left: root.panel ? 14px : 10px;
+                        padding-right: root.panel ? 9px : 4px;
                         spacing: 8px;
-                        Glyph { width: 16px; font-size: 14px; text: "\u{E721}"; color: Theme.faint; }
+                        if !root.panel: Glyph { width: 16px; font-size: 14px; text: "\u{E721}"; color: Theme.faint; }
                         Rectangle {
                             horizontal-stretch: 1;
-                            if root.query == "": Text {
+                            if root.query == "" && !root.panel: Text {
                                 width: parent.width;
                                 height: parent.height;
                                 text: "Jump to a folder or file";
@@ -204,7 +257,7 @@ export component Bar inherits Window {
                                 }
                             }
                         }
-                        VerticalLayout {
+                        if !root.panel: VerticalLayout {
                             alignment: center;
                             IconButton {
                                 glyph: "\u{E81C}";
@@ -213,7 +266,7 @@ export component Bar inherits Window {
                                 }
                             }
                         }
-                        VerticalLayout {
+                        if !root.panel: VerticalLayout {
                             alignment: center;
                             IconButton {
                                 glyph: "\u{E90F}";
@@ -222,10 +275,16 @@ export component Bar inherits Window {
                                 }
                             }
                         }
+                        if root.panel: VerticalLayout {
+                            alignment: center;
+                            Mark { }
+                        }
                     }
                 }
                 if root.list-open && !root.list-above: Rectangle { height: 1px; background: Theme.divider; }
-                if root.list-open && !root.list-above: BarList {
+                if root.list-open && !root.list-above: ScrollingList {
+                    height: root.list-height - 1px;
+                    content-y <=> root.list-scroll;
                     rows: root.rows;
                     hint: root.hint;
                     selected: root.selected;

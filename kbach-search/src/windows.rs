@@ -71,6 +71,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             )),
             _ => {}
         }
+        // A key typed into a File Explorer folder opens the type-to-search panel instead.
+        if wparam.0 == WM_KEYDOWN as usize && super::explorer::take_key(key.vkCode, key.scanCode) {
+            return LRESULT(1);
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
