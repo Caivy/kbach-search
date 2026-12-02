@@ -267,10 +267,24 @@ fn browser_window(browser: &IWebBrowser2) -> isize {
     unsafe { browser.HWND() }.map_or(0, |h| h.0)
 }
 
-/// The folders open in File Explorer windows, from `IShellWindows`. Locations with no file path,
-/// such as This PC, are left out.
+/// Top-level windows, topmost first: `EnumWindows` walks the z-order from the top down.
+fn z_order() -> Vec<isize> {
+    unsafe extern "system" fn add(window: HWND, list: LPARAM) -> windows::core::BOOL {
+        let list = unsafe { &mut *(list.0 as *mut Vec<isize>) };
+        list.push(window.0 as isize);
+        true.into()
+    }
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut list as *mut Vec<isize> as isize));
+    }
+    list
+}
+
+/// The folders open in File Explorer windows, from `IShellWindows`, the most recently active
+/// window first. Locations with no file path, such as This PC, are left out.
 pub fn open_folders() -> Vec<OpenFolder> {
-    shell_windows()
+    let mut folders: Vec<OpenFolder> = shell_windows()
         .iter()
         .filter_map(|browser| {
             let url = unsafe { browser.LocationURL() }.ok()?.to_string();
@@ -288,7 +302,9 @@ pub fn open_folders() -> Vec<OpenFolder> {
                 path,
             })
         })
-        .collect()
+        .collect();
+    kbach_search::bar::sort_by_z_order(&mut folders, |f| f.window, &z_order());
+    folders
 }
 
 /// Navigates this File Explorer window to a folder, through `IWebBrowser2::Navigate2`.

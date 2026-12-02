@@ -85,6 +85,17 @@ pub fn file_name_hits(rows: Vec<Row>) -> Vec<Row> {
     rows.into_iter().filter(|row| row.rank.filename).collect()
 }
 
+/// Orders items by their window's place in `z_order` (top-level windows, topmost first), so the
+/// most recently active comes first. Windows `z_order` leaves out go last, in their given order.
+pub fn sort_by_z_order<T>(items: &mut [T], window: impl Fn(&T) -> isize, z_order: &[isize]) {
+    items.sort_by_key(|item| {
+        z_order
+            .iter()
+            .position(|&w| w == window(item))
+            .unwrap_or(usize::MAX)
+    });
+}
+
 /// Converts an Explorer file URL to a Windows path.
 pub fn file_url_to_path(url: &str) -> Option<String> {
     let (scheme, path) = url.split_once(':')?;
@@ -196,6 +207,14 @@ mod tests {
         .map(|row| row.id)
         .collect();
         assert_eq!(ids, ["Khmer chr.txt", "khmer-chr notes.docx"]);
+    }
+
+    #[test]
+    fn z_order_puts_the_most_recently_active_window_first() {
+        // Created in the order 10, 20, 30, 40; 30 was used last, then 10; 40 is not listed.
+        let mut folders = [(10, "a"), (20, "b"), (30, "c"), (40, "d")];
+        sort_by_z_order(&mut folders, |f| f.0, &[99, 30, 7, 10, 20]);
+        assert_eq!(folders.map(|f| f.1), ["c", "a", "b", "d"]);
     }
 
     #[test]
