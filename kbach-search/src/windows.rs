@@ -1,5 +1,5 @@
 //! Native summon hook and single-instance lifetime.
-use kbach_search::{KeyEvent, SummonDetector};
+use kbach_search::{Gesture, KeyEvent, SummonDetector};
 use std::{
     sync::{Mutex, OnceLock},
     time::Instant,
@@ -29,24 +29,76 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             VK_RCONTROL.0 as u32,
         ]
         .contains(&key.vkCode);
+        let up = wparam.0 == WM_KEYUP as usize || wparam.0 == WM_SYSKEYUP as usize;
         let event = if !ctrl {
             KeyEvent::Other
-        } else if wparam.0 == WM_KEYUP as usize || wparam.0 == WM_SYSKEYUP as usize {
+        } else if up {
             KeyEvent::CtrlUp
+        // The hook runs before the key state updates: this is Ctrl's state before this press.
+        } else if GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
+            KeyEvent::CtrlRepeat
         } else {
             KeyEvent::CtrlDown
         };
-        if let Some(d) = DETECTOR.get() {
-            if let Ok(mut d) = d.lock() {
-                if d.on_key(event, Instant::now()) {
-                    if let Some(tx) = EVENTS.get() {
-                        tx(Summon::Toggle);
-                    }
+        let gesture = DETECTOR
+            .get()
+            .and_then(|d| d.lock().ok())
+            .map(|mut d| d.on_key(event, Instant::now()));
+        let injected = key.flags.contains(LLKHF_INJECTED);
+        match gesture {
+            Some(Gesture::Summon) => {
+                if let Some(tx) = EVENTS.get() {
+                    tx(Summon::Toggle);
                 }
             }
+            Some(Gesture::Tap) => log_soon(format!(
+                "summon: Ctrl tap{}",
+                if injected { " (injected)" } else { "" }
+            )),
+            // Names the key that ate a double Ctrl: any key between the two presses, or a
+            // synthetic one during the first press (typed Ctrl shortcuts are not logged).
+            Some(Gesture::Cancelled { between }) if between || injected => log_soon(format!(
+                "summon: double Ctrl cut short by vk 0x{:02X} {} (scan 0x{:X}, flags 0x{:X}) {}",
+                key.vkCode,
+                if up { "up" } else { "down" },
+                key.scanCode,
+                key.flags.0,
+                if between {
+                    "between the presses"
+                } else {
+                    "during the first press"
+                },
+            )),
+            _ => {}
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+/// Logs from another thread: the keyboard hook must return quickly.
+fn log_soon(message: String) {
+    std::thread::spawn(move || super::log(&message));
+}
+/// Whether this process runs as administrator. Input a non-elevated process injects is dropped
+/// while an elevated window is in front, so it never reaches the keyboard hook then.
+fn elevated() -> bool {
+    use windows::Win32::Security::*;
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        );
+        let _ = CloseHandle(token);
+        read.is_ok() && elevation.TokenIsElevated != 0
+    }
 }
 pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Instance> {
     // The running instance shows itself through Slint. Showing its window from here with
@@ -80,7 +132,10 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
         });
         match hook {
             Ok(hook) => {
-                super::log("summon: keyboard hook installed");
+                super::log(&format!(
+                    "summon: keyboard hook installed, elevated={}",
+                    elevated()
+                ));
                 // The Explorer bar's WinEvent hooks share this thread's message loop.
                 super::explorer::install_hooks();
                 let _ = ready.send(Ok(()));

@@ -312,17 +312,33 @@ impl LauncherModel {
         }
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyEvent {
     CtrlDown,
+    /// Ctrl went down while it was already down: auto-repeat, or the other Ctrl key.
+    CtrlRepeat,
     CtrlUp,
     Other,
+}
+/// What one key event did to a double Ctrl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    None,
+    /// A lone Ctrl press and release: the first half of a double Ctrl.
+    Tap,
+    /// Another key came during the first Ctrl press or, with `between`, within 350 ms after its
+    /// release, and cut the double Ctrl short.
+    Cancelled { between: bool },
+    /// The second Ctrl press of a double Ctrl.
+    Summon,
 }
 #[derive(Default)]
 enum SummonState {
     #[default]
     Idle,
     Down,
+    /// Held long enough to auto-repeat, or chorded with the other Ctrl key: not a tap.
+    Held,
     Released(Instant),
 }
 #[derive(Default)]
@@ -330,16 +346,24 @@ pub struct SummonDetector {
     state: SummonState,
 }
 impl SummonDetector {
-    pub fn on_key(&mut self, event: KeyEvent, now: Instant) -> bool {
-        let fire = matches!((&self.state,event), (SummonState::Released(t),KeyEvent::CtrlDown) if now.saturating_duration_since(*t) <= Duration::from_millis(350));
-        self.state = match (&self.state, event) {
-            (_, KeyEvent::Other) => SummonState::Idle,
-            (SummonState::Idle, KeyEvent::CtrlDown) => SummonState::Down,
-            (SummonState::Down, KeyEvent::CtrlUp) => SummonState::Released(now),
-            (SummonState::Released(_), KeyEvent::CtrlDown) if !fire => SummonState::Down,
-            _ => SummonState::Idle,
+    pub fn on_key(&mut self, event: KeyEvent, now: Instant) -> Gesture {
+        use SummonState::*;
+        let recent = |t: &Instant| now.saturating_duration_since(*t) <= Duration::from_millis(350);
+        let (state, gesture) = match (&self.state, event) {
+            (Released(t), KeyEvent::CtrlDown) if recent(t) => (Idle, Gesture::Summon),
+            (Released(t), KeyEvent::Other) if recent(t) => {
+                (Idle, Gesture::Cancelled { between: true })
+            }
+            (Down, KeyEvent::Other) => (Idle, Gesture::Cancelled { between: false }),
+            (_, KeyEvent::Other) => (Idle, Gesture::None),
+            (_, KeyEvent::CtrlRepeat) => (Held, Gesture::None),
+            (Down, KeyEvent::CtrlUp) => (Released(now), Gesture::Tap),
+            (_, KeyEvent::CtrlUp) => (Idle, Gesture::None),
+            // A fresh press, also after a press whose release the hook never saw: Ctrl was up.
+            (_, KeyEvent::CtrlDown) => (Down, Gesture::None),
         };
-        fire
+        self.state = state;
+        gesture
     }
 }
 #[cfg(test)]
@@ -505,36 +529,88 @@ mod tests {
         assert!(launcher.accepts_preview(&tab));
     }
 
-    #[test]
-    fn summon_requires_release_and_no_intervening_key() {
+    /// Feeds the events 10 ms apart and returns what each did.
+    fn gestures(events: &[KeyEvent]) -> Vec<Gesture> {
         let t = Instant::now();
         let mut d = SummonDetector::default();
-        assert!(!d.on_key(KeyEvent::CtrlDown, t));
-        assert!(!d.on_key(KeyEvent::CtrlUp, t));
-        assert!(d.on_key(KeyEvent::CtrlDown, t + Duration::from_millis(350)));
+        events
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| d.on_key(e, t + Duration::from_millis(10 * i as u64)))
+            .collect()
+    }
+
+    #[test]
+    fn summon_requires_release_and_no_intervening_key() {
+        use KeyEvent::*;
+        let t = Instant::now();
+        let mut d = SummonDetector::default();
+        assert_eq!(d.on_key(CtrlDown, t), Gesture::None);
+        assert_eq!(d.on_key(CtrlUp, t), Gesture::Tap);
+        assert_eq!(
+            d.on_key(CtrlDown, t + Duration::from_millis(350)),
+            Gesture::Summon
+        );
         for sequence in [
-            vec![
-                KeyEvent::CtrlDown,
-                KeyEvent::CtrlDown,
-                KeyEvent::CtrlUp,
-                KeyEvent::CtrlDown,
-            ],
-            vec![
-                KeyEvent::CtrlDown,
-                KeyEvent::CtrlUp,
-                KeyEvent::Other,
-                KeyEvent::CtrlDown,
-            ],
+            // Held until it repeats, an odd or even number of times, then released.
+            vec![CtrlDown, CtrlRepeat, CtrlUp, CtrlDown],
+            vec![CtrlDown, CtrlRepeat, CtrlRepeat, CtrlUp, CtrlDown],
+            vec![CtrlDown, CtrlUp, Other, CtrlDown],
+            vec![CtrlDown, Other, CtrlUp, CtrlDown],
         ] {
-            let mut d = SummonDetector::default();
-            for e in sequence {
-                assert!(!d.on_key(e, t));
-            }
+            assert!(
+                !gestures(&sequence).contains(&Gesture::Summon),
+                "{sequence:?}"
+            );
         }
         let mut d = SummonDetector::default();
-        d.on_key(KeyEvent::CtrlDown, t);
-        d.on_key(KeyEvent::CtrlUp, t);
-        assert!(!d.on_key(KeyEvent::CtrlDown, t + Duration::from_millis(351)));
+        d.on_key(CtrlDown, t);
+        d.on_key(CtrlUp, t);
+        assert_eq!(
+            d.on_key(CtrlDown, t + Duration::from_millis(351)),
+            Gesture::None
+        );
+    }
+
+    #[test]
+    fn a_ctrl_release_the_hook_missed_does_not_eat_the_next_double_ctrl() {
+        use KeyEvent::*;
+        // The first press's release never reached the hook; Ctrl was up again by the next press.
+        assert_eq!(
+            gestures(&[CtrlDown, CtrlDown, CtrlUp, CtrlDown]).last(),
+            Some(&Gesture::Summon)
+        );
+    }
+
+    #[test]
+    fn keys_that_cut_a_double_ctrl_short_are_reported() {
+        use KeyEvent::*;
+        assert_eq!(
+            gestures(&[CtrlDown, CtrlUp, Other, CtrlDown]),
+            [
+                Gesture::None,
+                Gesture::Tap,
+                Gesture::Cancelled { between: true },
+                Gesture::None
+            ]
+        );
+        assert_eq!(
+            gestures(&[CtrlDown, Other, CtrlUp]),
+            [
+                Gesture::None,
+                Gesture::Cancelled { between: false },
+                Gesture::None
+            ]
+        );
+        // A key long after a lone tap cuts nothing short.
+        let t = Instant::now();
+        let mut d = SummonDetector::default();
+        d.on_key(CtrlDown, t);
+        d.on_key(CtrlUp, t);
+        assert_eq!(
+            d.on_key(Other, t + Duration::from_millis(351)),
+            Gesture::None
+        );
     }
 }
 
