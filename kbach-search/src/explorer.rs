@@ -11,7 +11,10 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
         System::{Com::*, Threading::GetCurrentProcessId, Variant::VARIANT},
-        UI::{Accessibility::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::*, Input::KeyboardAndMouse::IsWindowEnabled, Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -244,21 +247,73 @@ pub fn place(bar: isize, target: isize, width: i32, row_height: i32, list_height
     }
 }
 
-/// Hides the bar and drops its owner, so closing the old target never takes the bar with it.
+/// Hides the bar and drops its owner, so closing the old target never takes the bar with it. A
+/// bar in the foreground hands activation on as it hides: a hidden foreground window keeps the
+/// keyboard, and the summon hook then never sees a Ctrl tap. Otherwise nothing is activated.
 pub fn hide(bar: isize) {
     let bar = hwnd(bar);
     unsafe {
-        let _ = SetWindowPos(
-            bar,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-        );
+        if GetForegroundWindow() == bar {
+            // SW_HIDE activates the window Windows picks next; if it picks none, take the
+            // topmost window that can have the keyboard.
+            let _ = ShowWindow(bar, SW_HIDE);
+            if GetForegroundWindow() == bar {
+                if let Some(next) = next_window() {
+                    let _ = SetForegroundWindow(next);
+                }
+            }
+            let now = GetForegroundWindow();
+            super::log(&format!(
+                "bar: hidden while in front, foreground now {}",
+                if now == bar {
+                    "still the bar".to_string()
+                } else if now.is_invalid() {
+                    "none".to_string()
+                } else {
+                    class_name(now)
+                }
+            ));
+        } else {
+            let _ = SetWindowPos(
+                bar,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
         SetWindowLongPtrW(bar, GWLP_HWNDPARENT, 0);
     }
+}
+
+/// The topmost window that can take the keyboard: shown, enabled, not minimised, cloaked or a
+/// tool window, and not one of this process's.
+fn next_window() -> Option<HWND> {
+    z_order().into_iter().map(hwnd).find(|&window| unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        IsWindowVisible(window).as_bool()
+            && IsWindowEnabled(window).as_bool()
+            && !IsIconic(window).as_bool()
+            && style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize == 0
+            && !cloaked(window)
+            && !own(window.0 as isize)
+    })
+}
+
+/// Hidden by DWM though visible to Windows, such as a window on another virtual desktop.
+fn cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let found = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    found.is_ok() && cloaked != 0
 }
 
 /// Gives the keyboard back to the target.
