@@ -1,6 +1,6 @@
 # Listary-style redesign
 
-Goal: kbach-search looks and feels like Listary, light theme first. Settings move into a separate Options window. Recently opened files and folders are remembered and rank first when the query loosely matches them. A small launcher bar docks under File Explorer and Open/Save dialogs.
+Goal: kbach-search looks and feels like Listary, light theme first. Settings move into a separate Options window. Recently opened files and folders are remembered and rank first when the query loosely matches them. A small launcher bar docks under Open/Save dialogs, and typing in a File Explorer folder opens a search panel in that window.
 
 Reference screenshots (Listary 6): `docs/plan/listary-ref/*.png`.
 
@@ -87,14 +87,33 @@ Config gains (serde defaults, so old files still load): `theme` (default Light),
 
 ## 5. Explorer bar
 
-A third Slint window `Bar`, no frame, 480 px wide: a 36 px row with a search box and two buttons (history clock, Options wrench), and a results list below it that appears when the box has focus (up to 8 rows, 32 px each).
+One Slint window, `Bar` (no frame), in two modes. Under Open/Save dialogs it is a 480 px search bar. In File Explorer it is a type-to-search panel that typing opens. The bar no longer docks under File Explorer windows.
 
-- Native side (`windows.rs` or a new `explorer.rs`): `SetWinEventHook` for `EVENT_SYSTEM_FOREGROUND` and `EVENT_OBJECT_LOCATIONCHANGE`, out of context, on the hook thread that already pumps messages. Targets: Explorer windows (`CabinetWClass`) and Open/Save dialogs (`#32770` with a file name edit, control id 1148, inside `ComboBoxEx32`), each behind its config toggle.
-- Placement: owned by the target (`GWLP_HWNDPARENT`), so it follows its z-order and hides when it minimises. Centred under the target's bottom edge; if the work area has no room, inside the bottom edge. It hides when the foreground becomes anything other than the target or the bar.
-- Empty box with focus: "Quick switch" rows for the folders open in Explorer windows (`IShellWindows`), the first labelled `Ctrl+G`.
-- Typing: history matches (files and folders) plus filename search results (keyword only, no meaning search). The search worker takes `SearchRequest { surface: Launcher | Bar, query, meaning }` and replies to that surface's own `LauncherModel`.
-- History button: a popup with a "Folder" section then a "File" section from the history (`listary-ref/history-menu.png`).
-- Picking a row: in a dialog, write the path into the file name edit and press its OK button, which navigates into a folder or picks a file; in Explorer, navigate that window to a folder via `IWebBrowser2::Navigate2`, or open a file. Record the pick with origin `ExplorerBar`. Esc returns focus to the target.
+### Open/Save dialogs
+
+A 480 px window: a 36 px row with a search box and two buttons (history clock, Options wrench), and a results list that appears when the box has focus (up to 8 rows, 32 px each).
+
+- Native side (`explorer.rs`): out-of-context `SetWinEventHook` for `EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_DESTROY` and `EVENT_OBJECT_HIDE`, on the summon hook thread, which already pumps messages. Targets: Open/Save dialogs (`#32770` with a file name edit, control id 1148, inside `ComboBoxEx32`), behind `dialog_bar`.
+- Placement: owned by the dialog (`GWLP_HWNDPARENT`), so it follows its z-order and hides when it minimises. Centred under the dialog's bottom edge, or inside that edge when the work area has no room. The list opens below the row, or above it when there is no room below; the row stays put. The bar hides when the foreground becomes anything other than the dialog or the bar, and when the dialog closes. A bar that hides while in front hands activation on, so it never stays the hidden foreground window.
+- Empty box with focus: "Quick switch" rows for the folders open in Explorer windows (`IShellWindows`), the first labelled `Ctrl+G`. A click on the history or tools button that also focuses the bar does that button's action, not the quick list.
+- Typing: history matches (files and folders) plus file name search results (keyword only, no meaning search). The search worker takes `SearchRequest { surface: Launcher | Bar, query, meaning }` and replies to that surface's own `LauncherModel`.
+- History button: a "Folder" section then a "File" section from the history (`listary-ref/history-menu.png`).
+- Picking a row writes the path into the file name edit and presses OK, which navigates into a folder or picks a file. Recorded with origin `ExplorerBar`. Esc returns focus to the dialog.
+
+### Type to search in File Explorer
+
+Typing a letter while browsing a folder in File Explorer opens a 440 px panel inside that window's bottom-right corner: the search box at the bottom holding the typed text, the kbach mark at its right, and results above it, best match nearest the top, `Ctrl+1..9` on the right, matched letters in the accent.
+
+- Trigger, in the low-level keyboard hook (`windows.rs`, asking `explorer::take_key`): a key down with no Ctrl, Alt or Win held, while the foreground window is `CabinetWClass` and `GetGUIThreadInfo` on its thread reports the focus in the file list (the `DirectUIHWND` under `SHELLDLL_DefView`). Never from the address bar, the search box, a rename `Edit`, the navigation pane or a menu. The key is translated with `ToUnicodeEx` in the Explorer thread's layout (`GetKeyboardLayout`), so a Khmer layout types Khmer, and must give visible characters (not Space, the Khmer zero-width space, Enter, Tab, Backspace or Esc). The hook swallows the key, so Explorer's own type-to-select does not also fire, and posts the text to the UI thread. Behind `explorer_type_search` (default true), which replaces `explorer_bar`; old config files load through a serde alias.
+- Panel: the `Bar` window with `panel` set, using the list-above layout. Placed 16 px inside the right and bottom edges of the Explorer window's visible frame (`DWMWA_EXTENDED_FRAME_BOUNDS`), cut to the work area, and growing upward as results arrive. Owned by the Explorer window. It takes the keyboard with the typed text in the box and the caret after it; keys typed before it is in front join the box. Esc, losing the keyboard, or the Explorer window moving, minimising or closing hides it. When it had the keyboard, it gives it back to Explorer first.
+- Results, deduplicated by path, 9 rows in view and the rest scrolling, at most 50:
+  1. Entries of the Explorer window's folder (`IShellWindows`, the active tab's `LocationURL`), fuzzy-matched with `history::fuzzy`, no path shown. A location with no file path, such as This PC, has none.
+  2. Entries of its subfolders, breadth-first to depth 3, at most 5,000 entries and 150 ms, walked on a background thread and cached per folder for 30 s. The path shown is relative to the folder.
+  3. History matches, then file name hits from the index, with middle-elided absolute folders.
+  Groups 1 and 2 are each ranked by fuzzy score.
+- Actions: Enter navigates the Explorer window to a folder (`IWebBrowser2::Navigate2`) or opens a file. Ctrl+Enter selects a file in that window (`IShellFolderViewDual::SelectItem`), first navigating to its folder if the window shows another. Ctrl+1..9 picks a row. Picks are recorded with origin `ExplorerBar`.
+
+Options > Explorer bar: "Type to search in File Explorer" (`explorer_type_search`) and "Show the bar under Open and Save dialogs" (`dialog_bar`).
 
 ## Delivery
 

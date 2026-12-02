@@ -1,6 +1,6 @@
 # Listary-style redesign: verification
 
-Evidence for the five commits on `feat/listary-redesign`. The spec is [docs/plan/listary-style-redesign.md](../../plan/listary-style-redesign.md); the reference screenshots are in `docs/plan/listary-ref/`.
+Evidence for the commits on `feat/listary-redesign`: the five spec sections, then the type-to-search panel that replaced the bar docked under File Explorer. The spec is [docs/plan/listary-style-redesign.md](../../plan/listary-style-redesign.md); the reference screenshots are in `docs/plan/listary-ref/`.
 
 All screenshots were captured on Linux with the demo corpus (`demo/corpus`) and a made-up demo history. Segoe Fluent Icons and Segoe MDL2 Assets do not exist on this host, so glyphs (search, footer buttons, Options nav icons) show as placeholder shapes. Windows renders the real glyphs.
 
@@ -77,6 +77,20 @@ A third Slint window, `Bar` (480 px, no frame), docks under File Explorer window
 ![Bar results for a query](5-bar-search.png)
 `5-bar-search.png` (`KBACH_BAR=ការ`): two history matches under "Recent" above a file name hit under "Files", with the match spans in the accent colour.
 
+## Type to search in File Explorer: `691cc9f`
+
+The bar no longer docks under File Explorer windows. Typing a letter in an Explorer folder's file list opens a 440 px panel inside that window's bottom-right corner: the `Bar` window with `panel` set, its list above the box. The keyboard hook (`explorer::take_key`) checks for File Explorer in front with the keyboard in its file list (`GetGUIThreadInfo`: the `DirectUIHWND` under `SHELLDLL_DefView`) and no Ctrl, Alt or Win held. It translates the key with the Explorer thread's layout and swallows it. The panel lists the folder's own entries, then its subfolders' (breadth-first to depth 3, at most 5,000 entries and 150 ms, on a background thread, cached per folder), then history matches and file name hits, one row per path. Enter navigates or opens, Ctrl+Enter selects the file in that Explorer window, Ctrl+1..9 picks a row. `explorer_type_search` replaces `explorer_bar`, which still loads.
+
+Two fixes to the dialog bar landed just before it: `66ea126` hands activation on when the bar hides while in front, so double Ctrl keeps working, and `494968c` lets a click on the history or tools button do its action on the first click.
+
+![Type-to-search panel for "d"](6-type-search.png)
+`6-type-search.png` (`KBACH_BAR=type`): "d" typed in File Explorer on a demo copy of kbach-search's install folder. The box is at the bottom with the kbach mark on its right. Above it, best match first: the folder's own DirectML.dll, onnxruntime.dll, onnxruntime_providers_shared.dll, pdfium.dll, models, PDFium-LICENSE.txt and README.txt with no path, then model.onnx with the relative path `models/granite-r1-107m` (`models\granite-r1-107m` on Windows), then WKing D20.png from the history with its middle-elided absolute folder. Ctrl+1..9 on the right, matched letters in the accent. The capture is 550x419 physical px at scale 1.25: 440 px wide.
+
+![Options, Explorer bar page](6-options-explorer-bar.png)
+`6-options-explorer-bar.png` (`KBACH_OPTIONS=4`): "Type to search in File Explorer" and "Show the bar under Open and Save dialogs".
+
+The dialog bar's captures (`KBACH_BAR=history KBACH_BAR_ABOVE=1`, `KBACH_BAR=ការ`) render the same as at `494968c`. `5-bar-search.png` predates `d5d18ce`, so it still shows a content match under "Files" that the bar now leaves out.
+
 ## Spec deviations
 
 Commits 1 to 4:
@@ -97,6 +111,16 @@ Commit 5:
 - On Windows the bar is shown once at startup and hidden natively, so Slint keeps it alive; from then on `ShowWindow`/`SetWindowPos` show and hide it.
 - No Windows run of the bar was possible from this Linux host: hooks, placement, `IShellWindows`, `Navigate2` and the dialog pick are build-checked against windows 0.61.3 only. The Linux captures cover the bar's markup and list logic.
 
+Type to search:
+
+- The panel's local rows are ranked by fuzzy score, as the spec asks, so for "d" the `.dll` matches come before `models`, `PDFium-LICENSE.txt` and `README.txt`. The reference screenshot lists the same rows alphabetically.
+- Every subsequence match of the folder and its subfolders is listed, as in the reference ("models" for "d"), not only those above the history's 0.5 match bar. The history and index rows keep their own bars.
+- There is no kbach logo asset, so the kbach mark is a 20 px accent square with a white "k", the colour of the tray icon.
+- The panel hands the keyboard back to Explorer only when it had it. When the user switches to another app, the panel hides without pulling focus back to Explorer.
+- Ctrl+1..9 always label the first nine rows; scrolling does not renumber them.
+- Explorer's tabs share one window. The panel, navigation and selection use the active tab: the first `ShellTabWindowClass` child, matched to its browser through `IShellBrowser::GetWindow`.
+- The panel's hook, focus check, placement, activation and the `IShellFolderViewDual` selection are build-checked only. No Windows run was possible from this host.
+
 ## Reproduce the screenshots
 
 Build the debug binary, then run from `kbach-search/`:
@@ -116,21 +140,20 @@ KBACH_SCREENSHOT=../docs/verification/listary/2-launcher-results.png \
 | `KBACH_DARK` | Apply the dark theme. |
 | `KBACH_ACTIONS` | Open the Actions list for the selected row. |
 | `KBACH_OPTIONS=<page>` | Capture the Options window on that page: 0 General, 1 Appearance, 2 File search, 3 Launcher, 4 Explorer bar, 5 About. |
-| `KBACH_BAR=quick\|history\|<query>` | Capture the Explorer bar: quick-switch list, history list, or the results for `<query>`. |
+| `KBACH_BAR=quick\|history\|<query>` | Capture the dialog bar: quick-switch list, history list, or the results for `<query>`. |
+| `KBACH_BAR=type` | Capture the type-to-search panel: `KBACH_DEMO_QUERY` (default `d`) typed in a demo folder made under the temp folder. |
 | `KBACH_BAR_ABOVE` | With `KBACH_BAR`, open the bar's list above its search row. |
 
 Set `SLINT_BACKEND=winit-software` for the Options and bar captures. With the default femtovg renderer, `take_snapshot` fails for those windows on this host.
 
 ## Test and build output
 
-`cargo test -p kbach-search`:
+At `691cc9f`. `cargo test -p kbach-search`:
 
 ```
-warning: `kbach-search` (lib test) generated 1 warning
-warning: `kbach-search` (bin "kbach-search" test) generated 1 warning
-    Finished `test` profile [unoptimized] target(s) in 2.48s
+    Finished `test` profile [unoptimized] target(s) in 0.50s
      Running unittests src/lib.rs (target/debug/build/kbach-search/e2ce21d575bffb55/out/kbach_search-e2ce21d575bffb55)
-test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
      Running unittests src/main.rs (target/debug/build/kbach-search/120509f2c351dfa7/out/kbach_search-120509f2c351dfa7)
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -140,18 +163,17 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 ```
      Running unittests src/lib.rs (target/debug/build/kbach-core/c06f6504ccff4fc3/out/kbach_core-c06f6504ccff4fc3)
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
      Running tests/locations.rs (target/debug/build/kbach-core/c6c86ca144075432/out/locations-c6c86ca144075432)
 test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
      Running tests/ref_vectors.rs (target/debug/build/kbach-core/a38a11ad468d2798/out/ref_vectors-a38a11ad468d2798)
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.52s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.58s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
 `cargo xwin build --locked --release -p kbach-search --target x86_64-pc-windows-msvc` (the one warning is the `slint!` edition notice, also on `main`):
 
 ```
-
 warning: `kbach-search` (bin "kbach-search") generated 1 warning
-    Finished `release` profile [optimized] target(s) in 29.71s
+    Finished `release` profile [optimized] target(s) in 32.85s
 ```
