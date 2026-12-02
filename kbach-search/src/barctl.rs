@@ -169,10 +169,13 @@ impl BarCtl {
             let Some(bar) = self.window.upgrade() else {
                 return;
             };
-            let s = self.state.borrow();
-            let (Some((target, _)), Some(window)) = (s.target, explorer::bar_window()) else {
+            let Some((target, _)) = self.live_target() else {
                 return;
             };
+            let Some(window) = explorer::bar_window() else {
+                return;
+            };
+            let s = self.state.borrow();
             let scale = bar.window().scale_factor();
             let height = bar::window_height(s.items.len(), s.headers, s.hint, s.open);
             explorer::place(
@@ -352,7 +355,7 @@ impl BarCtl {
             "escape" => {
                 self.close_list();
                 #[cfg(windows)]
-                if let Some((target, _)) = self.state.borrow().target {
+                if let Some((target, _)) = self.live_target() {
                     explorer::focus(target);
                 }
             }
@@ -379,6 +382,10 @@ impl BarCtl {
     /// Opens a row: in a dialog through its file name box, in Explorer by navigating there, and
     /// records the pick.
     fn pick(&self, index: usize) {
+        #[cfg(windows)]
+        let Some(target) = self.live_target() else {
+            return;
+        };
         let Some(item) = self.state.borrow().items.get(index).cloned() else {
             return;
         };
@@ -389,14 +396,14 @@ impl BarCtl {
         }
         self.close_list();
         #[cfg(windows)]
-        match self.state.borrow().target {
-            Some((dialog, true)) => {
+        match target {
+            (dialog, true) => {
                 if !explorer::dialog_pick(dialog, &item.path) {
                     log("bar: dialog pick failed");
                 }
                 return;
             }
-            Some((window, false)) if item.folder => {
+            (window, false) if item.folder => {
                 if explorer::navigate(window, &item.path) {
                     explorer::focus(window);
                     return;
@@ -428,6 +435,19 @@ impl BarCtl {
         self.close_list();
     }
 
+    /// The window the bar is docked under, while it still exists and is shown. A closed or hidden
+    /// target detaches the bar, so it never lingers on screen or acts on a dead window.
+    #[cfg(windows)]
+    fn live_target(&self) -> Option<(isize, bool)> {
+        let target = self.state.borrow().target?;
+        if explorer::alive(target.0) {
+            return Some(target);
+        }
+        log("bar: docked window closed, hiding the bar");
+        self.detach();
+        None
+    }
+
     #[cfg(windows)]
     fn detach(&self) {
         let had = self.state.borrow_mut().target.take().is_some();
@@ -444,18 +464,24 @@ impl BarCtl {
     }
 
     /// Follows the foreground window: docks under File Explorer and Open/Save dialogs (each behind
-    /// its setting), opens the list when the bar itself is focused, hides otherwise.
+    /// its setting), opens the list when the bar itself is focused, hides otherwise and when the
+    /// docked window closes.
     #[cfg(windows)]
     pub(crate) fn on_event(&self, event: explorer::BarEvent, retry: bool) {
         use explorer::{BarEvent, Target};
         let window = match event {
             BarEvent::Moved => return self.place(),
+            BarEvent::Gone => {
+                self.live_target();
+                return;
+            }
             BarEvent::Foreground(window) => window,
         };
         self.state.borrow_mut().foreground = window;
         if Some(window) == explorer::bar_window() {
             if let Some(bar) = self.window.upgrade() {
-                if !self.state.borrow().open && self.state.borrow().target.is_some() {
+                let open = self.state.borrow().open;
+                if !open && self.live_target().is_some() {
                     self.open_list(&bar);
                 }
             }

@@ -1,6 +1,6 @@
 //! The Explorer bar's native side: which window it docks under, where it goes, and what picking a
-//! row does there. The hook thread only reports foreground changes and moves of the watched
-//! window; the UI thread decides what to do with them.
+//! row does there. The hook thread only reports foreground changes, and moves and closes of the
+//! watched window; the UI thread decides what to do with them.
 use std::sync::{
     atomic::{AtomicIsize, Ordering},
     OnceLock,
@@ -22,6 +22,8 @@ pub enum BarEvent {
     Foreground(isize),
     /// The watched window moved or resized.
     Moved,
+    /// The watched window was destroyed or hidden.
+    Gone,
 }
 
 /// The windows the bar docks under.
@@ -38,11 +40,16 @@ pub fn on_events(events: impl Fn(BarEvent) + Send + Sync + 'static) {
     let _ = EVENTS.set(Box::new(events));
 }
 
-/// Out-of-context WinEvent hooks for foreground changes and window moves. Call on a thread that
-/// pumps messages: the callbacks arrive through its message loop.
+/// Out-of-context WinEvent hooks for foreground changes, and moves and closes of the watched
+/// window. Call on a thread that pumps messages: the callbacks arrive through its message loop.
 pub fn install_hooks() {
     unsafe {
-        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_LOCATIONCHANGE] {
+        for event in [
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_HIDE,
+        ] {
             let hook = SetWinEventHook(event, event, None, Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
             if hook.is_invalid() {
                 super::log(&format!("explorer bar: WinEvent hook {event} failed"));
@@ -65,19 +72,26 @@ unsafe extern "system" fn win_event(
         return;
     };
     let handle = hwnd.0 as isize;
-    if event == EVENT_SYSTEM_FOREGROUND && handle != 0 {
-        send(BarEvent::Foreground(handle));
-    } else if event == EVENT_OBJECT_LOCATIONCHANGE
-        && object == OBJID_WINDOW.0
-        && child == CHILDID_SELF as i32
-        && handle != 0
-        && handle == WATCHED.load(Ordering::Relaxed)
+    if handle == 0 {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        return send(BarEvent::Foreground(handle));
+    }
+    if object != OBJID_WINDOW.0
+        || child != CHILDID_SELF as i32
+        || handle != WATCHED.load(Ordering::Relaxed)
     {
-        send(BarEvent::Moved);
+        return;
+    }
+    match event {
+        EVENT_OBJECT_LOCATIONCHANGE => send(BarEvent::Moved),
+        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => send(BarEvent::Gone),
+        _ => {}
     }
 }
 
-/// Reports moves of this window (0 for none).
+/// Reports moves and closes of this window (0 for none).
 pub fn watch(target: isize) {
     WATCHED.store(target, Ordering::Relaxed);
 }
@@ -105,6 +119,12 @@ pub fn classify(window: isize) -> Option<Target> {
 /// A dialog whose controls may not exist yet when it first comes to the front.
 pub fn maybe_dialog(window: isize) -> bool {
     class_name(hwnd(window)) == "#32770"
+}
+
+/// The window still exists and is shown (a minimised window counts as shown).
+pub fn alive(window: isize) -> bool {
+    let window = hwnd(window);
+    unsafe { IsWindow(Some(window)).as_bool() && IsWindowVisible(window).as_bool() }
 }
 
 /// The window in the foreground now, or 0 for none.
