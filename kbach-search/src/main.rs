@@ -1741,6 +1741,20 @@ impl OptionsCtl {
         if let Err(e) = window.show() {
             log(&format!("options: {e}"));
         }
+        self.frame_theme(window.global::<Theme>().get_dark());
+    }
+
+    /// Matches the native title bar to the app's theme. The first show makes the native window on
+    /// the next event loop turn, so a missing window is retried once.
+    fn frame_theme(&self, dark: bool) {
+        #[cfg(windows)]
+        if !native::frame_theme("Options", dark) {
+            slint::Timer::single_shot(Duration::from_millis(50), move || {
+                native::frame_theme("Options", dark);
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = dark;
     }
 
     fn close(&self) {
@@ -1828,6 +1842,7 @@ impl OptionsCtl {
         let dark = dark_theme(new.theme);
         launcher.invoke_apply_theme(dark);
         window.invoke_apply_theme(dark);
+        self.frame_theme(dark);
         with_bar(|b| b.apply_theme(dark));
         launcher.set_has_locations(!new.locations.is_empty());
         if reindex {

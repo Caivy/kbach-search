@@ -281,13 +281,17 @@ pub fn recentre(width: i32) {
 pub fn focused() -> bool {
     launcher_window().is_some_and(|w| w == unsafe { GetForegroundWindow() })
 }
-/// This process's launcher window. Matching the title alone also finds an Explorer window open on
-/// a folder named kbach-search.
+/// This process's launcher window.
 fn launcher_window() -> Option<HWND> {
+    own_window(w!("kbach-search"))
+}
+/// This process's window with this title. Matching the title alone also finds, say, an Explorer
+/// window open on a folder named kbach-search.
+fn own_window(title: windows::core::PCWSTR) -> Option<HWND> {
     let me = unsafe { GetCurrentProcessId() };
     let mut after = None;
     loop {
-        let window = unsafe { FindWindowExW(None, after, None, w!("kbach-search")) }.ok()?;
+        let window = unsafe { FindWindowExW(None, after, None, title) }.ok()?;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
         if pid == me {
@@ -295,6 +299,26 @@ fn launcher_window() -> Option<HWND> {
         }
         after = Some(window);
     }
+}
+
+/// Draws the title bar of this process's window `title` light or dark to match the app's theme
+/// instead of Windows' own. Returns false when that window does not exist (yet).
+pub fn frame_theme(title: &str, dark: bool) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let Some(window) = own_window(windows::core::PCWSTR(title.as_ptr())) else {
+        return false;
+    };
+    let value = i32::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&value as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+    true
 }
 
 pub fn volume_size(path: &std::path::Path) -> u64 {
