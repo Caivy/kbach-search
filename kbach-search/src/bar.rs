@@ -84,6 +84,36 @@ pub fn list_side(
     }
 }
 
+/// The bar window's width (logical px).
+pub const WIDTH: f32 = 480.0;
+
+/// The search row's buttons, from the right end of the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    History,
+    Tools,
+}
+
+/// Which button of the collapsed bar is under this point, in logical px from the window's
+/// top-left corner. Mirrors bar.slint: a 1 px border, 4 px right padding, two 28 px buttons 8 px
+/// apart, centred in the 36 px row.
+pub fn button_at(x: f32, y: f32) -> Option<Button> {
+    const SIZE: f32 = 28.0;
+    let top = 1.0 + (BOX_HEIGHT - 2.0 - SIZE) / 2.0;
+    if !(top..=top + SIZE).contains(&y) {
+        return None;
+    }
+    let tools = WIDTH - 1.0 - 4.0 - SIZE;
+    let history = tools - 8.0 - SIZE;
+    if (tools..=tools + SIZE).contains(&x) {
+        Some(Button::Tools)
+    } else if (history..=history + SIZE).contains(&x) {
+        Some(Button::History)
+    } else {
+        None
+    }
+}
+
 /// Holds the latest pending search for each surface.
 #[derive(Default, Debug)]
 pub struct Pending {
@@ -248,6 +278,20 @@ mod tests {
             list_side(250, 38, 300, 0, 400),
             ListSide { above: true, y: 0 }
         );
+    }
+
+    #[test]
+    fn button_at_finds_the_history_and_tools_buttons_only() {
+        assert_eq!(button_at(461.0, 19.0), Some(Button::Tools));
+        assert_eq!(button_at(447.0, 5.0), Some(Button::Tools));
+        assert_eq!(button_at(425.0, 19.0), Some(Button::History));
+        assert_eq!(button_at(411.0, 33.0), Some(Button::History));
+        // The search box, the gap between the buttons, the border and the row's edges.
+        assert_eq!(button_at(200.0, 19.0), None);
+        assert_eq!(button_at(443.0, 19.0), None);
+        assert_eq!(button_at(478.0, 19.0), None);
+        assert_eq!(button_at(461.0, 2.0), None);
+        assert_eq!(button_at(461.0, 36.0), None);
     }
 
     #[test]

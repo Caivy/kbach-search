@@ -183,7 +183,7 @@ impl BarCtl {
             let above = explorer::place(
                 window,
                 target,
-                physical(480.0),
+                physical(bar::WIDTH),
                 row,
                 physical(height) - row,
             );
@@ -479,6 +479,16 @@ impl BarCtl {
         }
     }
 
+    /// The bar's button under the cursor as the bar comes to the front: the click that brought it
+    /// there is that button's, so its own action follows instead of the quick list. Opening the
+    /// list mid-click would move the button from under the cursor, and the click would be lost.
+    #[cfg(windows)]
+    fn button_under_cursor(bar: &Bar, window: isize) -> Option<bar::Button> {
+        let scale = bar.window().scale_factor();
+        let (x, y) = explorer::cursor_in(window)?;
+        bar::button_at(x as f32 / scale, y as f32 / scale)
+    }
+
     /// Follows the foreground window: docks under File Explorer and Open/Save dialogs (each behind
     /// its setting), opens the list when the bar itself is focused, hides otherwise and when the
     /// docked window closes.
@@ -498,7 +508,11 @@ impl BarCtl {
             if let Some(bar) = self.window.upgrade() {
                 let open = self.state.borrow().open;
                 if !open && self.live_target().is_some() {
-                    self.open_list(&bar);
+                    if let Some(button) = Self::button_under_cursor(&bar, window) {
+                        log(&format!("bar: focused by the {button:?} button, no quick list"));
+                    } else {
+                        self.open_list(&bar);
+                    }
                 }
             }
             return;

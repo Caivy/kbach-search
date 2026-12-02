@@ -130,6 +130,15 @@ pub fn alive(window: isize) -> bool {
     unsafe { IsWindow(Some(window)).as_bool() && IsWindowVisible(window).as_bool() }
 }
 
+/// The cursor in this window's client area, in physical px from its top-left corner.
+pub fn cursor_in(window: isize) -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        ScreenToClient(hwnd(window), &mut point).as_bool().then_some((point.x, point.y))
+    }
+}
+
 /// The window in the foreground now, or 0 for none.
 pub fn foreground() -> isize {
     unsafe { GetForegroundWindow() }.0 as isize
