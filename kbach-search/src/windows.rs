@@ -75,6 +75,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if wparam.0 == WM_KEYDOWN as usize && super::explorer::take_key(key.vkCode, key.scanCode) {
             return LRESULT(1);
         }
+        // The bar's picks check for the press that asked for them.
+        if wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize {
+            super::explorer::note_press(key.vkCode, injected);
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }

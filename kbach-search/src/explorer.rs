@@ -1,11 +1,14 @@
 //! The Explorer bar's native side: which window it docks under, where it goes, what picking a
 //! row does there, and when typing in File Explorer opens the type-to-search panel. The hook
-//! thread only reports foreground changes, moves and closes of the watched window, and typed
-//! text; the UI thread decides what to do with them.
+//! thread only reports foreground changes, moves and closes of the watched window, and keys
+//! typed for the panel; the UI thread decides what to do with them.
 use kbach_search::type_search::{self, Edges};
-use std::sync::{
-    atomic::{AtomicBool, AtomicIsize, Ordering},
-    OnceLock,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::Instant,
 };
 use windows::{
     core::{w, Interface, BSTR, HSTRING, PCWSTR},
@@ -30,8 +33,21 @@ pub enum BarEvent {
     Moved,
     /// The watched window was destroyed or hidden.
     Gone,
-    /// Text typed into this File Explorer window's file list, for the type-to-search panel.
-    Typed(isize, String),
+    /// A key typed into this File Explorer window, for the type-to-search panel.
+    Typed(isize, Typing),
+}
+
+/// A key the hook took from File Explorer for the type-to-search panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typing {
+    /// Text: opens the panel, or joins its box.
+    Text(String),
+    /// Keys the panel acts on, taken only while it opens, before it holds the keyboard.
+    Backspace,
+    Enter,
+    Escape,
+    Up,
+    Down,
 }
 
 /// The windows the bar docks under.
@@ -44,6 +60,28 @@ pub enum Target {
 static EVENTS: OnceLock<Box<dyn Fn(BarEvent) + Send + Sync>> = OnceLock::new();
 static WATCHED: AtomicIsize = AtomicIsize::new(0);
 static TYPE_SEARCH: AtomicBool = AtomicBool::new(false);
+/// This process's bar window, once `bar_window` has found it.
+static BAR: AtomicIsize = AtomicIsize::new(0);
+/// The File Explorer window a type-to-search panel is opening in (0 for none), and when the hook
+/// last took a key typed there (`now`). Until the panel holds the keyboard, the hook takes that
+/// window's typing whether it lands in Explorer or already in the bar, so a burst of keys
+/// reaches the box in order.
+static OPENING: AtomicIsize = AtomicIsize::new(0);
+static OPENING_AT: AtomicU64 = AtomicU64::new(0);
+/// The hook stops taking keys for a panel this long after the last one it took (ms), in case the
+/// panel never reports that it holds the keyboard.
+const OPENING_FOR: u64 = 2000;
+/// Per virtual key, its last press while the bar was in front, for the bar's picks to check:
+/// `now` shifted left one bit, the low bit set for injected input; 0 for none since the last pick.
+static PRESSED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// How long a press stays good for a pick (ms): the UI thread may be busy for a moment.
+const PRESS_FOR: u64 = 3000;
+
+/// Milliseconds since this process first asked, never 0.
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
 
 /// Follows the "Type to search in File Explorer" setting.
 pub fn set_type_search(on: bool) {
@@ -51,27 +89,52 @@ pub fn set_type_search(on: bool) {
 }
 
 /// The keyboard hook asks this of every key press: true when the key types into File Explorer's
-/// file list, in which case its text has gone to the UI thread for the type-to-search panel and
-/// the hook swallows it, so Explorer's own type-to-select never also acts on it.
+/// file list, or into the panel opening for it, in which case it has gone to the UI thread for
+/// the type-to-search panel and the hook swallows it, so Explorer's own type-to-select never
+/// also acts on it.
 pub fn take_key(vk: u32, scan: u32) -> bool {
     if !TYPE_SEARCH.load(Ordering::Relaxed) {
         return false;
     }
-    let (Some((window, text)), Some(send)) = (typed(vk, scan), EVENTS.get()) else {
+    let (Some((window, typing)), Some(send)) = (typed(vk, scan), EVENTS.get()) else {
         return false;
     };
-    send(BarEvent::Typed(window, text));
+    send(BarEvent::Typed(window, typing));
     true
 }
 
-/// The text this key press types, and the File Explorer window it types into, when the keyboard
-/// is in that window's file list and no Ctrl, Alt or Win key is held. The text comes from the
-/// Explorer thread's keyboard layout, so a Khmer layout types Khmer. Called from the keyboard
-/// hook: quick user32 calls only, and the non-Explorer case returns after the first two.
-fn typed(vk: u32, scan: u32) -> Option<(isize, String)> {
+/// The hook keeps taking this File Explorer window's typing for the panel opening in it.
+pub fn take_typing_for(window: isize) {
+    OPENING_AT.store(now(), Ordering::Relaxed);
+    OPENING.store(window, Ordering::Relaxed);
+}
+
+/// The panel holds the keyboard, or closed: keys go where Windows sends them again.
+pub fn stop_taking_typing() {
+    OPENING.store(0, Ordering::Relaxed);
+}
+
+/// The File Explorer window a panel is opening in, while the foreground is that window or the
+/// bar and the last key taken for it is recent.
+fn opening(foreground: HWND) -> Option<isize> {
+    let window = OPENING.load(Ordering::Relaxed);
+    let fresh = now().saturating_sub(OPENING_AT.load(Ordering::Relaxed)) < OPENING_FOR;
+    let foreground = foreground.0 as isize;
+    (window != 0 && fresh && (foreground == window || foreground == BAR.load(Ordering::Relaxed)))
+        .then_some(window)
+}
+
+/// What this key press types and the File Explorer window it types into, when the keyboard is in
+/// that window's file list and no Ctrl, Alt or Win key is held: visible text only, which opens
+/// the panel. While a panel opens for a window, every key typed there or in the bar that the
+/// panel uses: any text, Backspace, Enter, Esc and the arrows. The text comes from the Explorer
+/// thread's keyboard layout, so a Khmer layout types Khmer. Called from the keyboard hook: quick
+/// user32 calls only, and the non-Explorer case returns after the first two.
+fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
     unsafe {
-        let window = GetForegroundWindow();
-        if class_name(window) != "CabinetWClass" {
+        let foreground = GetForegroundWindow();
+        let opening = opening(foreground);
+        if opening.is_none() && class_name(foreground) != "CabinetWClass" {
             return None;
         }
         if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
@@ -80,41 +143,138 @@ fn typed(vk: u32, scan: u32) -> Option<(isize, String)> {
         {
             return None;
         }
+        let window = match opening {
+            // The user moved the keyboard to the address bar, the search box or the like.
+            Some(window)
+                if window == foreground.0 as isize && keyboard_in(foreground) == Focus::Control =>
+            {
+                return None
+            }
+            // Explorer's focus may read as the bar's or as none while the panel takes it.
+            Some(window) => window,
+            None if keyboard_in(foreground) == Focus::FileList => foreground.0 as isize,
+            None => return None,
+        };
+        if opening.is_some() {
+            let key = match VIRTUAL_KEY(vk as u16) {
+                VK_BACK => Some(Typing::Backspace),
+                VK_RETURN => Some(Typing::Enter),
+                VK_ESCAPE => Some(Typing::Escape),
+                VK_UP => Some(Typing::Up),
+                VK_DOWN => Some(Typing::Down),
+                _ => None,
+            };
+            if let Some(key) = key {
+                OPENING_AT.store(now(), Ordering::Relaxed);
+                return Some((window, key));
+            }
+        }
+        let thread = GetWindowThreadProcessId(hwnd(window), None);
+        let text = key_text(vk, scan, thread)?;
+        if opening.is_some() {
+            if !type_search::joins_search(&text) {
+                return None;
+            }
+            OPENING_AT.store(now(), Ordering::Relaxed);
+        } else {
+            if !type_search::starts_search(&text) {
+                return None;
+            }
+            take_typing_for(window);
+        }
+        Some((window, Typing::Text(text)))
+    }
+}
+
+/// Where a File Explorer window's thread has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    /// Its file list, with no menu or move under way.
+    FileList,
+    /// Another of its controls, or a menu or move under way.
+    Control,
+    /// No window of it.
+    Outside,
+}
+
+fn keyboard_in(window: HWND) -> Focus {
+    unsafe {
         let thread = GetWindowThreadProcessId(window, None);
         let mut info = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        GetGUIThreadInfo(thread, &mut info).ok()?;
+        if GetGUIThreadInfo(thread, &mut info).is_err() {
+            return Focus::Outside;
+        }
         let busy = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
         let focus = info.hwndFocus;
-        if (info.flags & busy).0 != 0 || focus.is_invalid() || !IsChild(window, focus).as_bool() {
-            return None;
+        if (info.flags & busy).0 != 0 {
+            return Focus::Control;
+        }
+        if focus.is_invalid() || !IsChild(window, focus).as_bool() {
+            return Focus::Outside;
         }
         let parent = GetAncestor(focus, GA_PARENT);
-        if !type_search::in_file_list("CabinetWClass", &class_name(focus), &class_name(parent)) {
-            return None;
-        }
-        let text = if vk == VK_PACKET.0 as u32 {
-            // Input injected as Unicode carries its character in the scan code.
-            String::from_utf16_lossy(&[scan as u16])
+        if type_search::in_file_list("CabinetWClass", &class_name(focus), &class_name(parent)) {
+            Focus::FileList
         } else {
-            let mut keys = [0u8; 256];
-            if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
-                keys[VK_SHIFT.0 as usize] = 0x80;
-            }
-            if GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 {
-                keys[VK_CAPITAL.0 as usize] = 1;
-            }
-            let mut buffer = [0u16; 8];
-            // Flag 4 leaves the keyboard state alone, so a dead key still composes in Explorer.
-            let len = ToUnicodeEx(vk, scan, &keys, &mut buffer, 4, Some(GetKeyboardLayout(thread)));
-            if len <= 0 {
-                return None;
-            }
-            String::from_utf16_lossy(&buffer[..len as usize])
-        };
-        type_search::starts_search(&text).then_some((window.0 as isize, text))
+            Focus::Control
+        }
+    }
+}
+
+/// The text this key types in this thread's keyboard layout, with Shift and Caps Lock as they
+/// are now.
+fn key_text(vk: u32, scan: u32, thread: u32) -> Option<String> {
+    if vk == VK_PACKET.0 as u32 {
+        // Input injected as Unicode carries its character in the scan code.
+        return Some(String::from_utf16_lossy(&[scan as u16]));
+    }
+    unsafe {
+        let mut keys = [0u8; 256];
+        if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+            keys[VK_SHIFT.0 as usize] = 0x80;
+        }
+        if GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 {
+            keys[VK_CAPITAL.0 as usize] = 1;
+        }
+        let mut buffer = [0u16; 8];
+        // Flag 4 leaves the keyboard state alone, so a dead key still composes in Explorer.
+        let len = ToUnicodeEx(vk, scan, &keys, &mut buffer, 4, Some(GetKeyboardLayout(thread)));
+        (len > 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
+    }
+}
+
+/// The keyboard hook reports every key press it lets through; those made while the bar is in
+/// front are kept for `took_press`.
+pub fn note_press(vk: u32, injected: bool) {
+    let bar = BAR.load(Ordering::Relaxed);
+    if bar == 0 || vk > 255 || unsafe { GetForegroundWindow() }.0 as isize != bar {
+        return;
+    }
+    PRESSED[vk as usize].store(now() << 1 | injected as u64, Ordering::Relaxed);
+}
+
+/// How the keyboard pressed one of these keys in the bar, within the last few seconds: true for
+/// injected input. Takes the press, so each press makes at most one pick. None when the keyboard
+/// pressed none of them.
+pub fn took_press(keys: &[VIRTUAL_KEY]) -> Option<bool> {
+    keys.iter().find_map(|key| {
+        let press = PRESSED.get(key.0 as usize)?.swap(0, Ordering::Relaxed);
+        (press != 0 && now().saturating_sub(press >> 1) < PRESS_FOR).then_some(press & 1 == 1)
+    })
+}
+
+/// The cursor is over this window, with nothing in front of it there.
+pub fn cursor_over(window: isize) -> bool {
+    let mut point = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut point).is_err() {
+            return false;
+        }
+        let under = WindowFromPoint(point);
+        !under.is_invalid() && GetAncestor(under, GA_ROOT) == hwnd(window)
     }
 }
 
@@ -261,8 +421,12 @@ fn child(parent: HWND, class: PCWSTR) -> Option<HWND> {
     unsafe { FindWindowExW(Some(parent), None, class, PCWSTR::null()) }.ok()
 }
 
-/// This process's bar window.
+/// This process's bar window. Found once, then kept: Slint keeps the one window for the run.
 pub fn bar_window() -> Option<isize> {
+    let kept = BAR.load(Ordering::Relaxed);
+    if kept != 0 && unsafe { IsWindow(Some(hwnd(kept))) }.as_bool() {
+        return Some(kept);
+    }
     let me = unsafe { GetCurrentProcessId() };
     let mut after = None;
     loop {
@@ -270,6 +434,7 @@ pub fn bar_window() -> Option<isize> {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
         if pid == me {
+            BAR.store(window.0 as isize, Ordering::Relaxed);
             return Some(window.0 as isize);
         }
         after = Some(window);

@@ -28,6 +28,33 @@ struct Item {
     folder: bool,
 }
 
+/// What asked for a pick. The log names it, and on Windows each must trace back to the user's
+/// own key press or click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    Enter,
+    CtrlEnter,
+    /// Enter typed in File Explorer while the panel opened, which the keyboard hook passed on.
+    TypedEnter,
+    Click,
+    /// Ctrl+1..9.
+    CtrlNumber(usize),
+    CtrlG,
+}
+
+impl std::fmt::Display for Trigger {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Trigger::Enter => write!(f, "enter"),
+            Trigger::CtrlEnter => write!(f, "ctrl+enter"),
+            Trigger::TypedEnter => write!(f, "enter typed as the panel opened"),
+            Trigger::Click => write!(f, "click"),
+            Trigger::CtrlNumber(n) => write!(f, "ctrl+{n}"),
+            Trigger::CtrlG => write!(f, "ctrl+g"),
+        }
+    }
+}
+
 /// The type-to-search panel's Explorer folder and frame.
 #[derive(Debug)]
 struct Panel {
@@ -36,7 +63,21 @@ struct Panel {
     /// The frame the panel was placed in: the panel closes when the window moves.
     #[cfg_attr(not(windows), allow(dead_code))]
     frame: Edges,
+    /// When it opened, and whether it already took the keyboard back from a File Explorer
+    /// window that took it right after.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    opened: Instant,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    retaken: bool,
+    /// Enter typed as the panel opened, before its folder walk landed: the pick waits for it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    enter_waits: bool,
 }
+
+/// How soon after the panel opens a File Explorer window taking the keyboard back counts as that
+/// window finishing its own activation, not the user clicking it.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RETAKE: Duration = Duration::from_millis(1000);
 
 #[derive(Debug)]
 struct State {
@@ -118,7 +159,7 @@ impl BarCtl {
         let c = ctl.clone();
         window.on_action(move |a| c.on_action(a.as_str()));
         let c = ctl.clone();
-        window.on_pick(move |i| c.pick(i.max(0) as usize, false));
+        window.on_pick(move |i| c.pick(i.max(0) as usize, false, Trigger::Click));
         let c = ctl.clone();
         window.on_history(move || c.history());
         window.on_options(move || options.open(Some(4)));
@@ -483,14 +524,24 @@ impl BarCtl {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn walked(&self, folder: PathBuf, entries: Arc<Vec<Entry>>) {
-        let showing = {
+        let (showing, enter) = {
             let mut s = self.state.borrow_mut();
             s.walking.remove(&folder);
             s.walks.insert(folder.clone(), (Instant::now(), entries));
-            s.panel.as_ref().is_some_and(|p| p.folder.as_ref() == Some(&folder))
+            match s.panel.as_mut() {
+                Some(panel) if panel.folder.as_ref() == Some(&folder) => {
+                    (true, std::mem::take(&mut panel.enter_waits))
+                }
+                _ => (false, false),
+            }
         };
         if showing && self.state.borrow().open {
             self.show_panel();
+        }
+        if enter {
+            if let Some(bar) = self.window.upgrade() {
+                self.pick(bar.get_selected().max(0) as usize, false, Trigger::TypedEnter);
+            }
         }
     }
 
@@ -519,8 +570,8 @@ impl BarCtl {
                     bar.set_list_scroll(-(first as f32) * bar::ROW_HEIGHT);
                 }
             }
-            "pick" => self.pick(bar.get_selected().max(0) as usize, false),
-            "select" => self.pick(bar.get_selected().max(0) as usize, true),
+            "pick" => self.pick(bar.get_selected().max(0) as usize, false, Trigger::Enter),
+            "select" => self.pick(bar.get_selected().max(0) as usize, true, Trigger::CtrlEnter),
             "escape" => {
                 #[cfg(windows)]
                 {
@@ -544,11 +595,11 @@ impl BarCtl {
                 if self.state.borrow().mode != Mode::Quick {
                     self.quick();
                 }
-                self.pick(0, false);
+                self.pick(0, false, Trigger::CtrlG);
             }
             number => {
                 if let Ok(n @ 1..=9) = number.parse::<usize>() {
-                    self.pick(n - 1, false);
+                    self.pick(n - 1, false, Trigger::CtrlNumber(n));
                 }
             }
         }
@@ -568,8 +619,10 @@ impl BarCtl {
 
     /// Opens a row. In a dialog, through its file name box. From the panel, a folder opens in its
     /// Explorer window and a file in its app, or, with `select` (Ctrl+Enter), selected in that
-    /// window; the panel then closes. Only a pick that went through is recorded.
-    fn pick(&self, index: usize, select: bool) {
+    /// window; the panel then closes. The log names what asked for the pick, and a pick that no
+    /// key press or click of the user's asked for is refused. Only a pick that went through is
+    /// recorded.
+    fn pick(&self, index: usize, select: bool, trigger: Trigger) {
         #[cfg(windows)]
         let Some(target) = self.live_target() else {
             return;
@@ -577,6 +630,20 @@ impl BarCtl {
         let Some(item) = self.state.borrow().items.get(index).cloned() else {
             return;
         };
+        match Self::asked(trigger) {
+            Ok(how) => log(&format!(
+                "bar: pick row {} by {trigger}{how}: {}",
+                index + 1,
+                item.path
+            )),
+            Err(missing) => {
+                log(&format!(
+                    "bar: refused a pick of row {} by {trigger}: {missing}",
+                    index + 1
+                ));
+                return;
+            }
+        }
         if let Some(bar) = self.window.upgrade() {
             bar.set_query(Default::default());
             bar.set_query_khmer(false);
@@ -599,6 +666,48 @@ impl BarCtl {
             record(&item.path, Origin::ExplorerBar);
         } else {
             log("bar: pick did not go through, not recorded");
+        }
+    }
+
+    /// Whether the user asked for a pick by this trigger: the keyboard hook saw the key pressed in
+    /// the bar, or the cursor is over the bar for a click. Ok holds a note for the log (injected
+    /// input), Err what was missing. Off Windows every pick is the demo's own.
+    fn asked(trigger: Trigger) -> Result<&'static str, &'static str> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                VIRTUAL_KEY, VK_NUMPAD0, VK_RETURN,
+            };
+            let press = |keys: &[VIRTUAL_KEY], missing| match explorer::took_press(keys) {
+                Some(true) => Ok(", injected key"),
+                Some(false) => Ok(""),
+                None => Err(missing),
+            };
+            match trigger {
+                Trigger::Enter | Trigger::CtrlEnter => {
+                    press(&[VK_RETURN], "the keyboard pressed no Enter in the bar")
+                }
+                Trigger::CtrlNumber(n) => press(
+                    &[VIRTUAL_KEY(b'0' as u16 + n as u16), VIRTUAL_KEY(VK_NUMPAD0.0 + n as u16)],
+                    "the keyboard pressed no such number in the bar",
+                ),
+                Trigger::CtrlG => {
+                    press(&[VIRTUAL_KEY(b'G' as u16)], "the keyboard pressed no G in the bar")
+                }
+                Trigger::TypedEnter => Ok(""),
+                Trigger::Click => {
+                    if explorer::bar_window().is_some_and(explorer::cursor_over) {
+                        Ok("")
+                    } else {
+                        Err("the cursor is not over the bar")
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = trigger;
+            Ok("")
         }
     }
 
@@ -680,25 +789,80 @@ impl BarCtl {
         self.close_list();
     }
 
-    /// Opens the type-to-search panel in this Explorer window with the typed text, or adds the
-    /// text to the box when the panel is already open there (keys typed before it took the
-    /// keyboard).
+    /// A key the hook took from this File Explorer window: text opens the type-to-search panel
+    /// there, or, with the panel already open there, the key acts on it as it would once the
+    /// panel holds the keyboard (keys typed before it did).
     #[cfg(windows)]
-    fn typed(&self, window: isize, text: &str) {
+    fn typed(&self, window: isize, typing: explorer::Typing) {
+        if self.panel() && self.state.borrow().target == Some(window) {
+            self.panel_key(typing);
+        } else if let explorer::Typing::Text(text) = typing {
+            self.open_panel(window, &text);
+        } else {
+            log(&format!(
+                "bar: {typing:?} typed as the panel opened came after it closed, dropped"
+            ));
+        }
+        self.settle_keyboard();
+    }
+
+    /// A key typed for the open panel before it held the keyboard.
+    #[cfg(windows)]
+    fn panel_key(&self, typing: explorer::Typing) {
+        use explorer::Typing;
+        let Some(bar) = self.window.upgrade() else {
+            return;
+        };
+        let edit = |change: &dyn Fn(&mut String)| {
+            let mut query = bar.get_query().to_string();
+            change(&mut query);
+            bar.set_query(query.as_str().into());
+            bar.invoke_caret_to(query.len() as i32);
+            self.on_search(&query);
+        };
+        match typing {
+            Typing::Text(text) => edit(&|query| query.push_str(&text)),
+            Typing::Backspace => edit(&|query| {
+                query.pop();
+            }),
+            Typing::Enter => {
+                let waits = {
+                    let mut s = self.state.borrow_mut();
+                    let walking = s
+                        .panel
+                        .as_ref()
+                        .and_then(|p| p.folder.clone())
+                        .is_some_and(|f| s.walking.contains(&f));
+                    if let Some(panel) = s.panel.as_mut() {
+                        panel.enter_waits = walking;
+                    }
+                    walking
+                };
+                if waits {
+                    log("bar: Enter typed before the folder walk landed, picking once it does");
+                } else {
+                    self.pick(bar.get_selected().max(0) as usize, false, Trigger::TypedEnter);
+                }
+            }
+            Typing::Escape => self.on_action("escape"),
+            Typing::Up => self.on_action("up"),
+            Typing::Down => self.on_action("down"),
+        }
+    }
+
+    /// Opens the type-to-search panel in this Explorer window with the typed text.
+    #[cfg(windows)]
+    fn open_panel(&self, window: isize, text: &str) {
         let Some(bar) = self.window.upgrade() else {
             return;
         };
         if !self.config.lock().is_ok_and(|c| c.explorer_type_search) {
             return;
         }
-        if self.panel() && self.state.borrow().target == Some(window) {
-            let query = format!("{}{text}", bar.get_query());
-            bar.set_query(query.as_str().into());
-            bar.invoke_caret_to(query.len() as i32);
-            self.on_search(&query);
-            return;
-        }
         self.detach();
+        // Closing another panel stopped the hook taking keys; this one needs them until it holds
+        // the keyboard.
+        explorer::take_typing_for(window);
         let folder = explorer::folder(window).map(PathBuf::from);
         log(&format!(
             "bar: type-to-search in {}",
@@ -712,6 +876,9 @@ impl BarCtl {
             s.panel = Some(Panel {
                 folder: folder.clone(),
                 frame: explorer::frame_edges(window),
+                opened: Instant::now(),
+                retaken: false,
+                enter_waits: false,
             });
         }
         explorer::watch(window);
@@ -731,6 +898,46 @@ impl BarCtl {
             }
         }
         bar.invoke_caret_to(text.len() as i32);
+    }
+
+    /// Stops the hook taking File Explorer's keys for the panel once the panel is in front, so
+    /// keys reach it directly, or once no panel is open. Until then the hook keeps passing them
+    /// on, in the order they were typed.
+    #[cfg(windows)]
+    fn settle_keyboard(&self) {
+        let in_front = explorer::bar_window().is_some_and(|bar| explorer::foreground() == bar);
+        if !self.panel() || in_front {
+            explorer::stop_taking_typing();
+        }
+    }
+
+    /// The File Explorer window of a panel that just opened taking the keyboard back, as a window
+    /// that is itself just opening does: the panel takes it again, once, rather than closing
+    /// under the user's typing. True when it did.
+    #[cfg(windows)]
+    fn retake(&self, window: isize) -> bool {
+        let retake = {
+            let mut s = self.state.borrow_mut();
+            let here = s.target == Some(window);
+            match s.panel.as_mut() {
+                Some(panel) if here && !panel.retaken && panel.opened.elapsed() < RETAKE => {
+                    panel.retaken = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !retake {
+            return false;
+        }
+        log("bar: File Explorer took the keyboard back as the panel opened, taking it again");
+        if let Some(bar) = explorer::bar_window() {
+            if !explorer::activate(bar) {
+                log("bar: the panel could not take the keyboard back");
+            }
+        }
+        self.settle_keyboard();
+        true
     }
 
     /// The docked window, while it still exists and is shown. A closed or hidden target detaches
@@ -755,6 +962,9 @@ impl BarCtl {
             s.open = false;
             (s.target.take(), s.panel.take())
         };
+        if panel.is_some() {
+            explorer::stop_taking_typing();
+        }
         if let Some(bar) = self.window.upgrade() {
             bar.set_list_open(false);
             if panel.is_some() {
@@ -792,7 +1002,7 @@ impl BarCtl {
     pub(crate) fn on_event(&self, event: explorer::BarEvent, retry: bool) {
         use explorer::{BarEvent, Target};
         let window = match event {
-            BarEvent::Typed(window, text) => return self.typed(window, &text),
+            BarEvent::Typed(window, typing) => return self.typed(window, typing),
             BarEvent::Moved => {
                 let moved = {
                     let s = self.state.borrow();
@@ -819,9 +1029,23 @@ impl BarCtl {
             }
             BarEvent::Foreground(window) => window,
         };
-        self.state.borrow_mut().foreground = window;
-        if Some(window) == explorer::bar_window() {
+        let bar_window = explorer::bar_window();
+        // A late report of a window that was in front before the bar took the foreground, such
+        // as a File Explorer window that has just opened. The bar's own report follows it, and
+        // acting on this one would close the panel or list the user is typing in.
+        if Some(window) != bar_window && bar_window.is_some_and(|bar| explorer::foreground() == bar)
+        {
             if self.panel() {
+                log(&format!(
+                    "bar: ignored a late foreground report ({window:#x}), the panel is in front"
+                ));
+            }
+            return;
+        }
+        self.state.borrow_mut().foreground = window;
+        if Some(window) == bar_window {
+            if self.panel() {
+                self.settle_keyboard();
                 return;
             }
             if let Some(bar) = self.window.upgrade() {
@@ -838,6 +1062,9 @@ impl BarCtl {
         }
         if explorer::own(window) {
             return self.detach();
+        }
+        if self.retake(window) {
+            return;
         }
         let dialog_bar = self.config.lock().map(|c| c.dialog_bar).unwrap_or(false);
         match explorer::classify(window) {
@@ -896,6 +1123,9 @@ impl BarCtl {
             s.panel = Some(Panel {
                 folder: Some(folder.to_path_buf()),
                 frame: Edges::default(),
+                opened: Instant::now(),
+                retaken: false,
+                enter_waits: false,
             });
         }
         bar.set_panel(true);

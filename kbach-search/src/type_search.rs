@@ -41,6 +41,12 @@ pub fn starts_search(text: &str) -> bool {
         })
 }
 
+/// Text a key typed that joins the box of a panel still opening: any text but control characters,
+/// so a space between words reaches the box as it would once the panel holds the keyboard.
+pub fn joins_search(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_control)
+}
+
 /// An entry under the Explorer window's folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -271,6 +277,16 @@ mod tests {
         }
         for text in ["", " ", "\r", "\t", "\u{8}", "\u{1b}", "\u{200B}", "\u{7f}"] {
             assert!(!starts_search(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn spaces_join_the_box_of_an_opening_panel_but_control_keys_do_not() {
+        for text in ["d", "ក", " ", "\u{200B}"] {
+            assert!(joins_search(text), "{text:?}");
+        }
+        for text in ["", "\r", "\t", "\u{8}", "\u{1b}", "\u{7f}"] {
+            assert!(!joins_search(text), "{text:?}");
         }
     }
 
