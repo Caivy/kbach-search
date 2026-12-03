@@ -28,14 +28,17 @@ struct Item {
     folder: bool,
 }
 
-/// What asked for a pick. The log names it, and on Windows each must trace back to the user's
-/// own key press or click.
+/// What asked for a pick, named in the log so an unexpected pick shows which path fired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trigger {
     Enter,
     CtrlEnter,
-    /// Enter typed in File Explorer while the panel opened, which the keyboard hook passed on.
+    /// Enter and Ctrl+Enter typed in File Explorer as the panel opened, passed on by the
+    /// keyboard hook.
+    #[cfg_attr(not(windows), allow(dead_code))]
     TypedEnter,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    TypedCtrlEnter,
     Click,
     /// Ctrl+1..9.
     CtrlNumber(usize),
@@ -48,6 +51,7 @@ impl std::fmt::Display for Trigger {
             Trigger::Enter => write!(f, "enter"),
             Trigger::CtrlEnter => write!(f, "ctrl+enter"),
             Trigger::TypedEnter => write!(f, "enter typed as the panel opened"),
+            Trigger::TypedCtrlEnter => write!(f, "ctrl+enter typed as the panel opened"),
             Trigger::Click => write!(f, "click"),
             Trigger::CtrlNumber(n) => write!(f, "ctrl+{n}"),
             Trigger::CtrlG => write!(f, "ctrl+g"),
@@ -69,9 +73,6 @@ struct Panel {
     opened: Instant,
     #[cfg_attr(not(windows), allow(dead_code))]
     retaken: bool,
-    /// Enter typed as the panel opened, before its folder walk landed: the pick waits for it.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    enter_waits: bool,
 }
 
 /// How soon after the panel opens a File Explorer window taking the keyboard back counts as that
@@ -524,24 +525,16 @@ impl BarCtl {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn walked(&self, folder: PathBuf, entries: Arc<Vec<Entry>>) {
-        let (showing, enter) = {
+        let showing = {
             let mut s = self.state.borrow_mut();
             s.walking.remove(&folder);
             s.walks.insert(folder.clone(), (Instant::now(), entries));
-            match s.panel.as_mut() {
-                Some(panel) if panel.folder.as_ref() == Some(&folder) => {
-                    (true, std::mem::take(&mut panel.enter_waits))
-                }
-                _ => (false, false),
-            }
+            s.panel
+                .as_ref()
+                .is_some_and(|p| p.folder.as_ref() == Some(&folder))
         };
         if showing && self.state.borrow().open {
             self.show_panel();
-        }
-        if enter {
-            if let Some(bar) = self.window.upgrade() {
-                self.pick(bar.get_selected().max(0) as usize, false, Trigger::TypedEnter);
-            }
         }
     }
 
@@ -592,7 +585,11 @@ impl BarCtl {
                 if self.panel() {
                     return;
                 }
-                if self.state.borrow().mode != Mode::Quick {
+                let shown = {
+                    let s = self.state.borrow();
+                    s.open && s.mode == Mode::Quick
+                };
+                if !shown {
                     self.quick();
                 }
                 self.pick(0, false, Trigger::CtrlG);
@@ -619,31 +616,26 @@ impl BarCtl {
 
     /// Opens a row. In a dialog, through its file name box. From the panel, a folder opens in its
     /// Explorer window and a file in its app, or, with `select` (Ctrl+Enter), selected in that
-    /// window; the panel then closes. The log names what asked for the pick, and a pick that no
-    /// key press or click of the user's asked for is refused. Only a pick that went through is
-    /// recorded.
+    /// window; the panel then closes. Only a row of the open list can be picked, so a pick closes
+    /// the list and a second key press finds nothing to open. The log names what asked for the
+    /// pick. Only a pick that went through is recorded.
     fn pick(&self, index: usize, select: bool, trigger: Trigger) {
         #[cfg(windows)]
         let Some(target) = self.live_target() else {
             return;
         };
-        let Some(item) = self.state.borrow().items.get(index).cloned() else {
+        let item = {
+            let s = self.state.borrow();
+            s.open.then(|| s.items.get(index).cloned()).flatten()
+        };
+        let Some(item) = item else {
             return;
         };
-        match Self::asked(trigger) {
-            Ok(how) => log(&format!(
-                "bar: pick row {} by {trigger}{how}: {}",
-                index + 1,
-                item.path
-            )),
-            Err(missing) => {
-                log(&format!(
-                    "bar: refused a pick of row {} by {trigger}: {missing}",
-                    index + 1
-                ));
-                return;
-            }
-        }
+        log(&format!(
+            "bar: pick row {} by {trigger}: {}",
+            index + 1,
+            item.path
+        ));
         if let Some(bar) = self.window.upgrade() {
             bar.set_query(Default::default());
             bar.set_query_khmer(false);
@@ -666,48 +658,6 @@ impl BarCtl {
             record(&item.path, Origin::ExplorerBar);
         } else {
             log("bar: pick did not go through, not recorded");
-        }
-    }
-
-    /// Whether the user asked for a pick by this trigger: the keyboard hook saw the key pressed in
-    /// the bar, or the cursor is over the bar for a click. Ok holds a note for the log (injected
-    /// input), Err what was missing. Off Windows every pick is the demo's own.
-    fn asked(trigger: Trigger) -> Result<&'static str, &'static str> {
-        #[cfg(windows)]
-        {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                VIRTUAL_KEY, VK_NUMPAD0, VK_RETURN,
-            };
-            let press = |keys: &[VIRTUAL_KEY], missing| match explorer::took_press(keys) {
-                Some(true) => Ok(", injected key"),
-                Some(false) => Ok(""),
-                None => Err(missing),
-            };
-            match trigger {
-                Trigger::Enter | Trigger::CtrlEnter => {
-                    press(&[VK_RETURN], "the keyboard pressed no Enter in the bar")
-                }
-                Trigger::CtrlNumber(n) => press(
-                    &[VIRTUAL_KEY(b'0' as u16 + n as u16), VIRTUAL_KEY(VK_NUMPAD0.0 + n as u16)],
-                    "the keyboard pressed no such number in the bar",
-                ),
-                Trigger::CtrlG => {
-                    press(&[VIRTUAL_KEY(b'G' as u16)], "the keyboard pressed no G in the bar")
-                }
-                Trigger::TypedEnter => Ok(""),
-                Trigger::Click => {
-                    if explorer::bar_window().is_some_and(explorer::cursor_over) {
-                        Ok("")
-                    } else {
-                        Err("the cursor is not over the bar")
-                    }
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = trigger;
-            Ok("")
         }
     }
 
@@ -825,23 +775,29 @@ impl BarCtl {
             Typing::Backspace => edit(&|query| {
                 query.pop();
             }),
-            Typing::Enter => {
-                let waits = {
-                    let mut s = self.state.borrow_mut();
+            // Enter picks only what the panel already lists for the whole query, folder walk
+            // included; otherwise it is dropped, never kept for rows still to come.
+            Typing::Enter { select, repeat } => {
+                let ready = {
+                    let s = self.state.borrow();
                     let walking = s
                         .panel
                         .as_ref()
-                        .and_then(|p| p.folder.clone())
-                        .is_some_and(|f| s.walking.contains(&f));
-                    if let Some(panel) = s.panel.as_mut() {
-                        panel.enter_waits = walking;
-                    }
-                    walking
+                        .and_then(|p| p.folder.as_ref())
+                        .is_some_and(|f| s.walking.contains(f));
+                    s.open && !s.items.is_empty() && !walking
                 };
-                if waits {
-                    log("bar: Enter typed before the folder walk landed, picking once it does");
+                if repeat {
+                    log("bar: a held Enter typed as the panel opened, dropped");
+                } else if ready {
+                    let trigger = if select {
+                        Trigger::TypedCtrlEnter
+                    } else {
+                        Trigger::TypedEnter
+                    };
+                    self.pick(bar.get_selected().max(0) as usize, select, trigger);
                 } else {
-                    self.pick(bar.get_selected().max(0) as usize, false, Trigger::TypedEnter);
+                    log("bar: Enter typed before the panel listed its rows, dropped");
                 }
             }
             Typing::Escape => self.on_action("escape"),
@@ -878,7 +834,6 @@ impl BarCtl {
                 frame: explorer::frame_edges(window),
                 opened: Instant::now(),
                 retaken: false,
-                enter_waits: false,
             });
         }
         explorer::watch(window);
@@ -1125,7 +1080,6 @@ impl BarCtl {
                 frame: Edges::default(),
                 opened: Instant::now(),
                 retaken: false,
-                enter_waits: false,
             });
         }
         bar.set_panel(true);

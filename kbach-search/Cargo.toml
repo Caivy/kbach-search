@@ -20,3 +20,4 @@ tray-icon = "0.21"
 [dev-dependencies]
 kbach-core = { path = "../kbach-core", features = ["fixtures"] }
 tempfile = "3"
+i-slint-backend-testing = "=1.19.1"

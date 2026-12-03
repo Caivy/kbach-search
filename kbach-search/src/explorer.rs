@@ -44,7 +44,13 @@ pub enum Typing {
     Text(String),
     /// Keys the panel acts on, taken only while it opens, before it holds the keyboard.
     Backspace,
-    Enter,
+    /// Taken only while the File Explorer window, not the panel, is in front, so it never also
+    /// opens Explorer's own selection. `select` for Ctrl+Enter, `repeat` for the auto-repeat of a
+    /// held key.
+    Enter {
+        select: bool,
+        repeat: bool,
+    },
     Escape,
     Up,
     Down,
@@ -71,11 +77,6 @@ static OPENING_AT: AtomicU64 = AtomicU64::new(0);
 /// The hook stops taking keys for a panel this long after the last one it took (ms), in case the
 /// panel never reports that it holds the keyboard.
 const OPENING_FOR: u64 = 2000;
-/// Per virtual key, its last press while the bar was in front, for the bar's picks to check:
-/// `now` shifted left one bit, the low bit set for injected input; 0 for none since the last pick.
-static PRESSED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
-/// How long a press stays good for a pick (ms): the UI thread may be busy for a moment.
-const PRESS_FOR: u64 = 3000;
 
 /// Milliseconds since this process first asked, never 0.
 fn now() -> u64 {
@@ -127,7 +128,8 @@ fn opening(foreground: HWND) -> Option<isize> {
 /// What this key press types and the File Explorer window it types into, when the keyboard is in
 /// that window's file list and no Ctrl, Alt or Win key is held: visible text only, which opens
 /// the panel. While a panel opens for a window, every key typed there or in the bar that the
-/// panel uses: any text, Backspace, Enter, Esc and the arrows. The text comes from the Explorer
+/// panel uses: any text, Backspace, Esc and the arrows, and Enter while File Explorer is still in
+/// front (in the panel, Enter is the panel's own). The text comes from the Explorer
 /// thread's keyboard layout, so a Khmer layout types Khmer. Called from the keyboard hook: quick
 /// user32 calls only, and the non-Explorer case returns after the first two.
 fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
@@ -137,9 +139,26 @@ fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
         if opening.is_none() && class_name(foreground) != "CabinetWClass" {
             return None;
         }
+        let held = |key: VIRTUAL_KEY| GetAsyncKeyState(key.0 as i32) < 0;
+        // Enter, or Ctrl+Enter, typed in the File Explorer window the panel is opening in.
+        if opening == Some(foreground.0 as isize)
+            && vk == VK_RETURN.0 as u32
+            && ![VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(held)
+            && keyboard_in(foreground) != Focus::Control
+        {
+            OPENING_AT.store(now(), Ordering::Relaxed);
+            return Some((
+                foreground.0 as isize,
+                Typing::Enter {
+                    select: held(VK_CONTROL),
+                    // The key state is still from before this press: down for an auto-repeat.
+                    repeat: held(VK_RETURN),
+                },
+            ));
+        }
         if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-            .iter()
-            .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
+            .into_iter()
+            .any(held)
         {
             return None;
         }
@@ -158,7 +177,8 @@ fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
         if opening.is_some() {
             let key = match VIRTUAL_KEY(vk as u16) {
                 VK_BACK => Some(Typing::Backspace),
-                VK_RETURN => Some(Typing::Enter),
+                // In the panel Enter is its own.
+                VK_RETURN => return None,
                 VK_ESCAPE => Some(Typing::Escape),
                 VK_UP => Some(Typing::Up),
                 VK_DOWN => Some(Typing::Down),
@@ -243,38 +263,6 @@ fn key_text(vk: u32, scan: u32, thread: u32) -> Option<String> {
         // Flag 4 leaves the keyboard state alone, so a dead key still composes in Explorer.
         let len = ToUnicodeEx(vk, scan, &keys, &mut buffer, 4, Some(GetKeyboardLayout(thread)));
         (len > 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
-    }
-}
-
-/// The keyboard hook reports every key press it lets through; those made while the bar is in
-/// front are kept for `took_press`.
-pub fn note_press(vk: u32, injected: bool) {
-    let bar = BAR.load(Ordering::Relaxed);
-    if bar == 0 || vk > 255 || unsafe { GetForegroundWindow() }.0 as isize != bar {
-        return;
-    }
-    PRESSED[vk as usize].store(now() << 1 | injected as u64, Ordering::Relaxed);
-}
-
-/// How the keyboard pressed one of these keys in the bar, within the last few seconds: true for
-/// injected input. Takes the press, so each press makes at most one pick. None when the keyboard
-/// pressed none of them.
-pub fn took_press(keys: &[VIRTUAL_KEY]) -> Option<bool> {
-    keys.iter().find_map(|key| {
-        let press = PRESSED.get(key.0 as usize)?.swap(0, Ordering::Relaxed);
-        (press != 0 && now().saturating_sub(press >> 1) < PRESS_FOR).then_some(press & 1 == 1)
-    })
-}
-
-/// The cursor is over this window, with nothing in front of it there.
-pub fn cursor_over(window: isize) -> bool {
-    let mut point = POINT::default();
-    unsafe {
-        if GetCursorPos(&mut point).is_err() {
-            return false;
-        }
-        let under = WindowFromPoint(point);
-        !under.is_invalid() && GetAncestor(under, GA_ROOT) == hwnd(window)
     }
 }
 

@@ -45,6 +45,12 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             .and_then(|d| d.lock().ok())
             .map(|mut d| d.on_key(event, Instant::now()));
         let injected = key.flags.contains(LLKHF_INJECTED);
+        // Whether the hook sees keys typed into this process's own windows (the panel, the
+        // launcher) is still open; these lines answer it without recording any key.
+        let mine = own_foreground();
+        if mine && !SAW_OWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log_soon("keyboard hook: saw a key while a kbach-search window was in front".into());
+        }
         match gesture {
             Some(Gesture::Summon) => {
                 if let Some(tx) = EVENTS.get() {
@@ -52,17 +58,20 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 }
             }
             Some(Gesture::Tap) => log_soon(format!(
-                "summon: Ctrl tap{}",
-                if injected { " (injected)" } else { "" }
+                "summon: Ctrl tap{}{}",
+                if injected { " (injected)" } else { "" },
+                if mine {
+                    " while kbach-search is in front"
+                } else {
+                    ""
+                }
             )),
-            // Names the key that ate a double Ctrl: any key between the two presses, or a
-            // synthetic one during the first press (typed Ctrl shortcuts are not logged).
+            // Says when another key ate a double Ctrl: between the two presses, or a synthetic
+            // one during the first press (typed Ctrl shortcuts are not logged). Never which key.
             Some(Gesture::Cancelled { between }) if between || injected => log_soon(format!(
-                "summon: double Ctrl cut short by vk 0x{:02X} {} (scan 0x{:X}, flags 0x{:X}) {}",
-                key.vkCode,
-                if up { "up" } else { "down" },
-                key.scanCode,
-                key.flags.0,
+                "summon: double Ctrl cut short by another key's {}{} {}",
+                if up { "release" } else { "press" },
+                if injected { " (injected)" } else { "" },
                 if between {
                     "between the presses"
                 } else {
@@ -75,12 +84,16 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if wparam.0 == WM_KEYDOWN as usize && super::explorer::take_key(key.vkCode, key.scanCode) {
             return LRESULT(1);
         }
-        // The bar's picks check for the press that asked for them.
-        if wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize {
-            super::explorer::note_press(key.vkCode, injected);
-        }
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+/// Set once the hook has seen a key while one of this process's windows was in front.
+static SAW_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The foreground window belongs to this process.
+fn own_foreground() -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid != 0 && pid == unsafe { GetCurrentProcessId() }
 }
 /// Logs from another thread: the keyboard hook must return quickly.
 fn log_soon(message: String) {

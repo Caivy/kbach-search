@@ -825,4 +825,46 @@ mod bar_markup {
     fn the_bar_markup_compiles() {
         let _ = std::any::type_name::<Bar>();
     }
+
+    /// The bar's pick keys, as the box receives them: each press asks for one action, and a held
+    /// key's auto-repeat asks for none, so holding Enter cannot pick twice.
+    #[test]
+    fn pick_keys_act_once_and_their_auto_repeat_does_nothing() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::{ComponentHandle, SharedString};
+        use std::{cell::RefCell, rc::Rc};
+        i_slint_backend_testing::init_no_event_loop();
+        let bar = Bar::new().unwrap();
+        let actions = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = actions.clone();
+        bar.on_action(move |a| seen.borrow_mut().push(a.to_string()));
+        bar.show().unwrap();
+        bar.invoke_caret_to(0);
+        let window = bar.window();
+        let send = |event| window.dispatch_event(event);
+        let key = |text: SharedString| {
+            send(WindowEvent::KeyPressed { text: text.clone() });
+            send(WindowEvent::KeyPressRepeated { text: text.clone() });
+            send(WindowEvent::KeyReleased { text });
+        };
+        let ctrl = |text: SharedString| {
+            send(WindowEvent::KeyPressed { text: Key::Control.into() });
+            key(text);
+            send(WindowEvent::KeyReleased { text: Key::Control.into() });
+        };
+        key(Key::Return.into());
+        ctrl(Key::Return.into());
+        for n in 1..=9 {
+            ctrl(n.to_string().into());
+        }
+        ctrl("g".into());
+        let mut expected = vec!["pick".to_string(), "select".into()];
+        expected.extend((1..=9).map(|n| n.to_string()));
+        expected.push("quick".into());
+        assert_eq!(*actions.borrow(), expected);
+        // The arrows still repeat.
+        actions.borrow_mut().clear();
+        key(Key::DownArrow.into());
+        assert_eq!(*actions.borrow(), vec!["down", "down"]);
+    }
 }
