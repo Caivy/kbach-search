@@ -95,7 +95,7 @@ fn own_foreground() -> bool {
 }
 /// Logs from another thread: the keyboard hook must return quickly.
 fn log_soon(message: String) {
-    std::thread::spawn(move || super::log(&message));
+    kbach_search::debug::spawn("hook-log", move || kbach_search::debug::log(&message));
 }
 /// Whether this process runs as administrator. Input a non-elevated process injects is dropped
 /// while an elevated window is in front, so it never reaches the keyboard hook then.
@@ -133,9 +133,9 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
     }
     let _ = EVENTS.set(Box::new(tx));
     let raw = show.0 as isize;
-    std::thread::spawn(move || loop {
+    kbach_search::debug::spawn("show-event", move || loop {
         if unsafe { WaitForSingleObject(HANDLE(raw as *mut _), INFINITE) } != WAIT_OBJECT_0 {
-            super::log("show event wait failed");
+            kbach_search::debug::log("show event wait failed");
             break;
         }
         if let Some(tx) = EVENTS.get() {
@@ -144,14 +144,14 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
     });
     let _ = DETECTOR.set(Mutex::new(SummonDetector::default()));
     let (ready, installed) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || unsafe {
+    kbach_search::debug::spawn("keyboard-hook", move || unsafe {
         let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None);
         let hook = module.and_then(|module| {
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(module.into()), 0)
         });
         match hook {
             Ok(hook) => {
-                super::log(&format!(
+                kbach_search::debug::log(&format!(
                     "summon: keyboard hook installed, elevated={}",
                     elevated()
                 ));
@@ -162,7 +162,7 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
                 loop {
                     let result = GetMessageW(&mut msg, None, 0, 0).0;
                     if result == -1 {
-                        super::log(&format!(
+                        kbach_search::debug::log(&format!(
                             "summon message loop: {}",
                             windows::core::Error::from_win32()
                         ));
@@ -177,7 +177,7 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
                 let _ = UnhookWindowsHookEx(hook);
             }
             Err(e) => {
-                super::log(&format!("keyboard hook: {e}"));
+                kbach_search::debug::log(&format!("keyboard hook: {e}"));
                 let _ = ready.send(Err(anyhow::anyhow!("keyboard hook: {e}")));
             }
         }
@@ -185,7 +185,7 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
     let hook_available = match installed.recv() {
         Ok(Ok(())) => true,
         result => {
-            super::log(&format!("summon unavailable; use the tray: {result:?}"));
+            kbach_search::debug::log(&format!("summon unavailable; use the tray: {result:?}"));
             false
         }
     };
@@ -314,13 +314,13 @@ pub fn position() {
                 if attached {
                     let _ = AttachThreadInput(current_thread, foreground_thread, false);
                 }
-                super::log(&format!(
+                kbach_search::debug::log(&format!(
                     "summon: activation={activated}, foreground={}",
                     GetForegroundWindow() == window
                 ));
             }
         } else {
-            super::log("summon: native window not found");
+            kbach_search::debug::log("summon: native window not found");
         }
     }
 }
@@ -347,7 +347,7 @@ pub fn return_to_previous() {
             return;
         }
         if !SetForegroundWindow(previous).as_bool() {
-            super::log("launcher: could not give the keyboard back to the window it came up over");
+            kbach_search::debug::log("launcher: could not give the keyboard back to the window it came up over");
         }
     }
 }
