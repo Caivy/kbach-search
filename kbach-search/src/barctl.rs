@@ -165,6 +165,14 @@ impl BarCtl {
         window.on_history(move || c.history());
         window.on_options(move || options.open(Some(4)));
         BAR.with(|b| *b.borrow_mut() = Some(ctl));
+        // Takes typed keys whose wake-up went missing.
+        #[cfg(windows)]
+        {
+            let timer = Box::leak(Box::new(slint::Timer::default()));
+            timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), || {
+                with_bar(|bar| bar.take_typed(true))
+            });
+        }
     }
 
     /// Follows the launcher's theme after Options is saved.
@@ -739,6 +747,22 @@ impl BarCtl {
         self.close_list();
     }
 
+    /// Acts on the keys the hook took for the panel, in typing order. `late` when the timer found
+    /// keys whose wake-up never came.
+    #[cfg(windows)]
+    fn take_typed(&self, late: bool) {
+        let typed = explorer::take_typed();
+        if late && !typed.is_empty() {
+            log(&format!(
+                "bar: {} key(s) typed in File Explorer arrived without their wake-up",
+                typed.len()
+            ));
+        }
+        for (window, typing) in typed {
+            self.typed(window, typing);
+        }
+    }
+
     /// A key the hook took from this File Explorer window: text opens the type-to-search panel
     /// there, or, with the panel already open there, the key acts on it as it would once the
     /// panel holds the keyboard (keys typed before it did).
@@ -958,7 +982,7 @@ impl BarCtl {
     pub(crate) fn on_event(&self, event: explorer::BarEvent, retry: bool) {
         use explorer::{BarEvent, Target};
         let window = match event {
-            BarEvent::Typed(window, typing) => return self.typed(window, typing),
+            BarEvent::Typed => return self.take_typed(false),
             BarEvent::Moved => {
                 let moved = {
                     let s = self.state.borrow();

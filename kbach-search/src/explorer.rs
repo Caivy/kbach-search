@@ -6,7 +6,7 @@ use kbach_search::type_search::{self, Edges};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering},
-        OnceLock,
+        Mutex, OnceLock,
     },
     time::Instant,
 };
@@ -33,8 +33,8 @@ pub enum BarEvent {
     Moved,
     /// The watched window was destroyed or hidden.
     Gone,
-    /// A key typed into this File Explorer window, for the type-to-search panel.
-    Typed(isize, Typing),
+    /// Keys typed for the type-to-search panel are waiting in `take_typed`.
+    Typed,
 }
 
 /// A key the hook took from File Explorer for the type-to-search panel.
@@ -105,8 +105,23 @@ pub fn take_key(vk: u32, scan: u32) -> bool {
         return false;
     };
     SKIP.store(0, Ordering::Relaxed);
-    send(BarEvent::Typed(window, typing));
+    if let Ok(mut typed) = TYPED.lock() {
+        typed.push_back((window, typing));
+    }
+    send(BarEvent::Typed);
     true
+}
+
+/// Keys the hook took for the panel, in typing order, until the UI thread takes them. Each key
+/// also wakes the UI thread, but on Windows that wake-up was seen not to arrive, leaving a key
+/// unhandled for good; the UI thread also takes them on a timer, so a key is never lost or
+/// overtaken by a later one.
+static TYPED: Mutex<std::collections::VecDeque<(isize, Typing)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Takes the keys typed for the panel since the last call, oldest first.
+pub fn take_typed() -> Vec<(isize, Typing)> {
+    TYPED.lock().map(|mut typed| typed.drain(..).collect()).unwrap_or_default()
 }
 
 /// Why the hook left a key typed in File Explorer to Explorer. Logged when the reason changes, so
