@@ -1,0 +1,62 @@
+name: windows-installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths-ignore: ['docs/**', '**/*.md']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Pinned inputs cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/kbach-search/inputs
+          key: windows-inputs-${{ hashFiles('packaging/windows/inputs.txt') }}
+
+      - name: Build, stage and package
+        env:
+          KBACH_INSTALLER: '1'
+        # Release tags get solid LZMA; everything else uses zlib to keep runs short.
+        run: bash scripts/package-windows.sh ${{ !startsWith(github.ref, 'refs/tags/') && '--fast' || '' }}
+
+      - name: Verify installer contents
+        run: bash scripts/verify-windows-installer.sh
+
+      - name: Smoke test install and uninstall
+        shell: pwsh
+        run: ./scripts/windows/smoke-installer.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kbach-search-windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/kbach-search-windows-x64-setup.exe
+            dist/kbach-search-windows-x64-setup.exe.sha256
+            dist/kbach-search-windows-x64.zip

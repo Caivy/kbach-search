@@ -8,12 +8,14 @@
 # builds. No Rust build happens here, so it can run on an existing staging dir.
 #
 # Environment:
-#   MAKENSIS               makensis binary (default: makensis on PATH)
+#   MAKENSIS               makensis binary (default: makensis on PATH, then the usual
+#                          install folders; on Windows, then the pinned NSIS zip)
 #   KBACH_VCREDIST         path to vc_redist.x64.exe to bundle (default: cached download)
 #   KBACH_VCREDIST_SHA256  if set, the redistributable must match this SHA-256
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
+source scripts/lib/fetch-input.sh
 
 payload=$repo/dist/kbach-search-windows-x64
 output=$repo/dist/kbach-search-windows-x64-setup.exe
@@ -28,8 +30,7 @@ while (($#)); do
 done
 die() { echo "package-windows-installer: $*" >&2; exit 1; }
 
-makensis=${MAKENSIS:-makensis}
-command -v "$makensis" >/dev/null || die "makensis not found (install NSIS 3.x or set MAKENSIS)"
+makensis=$(find_makensis) || die "makensis not found (install NSIS 3.x or set MAKENSIS)"
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' kbach-search/Cargo.toml | head -n1)
 [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "kbach-search/Cargo.toml version '$version' is not x.y.z"
@@ -97,15 +98,16 @@ files_nsh=$work/payload-files.nsh
             if [[ $dir == . ]]; then echo 'SetOutPath "$INSTDIR"'; else echo "SetOutPath \"\$INSTDIR\\${dir//\//\\}\""; fi
             last=$dir
         fi
-        echo "File \"$payload/$rel\""
+        echo "File \"$(winpath "$payload/$rel")\""
     done < <(cd "$payload" && find . -type f | sed 's#^\./##' | LC_ALL=C sort)
 } >"$files_nsh"
 est_kb=$(($(du -sk "$payload" | cut -f1)))
 
 tmp_out=$work/kbach-search-windows-x64-setup.exe
+# makensis is a native program: on Windows it takes Windows paths (winpath), also in FILES_NSH.
 "$makensis" -V2 \
-    "-DAPP_VERSION=$version" "-DOUT_FILE=$tmp_out" "-DFILES_NSH=$files_nsh" \
-    "-DMANIFEST_FILE=$manifest" "-DVCREDIST=$vcredist" "-DEST_SIZE_KB=$est_kb" \
+    "-DAPP_VERSION=$version" "-DOUT_FILE=$(winpath "$tmp_out")" "-DFILES_NSH=$(winpath "$files_nsh")" \
+    "-DMANIFEST_FILE=$(winpath "$manifest")" "-DVCREDIST=$(winpath "$vcredist")" "-DEST_SIZE_KB=$est_kb" \
     "${fast[@]}" packaging/windows/installer.nsi
 mkdir -p "$(dirname "$output")"
 mv -f "$tmp_out" "$output"

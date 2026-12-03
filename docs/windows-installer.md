@@ -25,16 +25,22 @@
 
 ## Build
 
-Needs NSIS 3.x (`makensis`), `7z` for verification, and for a full build the usual `package-windows.sh` requirements.
+Third-party files (ONNX Runtime, DirectML, PDFium, the Granite model, portable NSIS) are pinned by URL and SHA-256 in `packaging/windows/inputs.txt`. `scripts/lib/fetch-input.sh` downloads each one once into `~/.cache/kbach-search/inputs/<sha256>/` and verifies it. To change a version, edit that table.
+
+There are three ways to build:
+
+- **CI.** The `windows-installer` workflow runs on pull requests, on `v*` tags and on demand (Actions, Run workflow). It builds, verifies, runs the install/uninstall smoke test and uploads the setup exe, its `.sha256` and the ZIP as the `kbach-search-windows-x64` artifact. Pull requests use zlib (`--fast`) and tags use solid LZMA.
+- **Windows.** Run `powershell -ExecutionPolicy Bypass -File scripts/windows/bootstrap.ps1` once. It installs VS 2022 Build Tools (C++ workload, about 6 GB, one UAC prompt) and Rust (user install) when they are missing. `-Check` only reports. 7-Zip is required. NSIS is optional, because without it the pinned portable NSIS is used. Then run `bash scripts/package-windows.sh` in Git Bash.
+- **Linux.** `scripts/package-windows.sh` cross-compiles with `cargo xwin` and needs `7z` and `makensis` on PATH.
 
 ```sh
-./scripts/package-windows.sh                      # Rust build, ZIP, staged payload, installer if makensis exists
+./scripts/package-windows.sh [--fast]             # Rust build, ZIP, staged payload, installer if makensis is found
 KBACH_INSTALLER=0 ./scripts/package-windows.sh    # ZIP only
 ./scripts/package-windows-installer.sh            # installer only, from the existing dist/ staging (no Rust rebuild)
 ./scripts/package-windows-installer.sh --fast     # zlib instead of solid LZMA, much quicker test build
 ```
 
-Options: `--payload DIR`, `--output FILE`. Environment: `MAKENSIS`, `KBACH_VCREDIST` (path of `vc_redist.x64.exe`; default is a one-time download from `https://aka.ms/vs/17/release/vc_redist.x64.exe` into `~/.cache/kbach-search/vc_redist/`), `KBACH_VCREDIST_SHA256` (pin it; otherwise the download is trusted over TLS only). Set `KBACH_VCREDIST` for an offline build. If `makensis` is not a normal install, also set `NSISDIR` to its `share/nsis`.
+`KBACH_MODEL` bundles another `model.onnx` (with `tokenizer.json` beside it) instead of the pinned one. Installer options: `--payload DIR`, `--output FILE`. Environment: `MAKENSIS`, `KBACH_VCREDIST` (path of `vc_redist.x64.exe`; default is a one-time download from `https://aka.ms/vs/17/release/vc_redist.x64.exe` into `~/.cache/kbach-search/vc_redist/`), `KBACH_VCREDIST_SHA256` (pin it; otherwise the download is trusted over TLS only). Set `KBACH_VCREDIST` for an offline build. If `makensis` is not a normal install, also set `NSISDIR` to its `share/nsis`.
 
 Packaging fails before compiling when a required file is missing, an exe or DLL is not x64 PE, `model.onnx` is truncated, the payload has symlinks or file names outside `[A-Za-z0-9._ /-]`, the Cargo version is not `x.y.z`, or `VERSION.txt` in the payload differs from the Cargo version. The installer version comes from `kbach-search/Cargo.toml`. A payload staged before `VERSION.txt` existed only gets a warning. Output is `dist/kbach-search-windows-x64-setup.exe` plus a `.sha256` file. A full LZMA build of the 495 MB payload is slow.
 
@@ -44,7 +50,9 @@ Packaging fails before compiling when a required file is missing, an exe or DLL 
 ./scripts/verify-windows-installer.sh [installer] [payload-dir]
 ```
 
-Unpacks the installer with `7z` and checks that the embedded files equal the payload, the manifest lists exactly the payload, and the redistributable and uninstaller are present. This is static; nothing runs.
+Unpacks the installer with `7z` and checks that the embedded files equal the payload, the manifest lists exactly the payload, and the redistributable and uninstaller are present. This is static; nothing runs. Windows 7-Zip does not decode the NSIS script, so on Windows it cannot see `uninstall.exe` and skips that one check.
+
+`scripts/windows/smoke-installer.ps1 [-Installer path]` runs setup silently into a temp folder, checks the files, `--version`, and the Apps entry, then uninstalls and checks that everything is gone. It refuses to run when Kbach Search is already installed, so use it on a clean machine. CI runs it on every build.
 
 ## Windows runtime checklist
 
