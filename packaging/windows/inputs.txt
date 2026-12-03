@@ -1,0 +1,10 @@
+# Pinned third-party inputs of the Windows build, read by scripts/lib/fetch-input.sh.
+# name  sha256-of-download  url  [member to extract from the zip/nupkg/tgz]
+onnxruntime.dll                   57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681 https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg runtimes/win-x64/native/onnxruntime.dll
+onnxruntime_providers_shared.dll  57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681 https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg runtimes/win-x64/native/onnxruntime_providers_shared.dll
+DirectML.dll                      4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9 https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg bin/x64-win/DirectML.dll
+pdfium.dll                        9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8125/pdfium-win-x64.tgz bin/pdfium.dll
+pdfium-license                    9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8125/pdfium-win-x64.tgz LICENSE
+model.onnx                        c43a57d8fea11ef50f7bc26a3b71bc3f8128f0d38365d4bf3778f730657e5715 https://huggingface.co/gety-ai/granite-embedding-107m-multilingual-onnx/resolve/4713bc4053d578f45e263e5857262b69f1f4296f/onnx/model.onnx
+tokenizer.json                    14917dd757b81bc44d4af6b028367351702656670c1954e055dabdfcf21593cf https://huggingface.co/gety-ai/granite-embedding-107m-multilingual-onnx/resolve/4713bc4053d578f45e263e5857262b69f1f4296f/tokenizer.json
+nsis-3.11.zip                     c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1 https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download
