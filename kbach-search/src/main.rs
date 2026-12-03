@@ -107,6 +107,7 @@ fn run() -> anyhow::Result<()> {
                         && native::focused()
                     {
                         log("summon: hiding foreground launcher");
+                        native::return_to_previous();
                         let _ = ui.hide();
                     } else {
                         log("summon: showing launcher");
@@ -367,6 +368,8 @@ fn run() -> anyhow::Result<()> {
     ui.on_action(move |action| {
         if let Some(ui) = aw.upgrade() {
             if action == "hide" {
+                #[cfg(windows)]
+                native::return_to_previous();
                 let _ = ui.hide();
                 return;
             }

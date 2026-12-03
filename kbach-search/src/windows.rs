@@ -91,9 +91,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 static SAW_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The foreground window belongs to this process.
 fn own_foreground() -> bool {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
-    pid != 0 && pid == unsafe { GetCurrentProcessId() }
+    own(unsafe { GetForegroundWindow() })
 }
 /// Logs from another thread: the keyboard hook must return quickly.
 fn log_soon(message: String) {
@@ -302,6 +300,9 @@ pub fn position() {
                     SWP_SHOWWINDOW,
                 );
                 let foreground = GetForegroundWindow();
+                if !own(foreground) {
+                    PREVIOUS.store(foreground.0 as isize, std::sync::atomic::Ordering::Relaxed);
+                }
                 let foreground_thread = GetWindowThreadProcessId(foreground, None);
                 let current_thread = GetCurrentThreadId();
                 let attached = foreground_thread != 0
@@ -320,6 +321,33 @@ pub fn position() {
             }
         } else {
             super::log("summon: native window not found");
+        }
+    }
+}
+/// The window that was in front when the launcher last came up, unless it was one of ours.
+static PREVIOUS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+fn own(window: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid != 0 && pid == unsafe { GetCurrentProcessId() }
+}
+/// Gives the keyboard back to the window that was in front when the launcher came up, such as
+/// the File Explorer window the user was in, while it is still there and not minimised. Call it
+/// before hiding the launcher: while the launcher is in front, Windows lets it hand the keyboard
+/// on, and once hidden, Windows would pick a window itself.
+pub fn return_to_previous() {
+    let previous = HWND(PREVIOUS.swap(0, std::sync::atomic::Ordering::Relaxed) as *mut _);
+    unsafe {
+        if previous.is_invalid()
+            || !IsWindow(Some(previous)).as_bool()
+            || !IsWindowVisible(previous).as_bool()
+            || IsIconic(previous).as_bool()
+            || own(previous)
+        {
+            return;
+        }
+        if !SetForegroundWindow(previous).as_bool() {
+            super::log("launcher: could not give the keyboard back to the window it came up over");
         }
     }
 }
