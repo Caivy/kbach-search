@@ -1,5 +1,9 @@
 //! Platform-independent launcher behavior.
+pub mod bar;
+pub mod history;
 pub mod preview;
+pub mod settings;
+pub mod type_search;
 use kbach_core::{
     embed::Device, passage_location::PassageLocation, scan::IndexStage, search::HitRank,
 };
@@ -17,7 +21,31 @@ pub struct Row {
     pub rank: HitRank,
     pub name_spans: Vec<(usize, usize)>,
     pub passage_spans: Vec<(usize, usize)>,
+    /// Set for a recently opened file or folder: its fuzzy score times frecency. Rows with one
+    /// sort first.
+    pub recent: Option<f32>,
 }
+impl Row {
+    /// A row for a recent file or folder that no search has found (yet).
+    pub fn recent(suggestion: &history::Suggestion) -> Self {
+        let path = suggestion.visit.path.to_string_lossy().into_owned();
+        Self {
+            id: path.clone(),
+            name: history::file_name(&suggestion.visit.path),
+            path,
+            source: RECENT.into(),
+            location: String::new(),
+            passage_location: PassageLocation::Unspecified,
+            passage: String::new(),
+            rank: HitRank::default(),
+            name_spans: suggestion.spans.clone(),
+            passage_spans: vec![],
+            recent: Some(suggestion.score),
+        }
+    }
+}
+/// The `source` of a row that only the history found.
+pub const RECENT: &str = "Recent";
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewRequest {
     pub path: String,
@@ -79,17 +107,26 @@ impl PreviewSelection {
     }
 }
 
+/// Launcher list geometry, shared with `ui/launcher.slint`.
+pub const ROW_HEIGHT: f32 = 52.0;
+pub const HEADER_HEIGHT: f32 = 30.0;
+
 pub enum Message {
     KeywordResults { query: String, rows: Vec<Row> },
     MeaningResults { query: String, rows: Vec<Row> },
+    /// History matches for the query, made on the UI thread on each keystroke.
+    Recent { query: String, rows: Vec<Row> },
 }
 pub struct LauncherModel {
     pub query: String,
+    /// What the list shows: recent matches first, then search hits.
     pub rows: Vec<Row>,
     pub selected: Option<String>,
     pub stage: IndexStage,
     pub device: Device,
     preview: PreviewSelection,
+    hits: Vec<Row>,
+    recent: Vec<Row>,
 }
 impl Default for LauncherModel {
     fn default() -> Self {
@@ -100,6 +137,8 @@ impl Default for LauncherModel {
             stage: IndexStage::Idle,
             device: Device::Cpu,
             preview: PreviewSelection::default(),
+            hits: vec![],
+            recent: vec![],
         }
     }
 }
@@ -111,6 +150,8 @@ impl LauncherModel {
         }
         self.query = query;
         self.rows.clear();
+        self.hits.clear();
+        self.recent.clear();
         self.selected = None;
         self.preview.clear();
     }
@@ -134,26 +175,60 @@ impl LauncherModel {
             .as_ref()
             .is_some_and(|current| current.generation == request.generation)
     }
+    /// Keyword results replace the hits, meaning results merge into them, and recent matches
+    /// replace the recent rows. A hit for a recent path keeps its spans and source and takes the
+    /// recent score. Recent rows sort first by score; the rest keep the `HitRank` order. The empty
+    /// query lists the recent rows as given, newest first.
     pub fn apply(&mut self, message: Message) {
-        let (query, rows, merge) = match message {
-            Message::KeywordResults { query, rows } => (query, rows, false),
-            Message::MeaningResults { query, rows } => (query, rows, true),
+        let (query, rows) = match message {
+            Message::KeywordResults { query, rows } if query == self.query => {
+                self.hits.clear();
+                (query, rows)
+            }
+            Message::MeaningResults { query, rows } | Message::KeywordResults { query, rows } => {
+                (query, rows)
+            }
+            Message::Recent { query, rows } => {
+                if query == self.query {
+                    self.recent = rows;
+                }
+                (query, vec![])
+            }
         };
         if query != self.query {
             return;
         }
-        if !merge {
-            self.rows.clear();
-        }
         for row in rows {
-            if let Some(old) = self.rows.iter_mut().find(|r| r.id == row.id) {
+            if let Some(old) = self.hits.iter_mut().find(|r| r.id == row.id) {
                 *old = row;
             } else {
-                self.rows.push(row);
+                self.hits.push(row);
             }
         }
-        self.rows
-            .sort_by(|a, b| a.rank.compare(&b.rank).then(a.id.cmp(&b.id)));
+        if self.query.trim().is_empty() {
+            self.rows = self.recent.clone();
+        } else {
+            self.rows = self.hits.clone();
+            for recent in &self.recent {
+                if let Some(hit) = self.rows.iter_mut().find(|r| r.id == recent.id) {
+                    hit.recent = recent.recent;
+                } else {
+                    self.rows.push(recent.clone());
+                }
+            }
+            self.rows.sort_by(|a, b| {
+                b.recent
+                    .is_some()
+                    .cmp(&a.recent.is_some())
+                    .then(
+                        b.recent
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.recent.unwrap_or(0.0)),
+                    )
+                    .then(a.rank.compare(&b.rank))
+                    .then(a.id.cmp(&b.id))
+            });
+        }
         self.rows.truncate(50);
         if !self
             .rows
@@ -165,6 +240,54 @@ impl LauncherModel {
         if self.selected.is_none() {
             self.preview.clear();
         }
+    }
+    pub fn selected_index(&self) -> usize {
+        self.rows
+            .iter()
+            .position(|r| Some(&r.id) == self.selected.as_ref())
+            .unwrap_or(0)
+    }
+    pub fn selected_row(&self) -> Option<&Row> {
+        self.rows.iter().find(|r| Some(&r.id) == self.selected.as_ref())
+    }
+    /// The group header shown above each row, or "" when the row continues its group.
+    pub fn headers(&self) -> Vec<&'static str> {
+        let mut last = "";
+        let empty = self.query.trim().is_empty();
+        self.rows
+            .iter()
+            .map(|row| {
+                let group = if empty {
+                    "Recent files"
+                } else if row.recent.is_some() {
+                    "Recent"
+                } else {
+                    "Files"
+                };
+                if group == last {
+                    ""
+                } else {
+                    last = group;
+                    group
+                }
+            })
+            .collect()
+    }
+    /// Where a row starts in the list, counting the group headers above it, in logical pixels.
+    pub fn row_top(&self, index: usize) -> f32 {
+        self.headers()
+            .iter()
+            .take(index + 1)
+            .enumerate()
+            .map(|(i, h)| {
+                let header = if h.is_empty() { 0.0 } else { HEADER_HEIGHT };
+                if i < index {
+                    header + ROW_HEIGHT
+                } else {
+                    header
+                }
+            })
+            .sum()
     }
     pub fn move_selection(&mut self, delta: isize) {
         if self.rows.is_empty() {
@@ -181,25 +304,42 @@ impl LauncherModel {
                 .clone(),
         );
     }
+    /// Ctrl+1..9 open the first nine rows.
     pub fn shortcut(&self, number: usize) -> Option<&Row> {
-        if (1..=5).contains(&number) {
+        if (1..=9).contains(&number) {
             self.rows.get(number - 1)
         } else {
             None
         }
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyEvent {
     CtrlDown,
+    /// Ctrl went down while it was already down: auto-repeat, or the other Ctrl key.
+    CtrlRepeat,
     CtrlUp,
     Other,
+}
+/// What one key event did to a double Ctrl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    None,
+    /// A lone Ctrl press and release: the first half of a double Ctrl.
+    Tap,
+    /// Another key came during the first Ctrl press or, with `between`, within 350 ms after its
+    /// release, and cut the double Ctrl short.
+    Cancelled { between: bool },
+    /// The second Ctrl press of a double Ctrl.
+    Summon,
 }
 #[derive(Default)]
 enum SummonState {
     #[default]
     Idle,
     Down,
+    /// Held long enough to auto-repeat, or chorded with the other Ctrl key: not a tap.
+    Held,
     Released(Instant),
 }
 #[derive(Default)]
@@ -207,22 +347,30 @@ pub struct SummonDetector {
     state: SummonState,
 }
 impl SummonDetector {
-    pub fn on_key(&mut self, event: KeyEvent, now: Instant) -> bool {
-        let fire = matches!((&self.state,event), (SummonState::Released(t),KeyEvent::CtrlDown) if now.saturating_duration_since(*t) <= Duration::from_millis(350));
-        self.state = match (&self.state, event) {
-            (_, KeyEvent::Other) => SummonState::Idle,
-            (SummonState::Idle, KeyEvent::CtrlDown) => SummonState::Down,
-            (SummonState::Down, KeyEvent::CtrlUp) => SummonState::Released(now),
-            (SummonState::Released(_), KeyEvent::CtrlDown) if !fire => SummonState::Down,
-            _ => SummonState::Idle,
+    pub fn on_key(&mut self, event: KeyEvent, now: Instant) -> Gesture {
+        use SummonState::*;
+        let recent = |t: &Instant| now.saturating_duration_since(*t) <= Duration::from_millis(350);
+        let (state, gesture) = match (&self.state, event) {
+            (Released(t), KeyEvent::CtrlDown) if recent(t) => (Idle, Gesture::Summon),
+            (Released(t), KeyEvent::Other) if recent(t) => {
+                (Idle, Gesture::Cancelled { between: true })
+            }
+            (Down, KeyEvent::Other) => (Idle, Gesture::Cancelled { between: false }),
+            (_, KeyEvent::Other) => (Idle, Gesture::None),
+            (_, KeyEvent::CtrlRepeat) => (Held, Gesture::None),
+            (Down, KeyEvent::CtrlUp) => (Released(now), Gesture::Tap),
+            (_, KeyEvent::CtrlUp) => (Idle, Gesture::None),
+            // A fresh press, also after a press whose release the hook never saw: Ctrl was up.
+            (_, KeyEvent::CtrlDown) => (Down, Gesture::None),
         };
-        fire
+        self.state = state;
+        gesture
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn row(id: &str, tier: u8) -> Row {
+    pub(crate) fn row(id: &str, tier: u8) -> Row {
         Row {
             id: id.into(),
             name: id.into(),
@@ -237,7 +385,59 @@ mod tests {
             },
             name_spans: vec![],
             passage_spans: vec![],
+            recent: None,
         }
+    }
+    fn recent(id: &str, score: f32) -> Row {
+        Row {
+            source: RECENT.into(),
+            recent: Some(score),
+            ..row(id, 0)
+        }
+    }
+    #[test]
+    fn recent_matches_rank_first_and_absorb_hits_for_the_same_file() {
+        let mut m = LauncherModel::default();
+        m.set_query("cat".into());
+        m.apply(Message::Recent {
+            query: "cat".into(),
+            rows: vec![recent("old", 0.2), recent("hit", 0.9)],
+        });
+        assert_eq!(m.selected.as_deref(), Some("hit"));
+        let mut hit = row("hit", 3);
+        hit.source = "Text".into();
+        hit.name_spans = vec![(0, 3)];
+        m.apply(Message::KeywordResults {
+            query: "cat".into(),
+            rows: vec![row("best", 5), hit],
+        });
+        let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["hit", "old", "best"]);
+        assert_eq!(m.rows[0].source, "Text", "the hit keeps its source and spans");
+        assert_eq!(m.rows[0].name_spans, vec![(0, 3)]);
+        assert_eq!(m.rows[0].recent, Some(0.9));
+        assert_eq!(m.headers(), vec!["Recent", "", "Files"]);
+        // A keyword refresh keeps the recent rows; a new query drops them.
+        m.apply(Message::KeywordResults {
+            query: "cat".into(),
+            rows: vec![row("best", 5)],
+        });
+        assert_eq!(m.rows.len(), 3);
+        m.set_query("cats".into());
+        assert!(m.rows.is_empty());
+    }
+    #[test]
+    fn the_empty_query_lists_recent_files_newest_first() {
+        let mut m = LauncherModel::default();
+        m.set_query("x".into());
+        m.set_query(String::new());
+        m.apply(Message::Recent {
+            query: String::new(),
+            rows: vec![recent("new", 0.1), recent("older", 0.9)],
+        });
+        let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["new", "older"]);
+        assert_eq!(m.headers(), vec!["Recent files", ""]);
     }
     #[test]
     fn selection_survives_merge_and_stale_results_are_dropped() {
@@ -259,7 +459,8 @@ mod tests {
         });
         assert_eq!(m.rows.len(), 3);
         assert_eq!(m.shortcut(1).map(|r| r.id.as_str()), Some("c"));
-        assert!(m.shortcut(6).is_none());
+        assert_eq!(m.shortcut(3).map(|r| r.id.as_str()), Some("b"));
+        assert!(m.shortcut(4).is_none() && m.shortcut(0).is_none());
     }
     #[test]
     fn rerunning_the_same_query_keeps_the_selection() {
@@ -329,36 +530,88 @@ mod tests {
         assert!(launcher.accepts_preview(&tab));
     }
 
-    #[test]
-    fn summon_requires_release_and_no_intervening_key() {
+    /// Feeds the events 10 ms apart and returns what each did.
+    fn gestures(events: &[KeyEvent]) -> Vec<Gesture> {
         let t = Instant::now();
         let mut d = SummonDetector::default();
-        assert!(!d.on_key(KeyEvent::CtrlDown, t));
-        assert!(!d.on_key(KeyEvent::CtrlUp, t));
-        assert!(d.on_key(KeyEvent::CtrlDown, t + Duration::from_millis(350)));
+        events
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| d.on_key(e, t + Duration::from_millis(10 * i as u64)))
+            .collect()
+    }
+
+    #[test]
+    fn summon_requires_release_and_no_intervening_key() {
+        use KeyEvent::*;
+        let t = Instant::now();
+        let mut d = SummonDetector::default();
+        assert_eq!(d.on_key(CtrlDown, t), Gesture::None);
+        assert_eq!(d.on_key(CtrlUp, t), Gesture::Tap);
+        assert_eq!(
+            d.on_key(CtrlDown, t + Duration::from_millis(350)),
+            Gesture::Summon
+        );
         for sequence in [
-            vec![
-                KeyEvent::CtrlDown,
-                KeyEvent::CtrlDown,
-                KeyEvent::CtrlUp,
-                KeyEvent::CtrlDown,
-            ],
-            vec![
-                KeyEvent::CtrlDown,
-                KeyEvent::CtrlUp,
-                KeyEvent::Other,
-                KeyEvent::CtrlDown,
-            ],
+            // Held until it repeats, an odd or even number of times, then released.
+            vec![CtrlDown, CtrlRepeat, CtrlUp, CtrlDown],
+            vec![CtrlDown, CtrlRepeat, CtrlRepeat, CtrlUp, CtrlDown],
+            vec![CtrlDown, CtrlUp, Other, CtrlDown],
+            vec![CtrlDown, Other, CtrlUp, CtrlDown],
         ] {
-            let mut d = SummonDetector::default();
-            for e in sequence {
-                assert!(!d.on_key(e, t));
-            }
+            assert!(
+                !gestures(&sequence).contains(&Gesture::Summon),
+                "{sequence:?}"
+            );
         }
         let mut d = SummonDetector::default();
-        d.on_key(KeyEvent::CtrlDown, t);
-        d.on_key(KeyEvent::CtrlUp, t);
-        assert!(!d.on_key(KeyEvent::CtrlDown, t + Duration::from_millis(351)));
+        d.on_key(CtrlDown, t);
+        d.on_key(CtrlUp, t);
+        assert_eq!(
+            d.on_key(CtrlDown, t + Duration::from_millis(351)),
+            Gesture::None
+        );
+    }
+
+    #[test]
+    fn a_ctrl_release_the_hook_missed_does_not_eat_the_next_double_ctrl() {
+        use KeyEvent::*;
+        // The first press's release never reached the hook; Ctrl was up again by the next press.
+        assert_eq!(
+            gestures(&[CtrlDown, CtrlDown, CtrlUp, CtrlDown]).last(),
+            Some(&Gesture::Summon)
+        );
+    }
+
+    #[test]
+    fn keys_that_cut_a_double_ctrl_short_are_reported() {
+        use KeyEvent::*;
+        assert_eq!(
+            gestures(&[CtrlDown, CtrlUp, Other, CtrlDown]),
+            [
+                Gesture::None,
+                Gesture::Tap,
+                Gesture::Cancelled { between: true },
+                Gesture::None
+            ]
+        );
+        assert_eq!(
+            gestures(&[CtrlDown, Other, CtrlUp]),
+            [
+                Gesture::None,
+                Gesture::Cancelled { between: false },
+                Gesture::None
+            ]
+        );
+        // A key long after a lone tap cuts nothing short.
+        let t = Instant::now();
+        let mut d = SummonDetector::default();
+        d.on_key(CtrlDown, t);
+        d.on_key(CtrlUp, t);
+        assert_eq!(
+            d.on_key(Other, t + Duration::from_millis(351)),
+            Gesture::None
+        );
     }
 }
 
@@ -458,7 +711,7 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
         result.push_str(if dark {
             "<font color=\"#93a9ff\">"
         } else {
-            "<font color=\"#2347c5\">"
+            "<font color=\"#1a6ef5\">"
         });
         result.push_str(&escape(&text[start..end]));
         result.push_str("</font>");
@@ -471,7 +724,7 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
 fn highlighting_preserves_khmer_boundaries_and_escapes_markup() {
     assert_eq!(
         highlight("ក<", &[(0, 3), (1, 2)], false),
-        "<font color=\"#2347c5\">ក</font>\\<"
+        "<font color=\"#1a6ef5\">ក</font>\\<"
     );
 }
 
@@ -492,4 +745,126 @@ fn display_paths_hide_verbatim_prefixes() {
         r"\\server\share\file"
     );
     assert_eq!(display_path("/tmp/file"), "/tmp/file");
+}
+
+/// `D:\Samnang\Project\Catalog` -> `D:\Samn...ject\Catalog`: Listary's middle ellipsis, keeping
+/// more of the end, which names the folder.
+pub fn elide_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 5 {
+        return text.to_owned();
+    }
+    let keep = max - 3;
+    let head = keep * 2 / 5;
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push_str("...");
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+#[test]
+fn elide_middle_keeps_both_ends_of_a_folder() {
+    assert_eq!(elide_middle(r"C:\Users\Admin", 40), r"C:\Users\Admin");
+    let out = elide_middle(r"D:\Samnang\Project\Khmer New Year\Catalog", 24);
+    assert_eq!(out.chars().count(), 24);
+    assert!(out.starts_with(r"D:\Sam") && out.ends_with(r"Year\Catalog") && out.contains("..."));
+    assert_eq!(elide_middle("ឯកសារ​ថ្មី​ទាំងអស់", 10).chars().count(), 10);
+}
+
+/// Khmer names are set in the Khmer font at 16 px.
+pub fn has_khmer(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{1780}'..='\u{17FF}').contains(&c) || ('\u{19E0}'..='\u{19FF}').contains(&c))
+}
+
+/// `48210` -> `48,210`.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[test]
+fn counts_and_scripts_read_naturally() {
+    assert_eq!(thousands(0), "0");
+    assert_eq!(thousands(999), "999");
+    assert_eq!(thousands(48_210), "48,210");
+    assert_eq!(thousands(1_204_000), "1,204,000");
+    assert!(has_khmer("ផែនការលក់ឆ្នាំ ២០២៦.xlsx"));
+    assert!(!has_khmer("Catalog_2026.pdf"));
+}
+
+#[test]
+fn rows_start_below_their_group_header() {
+    let mut m = LauncherModel::default();
+    m.set_query("a".into());
+    m.apply(Message::KeywordResults {
+        query: "a".into(),
+        rows: vec![tests::row("x", 1), tests::row("y", 1)],
+    });
+    assert_eq!(m.headers(), vec!["Files", ""]);
+    assert_eq!(m.row_top(0), HEADER_HEIGHT);
+    assert_eq!(m.row_top(1), HEADER_HEIGHT + ROW_HEIGHT);
+}
+
+/// Compiles `ui/bar.slint` in the library's tests, so the bar's markup is checked without the
+/// launcher binary.
+#[cfg(test)]
+mod bar_markup {
+    slint::slint! {
+        export { Bar, BarRow } from "../ui/bar.slint";
+    }
+    #[test]
+    fn the_bar_markup_compiles() {
+        let _ = std::any::type_name::<Bar>();
+    }
+
+    /// The bar's pick keys, as the box receives them: each press asks for one action, and a held
+    /// key's auto-repeat asks for none, so holding Enter cannot pick twice.
+    #[test]
+    fn pick_keys_act_once_and_their_auto_repeat_does_nothing() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::{ComponentHandle, SharedString};
+        use std::{cell::RefCell, rc::Rc};
+        i_slint_backend_testing::init_no_event_loop();
+        let bar = Bar::new().unwrap();
+        let actions = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = actions.clone();
+        bar.on_action(move |a| seen.borrow_mut().push(a.to_string()));
+        bar.show().unwrap();
+        bar.invoke_caret_to(0);
+        let window = bar.window();
+        let send = |event| window.dispatch_event(event);
+        let key = |text: SharedString| {
+            send(WindowEvent::KeyPressed { text: text.clone() });
+            send(WindowEvent::KeyPressRepeated { text: text.clone() });
+            send(WindowEvent::KeyReleased { text });
+        };
+        let ctrl = |text: SharedString| {
+            send(WindowEvent::KeyPressed { text: Key::Control.into() });
+            key(text);
+            send(WindowEvent::KeyReleased { text: Key::Control.into() });
+        };
+        key(Key::Return.into());
+        ctrl(Key::Return.into());
+        for n in 1..=9 {
+            ctrl(n.to_string().into());
+        }
+        ctrl("g".into());
+        let mut expected = vec!["pick".to_string(), "select".into()];
+        expected.extend((1..=9).map(|n| n.to_string()));
+        expected.push("quick".into());
+        assert_eq!(*actions.borrow(), expected);
+        // The arrows still repeat.
+        actions.borrow_mut().clear();
+        key(Key::DownArrow.into());
+        assert_eq!(*actions.borrow(), vec!["down", "down"]);
+    }
 }

@@ -1,5 +1,5 @@
 //! Native summon hook and single-instance lifetime.
-use kbach_search::{KeyEvent, SummonDetector};
+use kbach_search::{Gesture, KeyEvent, SummonDetector};
 use std::{
     sync::{Mutex, OnceLock},
     time::Instant,
@@ -29,24 +29,95 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             VK_RCONTROL.0 as u32,
         ]
         .contains(&key.vkCode);
+        let up = wparam.0 == WM_KEYUP as usize || wparam.0 == WM_SYSKEYUP as usize;
         let event = if !ctrl {
             KeyEvent::Other
-        } else if wparam.0 == WM_KEYUP as usize || wparam.0 == WM_SYSKEYUP as usize {
+        } else if up {
             KeyEvent::CtrlUp
+        // The hook runs before the key state updates: this is Ctrl's state before this press.
+        } else if GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
+            KeyEvent::CtrlRepeat
         } else {
             KeyEvent::CtrlDown
         };
-        if let Some(d) = DETECTOR.get() {
-            if let Ok(mut d) = d.lock() {
-                if d.on_key(event, Instant::now()) {
-                    if let Some(tx) = EVENTS.get() {
-                        tx(Summon::Toggle);
-                    }
+        let gesture = DETECTOR
+            .get()
+            .and_then(|d| d.lock().ok())
+            .map(|mut d| d.on_key(event, Instant::now()));
+        let injected = key.flags.contains(LLKHF_INJECTED);
+        // Whether the hook sees keys typed into this process's own windows (the panel, the
+        // launcher) is still open; these lines answer it without recording any key.
+        let mine = own_foreground();
+        if mine && !SAW_OWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log_soon("keyboard hook: saw a key while a kbach-search window was in front".into());
+        }
+        match gesture {
+            Some(Gesture::Summon) => {
+                if let Some(tx) = EVENTS.get() {
+                    tx(Summon::Toggle);
                 }
             }
+            Some(Gesture::Tap) => log_soon(format!(
+                "summon: Ctrl tap{}{}",
+                if injected { " (injected)" } else { "" },
+                if mine {
+                    " while kbach-search is in front"
+                } else {
+                    ""
+                }
+            )),
+            // Says when another key ate a double Ctrl: between the two presses, or a synthetic
+            // one during the first press (typed Ctrl shortcuts are not logged). Never which key.
+            Some(Gesture::Cancelled { between }) if between || injected => log_soon(format!(
+                "summon: double Ctrl cut short by another key's {}{} {}",
+                if up { "release" } else { "press" },
+                if injected { " (injected)" } else { "" },
+                if between {
+                    "between the presses"
+                } else {
+                    "during the first press"
+                },
+            )),
+            _ => {}
+        }
+        // A key typed into a File Explorer folder opens the type-to-search panel instead.
+        if wparam.0 == WM_KEYDOWN as usize && super::explorer::take_key(key.vkCode, key.scanCode) {
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+/// Set once the hook has seen a key while one of this process's windows was in front.
+static SAW_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The foreground window belongs to this process.
+fn own_foreground() -> bool {
+    own(unsafe { GetForegroundWindow() })
+}
+/// Logs from another thread: the keyboard hook must return quickly.
+fn log_soon(message: String) {
+    std::thread::spawn(move || super::log(&message));
+}
+/// Whether this process runs as administrator. Input a non-elevated process injects is dropped
+/// while an elevated window is in front, so it never reaches the keyboard hook then.
+fn elevated() -> bool {
+    use windows::Win32::Security::*;
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        );
+        let _ = CloseHandle(token);
+        read.is_ok() && elevation.TokenIsElevated != 0
+    }
 }
 pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Instance> {
     // The running instance shows itself through Slint. Showing its window from here with
@@ -80,7 +151,12 @@ pub fn start(tx: impl Fn(Summon) + Send + Sync + 'static) -> anyhow::Result<Inst
         });
         match hook {
             Ok(hook) => {
-                super::log("summon: keyboard hook installed");
+                super::log(&format!(
+                    "summon: keyboard hook installed, elevated={}",
+                    elevated()
+                ));
+                // The Explorer bar's WinEvent hooks share this thread's message loop.
+                super::explorer::install_hooks();
                 let _ = ready.send(Ok(()));
                 let mut msg = MSG::default();
                 loop {
@@ -224,6 +300,9 @@ pub fn position() {
                     SWP_SHOWWINDOW,
                 );
                 let foreground = GetForegroundWindow();
+                if !own(foreground) {
+                    PREVIOUS.store(foreground.0 as isize, std::sync::atomic::Ordering::Relaxed);
+                }
                 let foreground_thread = GetWindowThreadProcessId(foreground, None);
                 let current_thread = GetCurrentThreadId();
                 let attached = foreground_thread != 0
@@ -245,16 +324,78 @@ pub fn position() {
         }
     }
 }
+/// The window that was in front when the launcher last came up, unless it was one of ours.
+static PREVIOUS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+fn own(window: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid != 0 && pid == unsafe { GetCurrentProcessId() }
+}
+/// Gives the keyboard back to the window that was in front when the launcher came up, such as
+/// the File Explorer window the user was in, while it is still there and not minimised. Call it
+/// before hiding the launcher: while the launcher is in front, Windows lets it hand the keyboard
+/// on, and once hidden, Windows would pick a window itself.
+pub fn return_to_previous() {
+    let previous = HWND(PREVIOUS.swap(0, std::sync::atomic::Ordering::Relaxed) as *mut _);
+    unsafe {
+        if previous.is_invalid()
+            || !IsWindow(Some(previous)).as_bool()
+            || !IsWindowVisible(previous).as_bool()
+            || IsIconic(previous).as_bool()
+            || own(previous)
+        {
+            return;
+        }
+        if !SetForegroundWindow(previous).as_bool() {
+            super::log("launcher: could not give the keyboard back to the window it came up over");
+        }
+    }
+}
+/// Moves the launcher so a window `width` physical pixels wide is centred on its monitor, keeping
+/// its top edge. Slint applies the new width itself; the position is right before or after it.
+pub fn recentre(width: i32) {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let Some(window) = launcher_window() else {
+            return;
+        };
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err() {
+            return;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let area = info.rcWork;
+            let _ = SetWindowPos(
+                window,
+                None,
+                area.left + (area.right - area.left - width) / 2,
+                rect.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
 pub fn focused() -> bool {
     launcher_window().is_some_and(|w| w == unsafe { GetForegroundWindow() })
 }
-/// This process's launcher window. Matching the title alone also finds an Explorer window open on
-/// a folder named kbach-search.
+/// This process's launcher window.
 fn launcher_window() -> Option<HWND> {
+    own_window(w!("kbach-search"))
+}
+/// This process's window with this title. Matching the title alone also finds, say, an Explorer
+/// window open on a folder named kbach-search.
+fn own_window(title: windows::core::PCWSTR) -> Option<HWND> {
     let me = unsafe { GetCurrentProcessId() };
     let mut after = None;
     loop {
-        let window = unsafe { FindWindowExW(None, after, None, w!("kbach-search")) }.ok()?;
+        let window = unsafe { FindWindowExW(None, after, None, title) }.ok()?;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
         if pid == me {
@@ -262,6 +403,26 @@ fn launcher_window() -> Option<HWND> {
         }
         after = Some(window);
     }
+}
+
+/// Draws the title bar of this process's window `title` light or dark to match the app's theme
+/// instead of Windows' own. Returns false when that window does not exist (yet).
+pub fn frame_theme(title: &str, dark: bool) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let Some(window) = own_window(windows::core::PCWSTR(title.as_ptr())) else {
+        return false;
+    };
+    let value = i32::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&value as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+    true
 }
 
 pub fn volume_size(path: &std::path::Path) -> u64 {
@@ -299,16 +460,27 @@ impl Drop for Instance {
 /// The icon Explorer shows for files with this extension: the registered app's, such as Excel's for
 /// `.xlsx`. Asked by extension only, so no file is opened. 32×32 straight-alpha RGBA.
 pub fn extension_icon(ext: &str) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
-    use windows::{
-        core::PCWSTR,
-        Win32::{Storage::FileSystem::FILE_ATTRIBUTE_NORMAL, UI::Shell::*},
-    };
-    let name: Vec<u16> = format!("file.{ext}").encode_utf16().chain([0]).collect();
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    shell_icon(&format!("file.{ext}"), FILE_ATTRIBUTE_NORMAL)
+}
+
+/// Explorer's folder icon, asked without touching any folder.
+pub fn folder_icon() -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    shell_icon("folder", FILE_ATTRIBUTE_DIRECTORY)
+}
+
+fn shell_icon(
+    name: &str,
+    attributes: windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    use windows::{core::PCWSTR, Win32::UI::Shell::*};
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let mut info = SHFILEINFOW::default();
     let found = unsafe {
         SHGetFileInfoW(
             PCWSTR(name.as_ptr()),
-            FILE_ATTRIBUTE_NORMAL,
+            attributes,
             Some(&mut info),
             std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
@@ -322,6 +494,101 @@ pub fn extension_icon(ext: &str) -> Option<slint::SharedPixelBuffer<slint::Rgba8
         let _ = DestroyIcon(info.hIcon);
     }
     pixels
+}
+
+/// COM for this worker thread (shell links, Explorer windows).
+pub fn com_init() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+/// Files and folders Windows lists under Recent whose shortcut changed after `since` (Unix
+/// seconds), the newest 200, resolved with `IShellLinkW` without opening the target. Needs
+/// `com_init` on this thread.
+pub fn windows_recent(since: i64) -> Vec<kbach_search::history::Visit> {
+    use kbach_search::history::{unix, Kind, Origin, Visit};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::{
+        core::{Interface, PCWSTR},
+        Win32::{System::Com::*, UI::Shell::*},
+    };
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return vec![];
+    };
+    let dir = std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\Recent");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let mut links: Vec<(std::path::PathBuf, i64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            {
+                return None;
+            }
+            let when = unix(entry.metadata().ok()?.modified().ok()?);
+            (when > since).then_some((path, when))
+        })
+        .collect();
+    links.sort_by(|a, b| b.1.cmp(&a.1));
+    links.truncate(200);
+    let Ok(link) =
+        (unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return vec![];
+    };
+    let Ok(file) = link.cast::<IPersistFile>() else {
+        return vec![];
+    };
+    links
+        .into_iter()
+        .filter_map(|(shortcut, when)| {
+            let wide: Vec<u16> = shortcut
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let mut target = [0u16; 1024];
+            unsafe {
+                file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+                link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+            }
+            let len = target.iter().position(|&c| c == 0).unwrap_or(0);
+            if len == 0 {
+                return None;
+            }
+            let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&target[..len]));
+            let meta = std::fs::metadata(&path).ok()?;
+            Some(Visit {
+                path,
+                kind: if meta.is_dir() {
+                    Kind::Folder
+                } else {
+                    Kind::File
+                },
+                origin: Origin::WindowsRecent,
+                last: when,
+                count: 1,
+            })
+        })
+        .collect()
+}
+
+/// The Downloads and Desktop folders, wherever the person moved them.
+pub fn downloads_and_desktop() -> [Option<std::path::PathBuf>; 2] {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+    let known = |id: &windows::core::GUID| unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let out = path.to_string().ok().map(std::path::PathBuf::from);
+        CoTaskMemFree(Some(path.0 as *const _));
+        out
+    };
+    [known(&FOLDERID_Downloads), known(&FOLDERID_Desktop)]
 }
 
 fn icon_pixels(icon: HICON) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {

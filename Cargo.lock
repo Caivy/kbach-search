@@ -3072,10 +3072,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "i-slint-backend-testing",
  "image",
  "kbach-core",
  "png 0.18.1",
  "rfd",
+ "serde",
+ "serde_json",
  "slint",
  "tempfile",
  "tray-icon",
