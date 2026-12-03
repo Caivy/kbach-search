@@ -5,6 +5,7 @@ use kbach_core::{
     locations::{LocationHit, LocationSearch, MatchSource},
     search::{Opts, Rank},
 };
+use kbach_search::debug;
 use kbach_search::{
     bar::{file_name_hits, Pending, SearchRequest, Surface},
     history::{self, History, Kind, Origin},
@@ -736,7 +737,7 @@ fn debug_port() -> Option<u16> {
 
 /// The app's debug routes; `.agents/skills/debug-running-app` documents them.
 fn start_debug_server(port: u16, ui: &Launcher, bar: &Bar, options: &OptionsCtl) {
-    use debug::{on_ui, Request, Response, Route};
+    use kbach_search::debug::{on_ui, Request, Response, Route};
     use serde_json::json;
     let done = |result: Result<Option<()>, Response>| match result {
         Ok(Some(())) => Response::ok(json!({ "ok": true })),

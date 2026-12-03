@@ -2,6 +2,7 @@
 //! switch, history and search results), and the type-to-search panel that typing in a File
 //! Explorer folder opens inside that window's bottom-right corner.
 use super::*;
+use kbach_search::debug;
 use kbach_search::{
     bar,
     type_search::{self, Edges, Entry, Found},
