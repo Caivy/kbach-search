@@ -3072,6 +3072,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "chrono",
  "i-slint-backend-testing",
  "image",
  "kbach-core",

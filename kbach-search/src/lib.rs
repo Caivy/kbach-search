@@ -1,5 +1,6 @@
 //! Platform-independent launcher behavior.
 pub mod bar;
+pub mod debug;
 pub mod history;
 pub mod preview;
 pub mod settings;

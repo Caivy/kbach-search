@@ -2,6 +2,7 @@
 //! switch, history and search results), and the type-to-search panel that typing in a File
 //! Explorer folder opens inside that window's bottom-right corner.
 use super::*;
+use kbach_search::debug;
 use kbach_search::{
     bar,
     type_search::{self, Edges, Entry, Found},
@@ -275,7 +276,7 @@ impl BarCtl {
                 let width = physical(type_search::WIDTH);
                 let margin = physical(type_search::MARGIN);
                 if !explorer::place_panel(window, target, width, height, margin) {
-                    log("bar: the panel's Explorer window is minimised or hidden, closing");
+                    debug::log("bar: the panel's Explorer window is minimised or hidden, closing");
                     self.detach();
                 }
                 return;
@@ -518,13 +519,15 @@ impl BarCtl {
                 return;
             }
         }
-        std::thread::spawn(move || {
+        debug::spawn("bar-walk", move || {
+            let walk = debug::span("bar.walk", folder.display().to_string());
             let entries = type_search::walk(
                 &folder,
                 type_search::DEPTH,
                 type_search::CAP,
                 type_search::BUDGET,
             );
+            drop(walk);
             let _ = slint::invoke_from_event_loop(move || {
                 with_bar(|bar| bar.walked(folder, Arc::new(entries)))
             });
@@ -639,7 +642,7 @@ impl BarCtl {
         let Some(item) = item else {
             return;
         };
-        log(&format!(
+        debug::log(&format!(
             "bar: pick row {} by {trigger}: {}",
             index + 1,
             item.path
@@ -665,7 +668,7 @@ impl BarCtl {
         if opened {
             record(&item.path, Origin::ExplorerBar);
         } else {
-            log("bar: pick did not go through, not recorded");
+            debug::log("bar: pick did not go through, not recorded");
         }
     }
 
@@ -721,7 +724,7 @@ impl BarCtl {
                 return;
             }
             if tries == 0 {
-                log("bar: Ctrl+Enter could not select the file, its folder never showed");
+                debug::log("bar: Ctrl+Enter could not select the file, its folder never showed");
             } else {
                 Self::select_when_shown(target, path, tries - 1);
             }
@@ -753,7 +756,7 @@ impl BarCtl {
     fn take_typed(&self, late: bool) {
         let typed = explorer::take_typed();
         if late && !typed.is_empty() {
-            log(&format!(
+            debug::log(&format!(
                 "bar: {} key(s) typed in File Explorer arrived without their wake-up",
                 typed.len()
             ));
@@ -773,7 +776,7 @@ impl BarCtl {
         } else if let explorer::Typing::Text(text) = typing {
             self.open_panel(window, &text);
         } else {
-            log(&format!(
+            debug::log(&format!(
                 "bar: {typing:?} typed as the panel opened came after it closed, dropped"
             ));
         }
@@ -812,7 +815,7 @@ impl BarCtl {
                     s.open && !s.items.is_empty() && !walking
                 };
                 if repeat {
-                    log("bar: a held Enter typed as the panel opened, dropped");
+                    debug::log("bar: a held Enter typed as the panel opened, dropped");
                 } else if ready {
                     let trigger = if select {
                         Trigger::TypedCtrlEnter
@@ -821,7 +824,7 @@ impl BarCtl {
                     };
                     self.pick(bar.get_selected().max(0) as usize, select, trigger);
                 } else {
-                    log("bar: Enter typed before the panel listed its rows, dropped");
+                    debug::log("bar: Enter typed before the panel listed its rows, dropped");
                 }
             }
             Typing::Escape => self.on_action("escape"),
@@ -837,7 +840,7 @@ impl BarCtl {
             return;
         };
         if !self.config.lock().is_ok_and(|c| c.explorer_type_search) {
-            log("bar: typing in File Explorer, but type to search is off in the settings");
+            debug::log("bar: typing in File Explorer, but type to search is off in the settings");
             return;
         }
         self.detach();
@@ -845,7 +848,7 @@ impl BarCtl {
         // the keyboard.
         explorer::take_typing_for(window);
         let folder = explorer::folder(window).map(PathBuf::from);
-        log(&format!(
+        debug::log(&format!(
             "bar: type-to-search in {}",
             folder
                 .as_ref()
@@ -874,7 +877,7 @@ impl BarCtl {
         }
         if let Some(panel) = explorer::bar_window() {
             if !explorer::activate(panel) {
-                log("bar: the panel could not take the keyboard");
+                debug::log("bar: the panel could not take the keyboard");
             }
         }
         bar.invoke_caret_to(text.len() as i32);
@@ -910,10 +913,10 @@ impl BarCtl {
         if !retake {
             return false;
         }
-        log("bar: File Explorer took the keyboard back as the panel opened, taking it again");
+        debug::log("bar: File Explorer took the keyboard back as the panel opened, taking it again");
         if let Some(bar) = explorer::bar_window() {
             if !explorer::activate(bar) {
-                log("bar: the panel could not take the keyboard back");
+                debug::log("bar: the panel could not take the keyboard back");
             }
         }
         self.settle_keyboard();
@@ -928,7 +931,7 @@ impl BarCtl {
         if explorer::alive(target) {
             return Some(target);
         }
-        log("bar: docked window closed, hiding the bar");
+        debug::log("bar: docked window closed, hiding the bar");
         self.detach();
         None
     }
@@ -995,7 +998,7 @@ impl BarCtl {
                 };
                 match moved {
                     Some(true) => {
-                        log("bar: the panel's Explorer window moved, closing");
+                        debug::log("bar: the panel's Explorer window moved, closing");
                         self.detach();
                     }
                     Some(false) => {}
@@ -1016,7 +1019,7 @@ impl BarCtl {
         if Some(window) != bar_window && bar_window.is_some_and(|bar| explorer::foreground() == bar)
         {
             if self.panel() {
-                log(&format!(
+                debug::log(&format!(
                     "bar: ignored a late foreground report ({window:#x}), the panel is in front"
                 ));
             }
@@ -1032,7 +1035,7 @@ impl BarCtl {
                 let open = self.state.borrow().open;
                 if !open && self.live_target().is_some() {
                     if let Some(button) = Self::button_under_cursor(&bar, window) {
-                        log(&format!("bar: focused by the {button:?} button, no quick list"));
+                        debug::log(&format!("bar: focused by the {button:?} button, no quick list"));
                     } else {
                         self.open_list(&bar);
                     }
