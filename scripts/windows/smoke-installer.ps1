@@ -65,7 +65,7 @@ try {
     if (-not (Test-Path -LiteralPath $manifest)) { throw 'install-manifest.txt missing' }
     $owned = @(Get-Content -LiteralPath $manifest | Where-Object { $_ -like 'F|*' } | ForEach-Object { $_.Substring(2) })
     foreach ($f in @('kbach-search.exe', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'DirectML.dll', 'pdfium.dll',
-            'models\granite-r1-107m\model.onnx', 'models\granite-r1-107m\tokenizer.json', 'uninstall.exe')) {
+            'uninstall.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $dir $f) -PathType Leaf)) { Fail "missing $f" }
     }
     $missing = @($owned | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_) -PathType Leaf) })

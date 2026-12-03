@@ -1,6 +1,6 @@
 # Windows installer
 
-`kbach-search-windows-x64-setup.exe` is an offline, per-user NSIS installer for Windows x64. The portable ZIP stays supported. Both are built from one payload, the staged folder `dist/kbach-search-windows-x64/` that `scripts/package-windows.sh` writes (executable, ONNX Runtime and DirectML DLLs, PDFium and its license, fonts, Granite model).
+`kbach-search-windows-x64-setup.exe` is an offline, per-user NSIS installer for Windows x64. The portable ZIP stays supported. Both are built from one payload, the staged folder `dist/kbach-search-windows-x64/` that `scripts/package-windows.sh` writes (executable, ONNX Runtime and DirectML DLLs, PDFium and its license, fonts). The Granite meaning-search model is not bundled; the app downloads it when the user switches meaning search on.
 
 ## What it does
 
@@ -25,7 +25,7 @@
 
 ## Build
 
-Third-party files (ONNX Runtime, DirectML, PDFium, the Granite model, portable NSIS) are pinned by URL and SHA-256 in `packaging/windows/inputs.txt`. `scripts/lib/fetch-input.sh` downloads each one once into `~/.cache/kbach-search/inputs/<sha256>/` and verifies it. To change a version, edit that table.
+Third-party files (ONNX Runtime, DirectML, PDFium, portable NSIS) are pinned by URL and SHA-256 in `packaging/windows/inputs.txt`. `scripts/lib/fetch-input.sh` downloads each one once into `~/.cache/kbach-search/inputs/<sha256>/` and verifies it. To change a version, edit that table.
 
 There are three ways to build:
 
@@ -40,9 +40,9 @@ KBACH_INSTALLER=0 ./scripts/package-windows.sh    # ZIP only
 ./scripts/package-windows-installer.sh --fast     # zlib instead of solid LZMA, much quicker test build
 ```
 
-`KBACH_MODEL` bundles another `model.onnx` (with `tokenizer.json` beside it) instead of the pinned one. Installer options: `--payload DIR`, `--output FILE`. Environment: `MAKENSIS`, `KBACH_VCREDIST` (path of `vc_redist.x64.exe`; default is a one-time download from `https://aka.ms/vs/17/release/vc_redist.x64.exe` into `~/.cache/kbach-search/vc_redist/`), `KBACH_VCREDIST_SHA256` (pin it; otherwise the download is trusted over TLS only). Set `KBACH_VCREDIST` for an offline build. If `makensis` is not a normal install, also set `NSISDIR` to its `share/nsis`.
+Installer options: `--payload DIR`, `--output FILE`. Environment: `MAKENSIS`, `KBACH_VCREDIST` (path of `vc_redist.x64.exe`; default is a one-time download from `https://aka.ms/vs/17/release/vc_redist.x64.exe` into `~/.cache/kbach-search/vc_redist/`), `KBACH_VCREDIST_SHA256` (pin it; otherwise the download is trusted over TLS only). Set `KBACH_VCREDIST` for an offline build. If `makensis` is not a normal install, also set `NSISDIR` to its `share/nsis`.
 
-Packaging fails before compiling when a required file is missing, an exe or DLL is not x64 PE, `model.onnx` is truncated, the payload has symlinks or file names outside `[A-Za-z0-9._ /-]`, the Cargo version is not `x.y.z`, or `VERSION.txt` in the payload differs from the Cargo version. The installer version comes from `kbach-search/Cargo.toml`. A payload staged before `VERSION.txt` existed only gets a warning. Output is `dist/kbach-search-windows-x64-setup.exe` plus a `.sha256` file. A full LZMA build of the 495 MB payload is slow.
+Packaging fails before compiling when a required file is missing, an exe or DLL is not x64 PE, the payload still bundles a `models/` folder, the payload has symlinks or file names outside `[A-Za-z0-9._ /-]`, the Cargo version is not `x.y.z`, or `VERSION.txt` in the payload differs from the Cargo version. The installer version comes from `kbach-search/Cargo.toml`. A payload staged before `VERSION.txt` existed only gets a warning. Output is `dist/kbach-search-windows-x64-setup.exe` plus a `.sha256` file. A full LZMA build of the payload (about 45 MB now that the model is downloaded on demand) takes a while.
 
 ## Verify
 

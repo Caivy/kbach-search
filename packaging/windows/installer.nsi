@@ -343,5 +343,8 @@ Section "Uninstall"
   ${EndIf}
 
   DeleteRegKey HKCU "${UNINST_KEY}"
+  ; The meaning-search model the app downloaded on demand (424 MB); it can always be downloaded again.
+  RMDir /r "$LOCALAPPDATA\kbach-search\models\granite-r1-107m"
+  RMDir "$LOCALAPPDATA\kbach-search\models"
   skip_registration:
 SectionEnd

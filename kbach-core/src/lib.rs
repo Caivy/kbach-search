@@ -7,6 +7,7 @@ pub mod fixtures;
 pub mod index;
 pub mod location;
 pub mod locations;
+pub mod model_download;
 pub mod names;
 pub mod passage_location;
 pub mod pdf;

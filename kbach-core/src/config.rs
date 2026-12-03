@@ -61,6 +61,8 @@ impl Default for RecentSources {
 #[serde(default)]
 pub struct Config {
     pub locations: Vec<SearchLocation>,
+    /// Find by meaning: off until switched on in Options, which downloads the model.
+    pub meaning_search: bool,
     pub force_cpu: bool,
     pub start_with_windows: bool,
     pub theme: ThemeChoice,
@@ -78,6 +80,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             locations: vec![],
+            meaning_search: false,
             force_cpu: false,
             start_with_windows: false,
             theme: ThemeChoice::Light,
@@ -123,6 +126,10 @@ mod tests {
         let old = "force_cpu = true\nstart_with_windows = false\nlocations = []\n";
         let config: Config = toml::from_str(old).unwrap();
         assert!(config.force_cpu);
+        assert!(
+            !config.meaning_search,
+            "meaning search is opt-in, also after an upgrade"
+        );
         assert_eq!(config.theme, ThemeChoice::Light);
         assert!(config.suggest_recent && config.recent_sources.windows_recent);
         assert!(config.explorer_type_search && config.dialog_bar);
