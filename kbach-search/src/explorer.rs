@@ -158,7 +158,9 @@ fn skipped(skip: Skip, window: HWND) {
         Skip::NoText => "the key types no text".to_string(),
         Skip::NotSearch => "the key's text does not start a search".to_string(),
     };
-    std::thread::spawn(move || super::log(&format!("type-to-search: left a key to File Explorer: {why}")));
+    kbach_search::debug::spawn("hook-log", move || {
+        kbach_search::debug::log(&format!("type-to-search: left a key to File Explorer: {why}"))
+    });
 }
 
 /// Where a File Explorer window's thread has the keyboard, by window class, for the log.
@@ -370,11 +372,11 @@ pub fn install_hooks() {
         ] {
             let hook = SetWinEventHook(event, event, None, Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
             if hook.is_invalid() {
-                super::log(&format!("explorer bar: WinEvent hook {event} failed"));
+                kbach_search::debug::log(&format!("explorer bar: WinEvent hook {event} failed"));
             }
         }
     }
-    super::log("explorer bar: WinEvent hooks installed");
+    kbach_search::debug::log("explorer bar: WinEvent hooks installed");
 }
 
 unsafe extern "system" fn win_event(
@@ -668,7 +670,7 @@ pub fn hide(bar: isize) {
                 }
             }
             let now = GetForegroundWindow();
-            super::log(&format!(
+            kbach_search::debug::log(&format!(
                 "bar: hidden while in front, foreground now {}",
                 if now == bar {
                     "still the bar".to_string()
@@ -781,7 +783,7 @@ fn browser(target: isize) -> Option<IWebBrowser2> {
         first.get_or_insert(browser);
     }
     if first.is_some() && (active.is_some() || tabs > 1) {
-        super::log(&format!(
+        kbach_search::debug::log(&format!(
             "bar: no tab of window {target:#x} matched its active tab ({}), using the first of {tabs}",
             if active.is_some() { "found" } else { "no ShellTabWindowClass" }
         ));
@@ -876,7 +878,7 @@ pub fn open_folders() -> Vec<OpenFolder> {
 pub fn navigate(target: isize, path: &str) -> bool {
     let path = kbach_search::display_path(path);
     let Some(browser) = browser(target) else {
-        super::log(&format!(
+        kbach_search::debug::log(&format!(
             "bar: navigate: no File Explorer tab belongs to window {target:#x}"
         ));
         return false;
@@ -892,14 +894,14 @@ pub fn navigate(target: isize, path: &str) -> bool {
     let Err(error) = navigated else {
         return true;
     };
-    super::log(&format!("bar: navigate: Navigate2 failed: {}", describe(&error)));
+    kbach_search::debug::log(&format!("bar: navigate: Navigate2 failed: {}", describe(&error)));
     match browse_object(&browser, &path) {
         Ok(()) => {
-            super::log("bar: navigate: IShellBrowser::BrowseObject went through instead");
+            kbach_search::debug::log("bar: navigate: IShellBrowser::BrowseObject went through instead");
             true
         }
         Err(error) => {
-            super::log(&format!("bar: navigate: {error}"));
+            kbach_search::debug::log(&format!("bar: navigate: {error}"));
             false
         }
     }
