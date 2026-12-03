@@ -38,12 +38,12 @@ fn main() -> anyhow::Result<()> {
     // A windows-subsystem app has no stderr: without this a panicking worker thread dies unseen.
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
-        log(&format!("panic in {}: {info}", thread.name().unwrap_or("unnamed thread")));
+        debug::log(&format!("panic in {}: {info}", thread.name().unwrap_or("unnamed thread")));
     }));
     match run() {
         Ok(()) => Ok(()),
         Err(error) if std::env::var("SLINT_BACKEND").as_deref() != Ok("winit-software") => {
-            log(&format!(
+            debug::log(&format!(
                 "launcher failed: {error:#}; retrying winit-software"
             ));
             let status = std::process::Command::new(std::env::current_exe()?)
@@ -57,10 +57,19 @@ fn main() -> anyhow::Result<()> {
     }
 }
 fn run() -> anyhow::Result<()> {
-    log(&format!(
-        "starting kbach-search, renderer {}",
+    let startup = debug::span("startup", "");
+    debug::log(&format!(
+        "starting kbach-search {}, renderer {}",
+        env!("CARGO_PKG_VERSION"),
         std::env::var("SLINT_BACKEND").unwrap_or_else(|_| "winit-femtovg".into())
     ));
+    debug::start_watchdog();
+    let heartbeat = slint::Timer::default();
+    heartbeat.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(100),
+        debug::heartbeat,
+    );
     if std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-femtovg");
     }
@@ -81,7 +90,7 @@ fn run() -> anyhow::Result<()> {
         let weak = ui.as_weak();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
-                log("close: hiding to tray");
+                debug::log("close: hiding to tray");
                 let _ = ui.hide();
             }
             slint::CloseRequestResponse::KeepWindowShown
@@ -101,16 +110,18 @@ fn run() -> anyhow::Result<()> {
             let weak = summon.clone();
             let live = summon_live.clone();
             let _ = slint::invoke_from_event_loop(move || {
+                let toggle = matches!(request, native::Summon::Toggle);
+                let _s = debug::span("summon", if toggle { "toggle" } else { "show" });
                 if let Some(ui) = weak.upgrade() {
-                    if matches!(request, native::Summon::Toggle)
+                    if toggle
                         && ui.window().is_visible()
                         && native::focused()
                     {
-                        log("summon: hiding foreground launcher");
+                        debug::log("summon: hiding foreground launcher");
                         native::return_to_previous();
                         let _ = ui.hide();
                     } else {
-                        log("summon: showing launcher");
+                        debug::log("summon: showing launcher");
                         let _ = ui.show();
                         native::position();
                         ui.invoke_refresh_recent();
@@ -152,8 +163,7 @@ fn run() -> anyhow::Result<()> {
                 while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                     if let Some(ui) = weak.upgrade() {
                         if event.id == ids[0] {
-                            let _ = ui.show();
-                            native::position();
+                            show_launcher(&ui);
                         } else if event.id == ids[1] {
                             ui.invoke_options();
                         } else if event.id == ids[2] {
@@ -209,7 +219,7 @@ fn run() -> anyhow::Result<()> {
     // One search worker for both windows: requests carry their surface, and each reply goes to that
     // surface's own model. The bar's keyword searches are served while a launcher meaning search
     // waits out its debounce.
-    std::thread::spawn(move || {
+    debug::spawn("search", move || {
         let reply = |surface: Surface, query: &str, meaning: bool, rows: Vec<Row>| {
             let query = query.to_owned();
             match surface {
@@ -239,7 +249,9 @@ fn run() -> anyhow::Result<()> {
                 }
             }
         };
+        let open = debug::span("search.open", "");
         let mut search = LocationSearch::new(&model_path());
+        drop(open);
         let mut pending = Pending::default();
         loop {
             if pending.is_empty() {
@@ -494,7 +506,7 @@ fn run() -> anyhow::Result<()> {
                         ui.set_has_locations(!c.locations.is_empty());
                     }
                     if let Err(e) = c.save(&Config::path()) {
-                        log(&format!("save: {e:#}"));
+                        debug::log(&format!("save: {e:#}"));
                     }
                     start_index(c.clone(), fw.clone());
                 }
@@ -619,23 +631,19 @@ fn run() -> anyhow::Result<()> {
                         (None, _, Some(bar)) if bar_shot => bar.window().take_snapshot(),
                         _ => ui.window().take_snapshot(),
                     };
-                    match snapshot {
-                        Ok(buffer) => {
-                            let path = std::env::var("KBACH_SCREENSHOT").unwrap_or_else(|_| {
-                                "../docs/verification/phase-c-launcher.png".into()
-                            });
-                            if let Ok(file) = std::fs::File::create(path) {
-                                let mut encoder =
-                                    png::Encoder::new(file, buffer.width(), buffer.height());
-                                encoder.set_color(png::ColorType::Rgba);
-                                encoder.set_depth(png::BitDepth::Eight);
-                                if let Ok(mut writer) = encoder.write_header() {
-                                    let _ = writer.write_image_data(buffer.as_bytes());
-                                }
-                            }
-                        }
-                        Err(e) => log(&format!("snapshot: {e}")),
-                    };
+                    let path = std::env::var("KBACH_SCREENSHOT")
+                        .unwrap_or_else(|_| "../docs/verification/phase-c-launcher.png".into());
+                    let written = snapshot.map_err(anyhow::Error::from).and_then(|buffer| {
+                        write_png(
+                            std::path::Path::new(&path),
+                            buffer.width(),
+                            buffer.height(),
+                            buffer.as_bytes(),
+                        )
+                    });
+                    if let Err(e) = written {
+                        debug::log(&format!("snapshot: {e:#}"));
+                    }
                     let _ = slint::quit_event_loop();
                 }
             },
@@ -657,25 +665,171 @@ fn run() -> anyhow::Result<()> {
             }
         })?;
     }
-    if !std::env::args().any(|a| a == "--background")
+    let show = !std::env::args().any(|a| a == "--background")
         && options_page.is_none()
-        && bar_demo.is_none()
-    {
+        && bar_demo.is_none();
+    if show {
         ui.show()?;
-        // winit creates the native window once the event loop starts; position it after that.
-        #[cfg(windows)]
-        slint::invoke_from_event_loop(native::position)?;
     }
+    // winit creates the native window once the event loop starts; position it after that.
+    slint::invoke_from_event_loop(move || {
+        #[cfg(windows)]
+        if show {
+            native::position();
+        }
+        drop(startup);
+    })?;
     if first_run && !demo {
         options.open(Some(2));
+    }
+    if let Some(port) = debug_port() {
+        start_debug_server(port, &ui, &bar, &options);
     }
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
 
+/// Shows the launcher where the tray's Open shows it.
+fn show_launcher(ui: &Launcher) {
+    let _ = ui.show();
+    #[cfg(windows)]
+    native::position();
+}
+
+fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<()> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgba)?;
+    writer.finish()?;
+    Ok(())
+}
+
+/// `KBACH_DEBUG=<port>` serves the debug endpoint on that port, `--debug` on the default one.
+fn debug_port() -> Option<u16> {
+    std::env::var("KBACH_DEBUG")
+        .ok()
+        .and_then(|port| port.trim().parse().ok())
+        .or_else(|| {
+            std::env::args()
+                .any(|a| a == "--debug")
+                .then_some(debug::DEFAULT_PORT)
+        })
+}
+
+/// The app's debug routes; `.agents/skills/debug-running-app` documents them.
+fn start_debug_server(port: u16, ui: &Launcher, bar: &Bar, options: &OptionsCtl) {
+    use debug::{on_ui, Request, Response, Route};
+    use serde_json::json;
+    let done = |result: Result<Option<()>, Response>| match result {
+        Ok(Some(())) => Response::ok(json!({ "ok": true })),
+        Ok(None) => Response::error(500, "launcher window gone"),
+        Err(busy) => busy,
+    };
+    let launcher = ui.as_weak();
+    let w = launcher.clone();
+    let app_status = move || {
+        let w = w.clone();
+        on_ui(move || match w.upgrade() {
+            Some(ui) => json!({
+                "launcher_visible": ui.window().is_visible(),
+                "query": ui.get_query().as_str(),
+                "index_status": ui.get_status().as_str(),
+                "device": ui.get_device().as_str(),
+            }),
+            None => json!({ "error": "launcher window gone" }),
+        })
+        .unwrap_or_else(|busy| busy.body)
+    };
+    let w = launcher.clone();
+    let summon = Route {
+        method: "POST",
+        path: "/summon",
+        run: Box::new(move |_: &Request| {
+            let w = w.clone();
+            done(on_ui(move || w.upgrade().map(|ui| show_launcher(&ui))))
+        }),
+    };
+    let w = launcher.clone();
+    let hide = Route {
+        method: "POST",
+        path: "/hide",
+        run: Box::new(move |_: &Request| {
+            let w = w.clone();
+            done(on_ui(move || {
+                w.upgrade().map(|ui| {
+                    let _ = ui.hide();
+                })
+            }))
+        }),
+    };
+    let w = launcher.clone();
+    let query = Route {
+        method: "POST",
+        path: "/query",
+        run: Box::new(move |request: &Request| {
+            let Some(q) = request.param("q").map(str::to_owned) else {
+                return Response::error(400, "missing q");
+            };
+            let w = w.clone();
+            done(on_ui(move || {
+                w.upgrade().map(|ui| {
+                    show_launcher(&ui);
+                    ui.set_query(q.as_str().into());
+                    ui.invoke_search(q.into());
+                })
+            }))
+        }),
+    };
+    let (w, b, o) = (launcher, bar.as_weak(), options.window.clone());
+    let screenshot = Route {
+        method: "GET",
+        path: "/screenshot",
+        run: Box::new(move |request: &Request| {
+            let which = request.param("window").unwrap_or("launcher").to_owned();
+            let (w, b, o) = (w.clone(), b.clone(), o.clone());
+            let shot = on_ui(move || {
+                let snapshot = match which.as_str() {
+                    "launcher" => w.upgrade().map(|ui| ui.window().take_snapshot()),
+                    "bar" => b.upgrade().map(|bar| bar.window().take_snapshot()),
+                    "options" => o.upgrade().map(|o| o.window().take_snapshot()),
+                    _ => None,
+                };
+                snapshot.map(|s| {
+                    s.map(|b| (b.width(), b.height(), b.as_bytes().to_vec()))
+                        .map_err(|e| e.to_string())
+                })
+            });
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let path = debug::log_dir().join(format!("screenshot-{millis}.png"));
+            match shot {
+                Err(busy) => busy,
+                Ok(None) => Response::error(400, "window must be launcher, bar or options"),
+                Ok(Some(Err(e))) => Response::error(500, &format!("snapshot: {e}")),
+                Ok(Some(Ok((width, height, rgba)))) => {
+                    let _ = std::fs::create_dir_all(debug::log_dir());
+                    match write_png(&path, width, height, &rgba) {
+                        Ok(()) => Response::ok(json!({ "path": path.display().to_string() })),
+                        Err(e) => Response::error(500, &format!("png: {e:#}")),
+                    }
+                }
+            }
+        }),
+    };
+    debug::serve(port, app_status, vec![summon, hide, query, screenshot]);
+}
+
 /// One search for the worker: file names (and, with `meaning`, similar meaning) across the saved
 /// locations, one row per file.
 fn find(search: &mut LocationSearch, c: &Config, query: &str, meaning: bool) -> Vec<Row> {
+    let _s = debug::span(
+        if meaning { "search.meaning" } else { "search.keyword" },
+        query,
+    );
     let mut seen_paths = HashSet::new();
     search
         .search(
@@ -689,7 +843,7 @@ fn find(search: &mut LocationSearch, c: &Config, query: &str, meaning: bool) -> 
                 gate: 1.5,
             },
             |error| {
-                log(&format!("search: {error:#}"));
+                debug::log(&format!("search: {error:#}"));
                 Ok(())
             },
         )
@@ -728,22 +882,6 @@ fn open_file(path: &str) {
     }
 }
 
-fn log(message: &str) {
-    use std::io::Write;
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("kbach-search/logs");
-    let _ = std::fs::create_dir_all(&base);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(base.join("launcher.log"))
-    {
-        let _ = writeln!(file, "{:?} {message}", std::time::SystemTime::now());
-    }
-}
-
 fn start_index(config: Config, weak: slint::Weak<Launcher>) {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -757,11 +895,15 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             old.store(true, Ordering::Relaxed);
         }
     }
-    std::thread::spawn(move || {
+    debug::spawn("index", move || {
         let Ok(_serial) = SERIAL.lock() else { return };
         if cancel.load(Ordering::Relaxed) {
             return;
         }
+        let _run = debug::span(
+            "index.run",
+            format!("{} locations", config.locations.len()),
+        );
         let (events, rx) = mpsc::channel();
         let progress = weak.clone();
         let ids = config
@@ -770,7 +912,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             .map(|l| l.id.clone())
             .collect::<Vec<_>>();
         let progress_cancel = cancel.clone();
-        let progress_thread = std::thread::spawn(move || {
+        let progress_thread = debug::spawn("index-progress", move || {
             let mut stages = std::collections::BTreeMap::new();
             for id in ids {
                 stages.insert(id, kbach_core::scan::IndexStage::Idle);
@@ -783,11 +925,16 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 std::mem::Discriminant<kbach_core::scan::IndexStage>,
                 std::time::Instant,
             )> = None;
+            let mut logged_stage = None;
             for (id, stage) in rx {
                 let names_committed =
                     matches!(stage, kbach_core::scan::IndexStage::Scanning { .. });
                 stages.insert(id, stage);
                 let stage = kbach_search::aggregate_stage(stages.values());
+                if logged_stage != Some(std::mem::discriminant(&stage)) {
+                    logged_stage = Some(std::mem::discriminant(&stage));
+                    debug::log(&format!("index stage {stage:?}"));
+                }
                 if matches!(stage,
                     kbach_core::scan::IndexStage::Extracting { done, total }
                     | kbach_core::scan::IndexStage::Embedding { done, total }
@@ -854,7 +1001,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                     (Some(emb), label)
                 }
                 Err(e) => {
-                    log(&format!("meaning search unavailable: {e:#}"));
+                    debug::log(&format!("meaning search unavailable: {e:#}"));
                     (None, format!("Meaning search unavailable: {e:#}"))
                 }
             };
@@ -875,7 +1022,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             if e.is::<kbach_core::scan::Cancelled>() {
                 return;
             }
-            log(&format!("index: {e:#}"));
+            debug::log(&format!("index: {e:#}"));
             drop(events);
             // Queue the terminal status after the progress consumer has drained.
             progress_thread.join().ok();
@@ -1007,6 +1154,7 @@ fn human_date(t: std::time::SystemTime) -> String {
 
 /// Pushes the model's rows and selection to the window, and previews the selected file.
 fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<PreviewRequest>) {
+    let _s = debug::span("ui.show_rows", format!("{} rows", m.rows.len()));
     let dark = ui.global::<Theme>().get_dark();
     let wide = !m.query.trim().is_empty() && !m.rows.is_empty();
     set_wide(ui, wide);
@@ -1195,11 +1343,11 @@ fn save_history(history: History) {
     if DEMO.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(move || {
+    debug::spawn("history-save", move || {
         static SAVING: Mutex<()> = Mutex::new(());
         let _saving = SAVING.lock();
         if let Err(e) = history.save(&History::path()) {
-            log(&format!("history: {e:#}"));
+            debug::log(&format!("history: {e:#}"));
         }
     });
 }
@@ -1236,7 +1384,7 @@ fn start_live_sources(weak: slint::Weak<Launcher>, demo: bool) -> mpsc::Sender<(
         return tx;
     }
     let _ = tx.send(());
-    std::thread::spawn(move || {
+    debug::spawn("live-sources", move || {
         #[cfg(windows)]
         native::com_init();
         #[allow(unused_mut, unused_variables)]
@@ -1363,16 +1511,18 @@ fn start_preview_worker(
     model: Arc<Mutex<LauncherModel>>,
 ) -> mpsc::Sender<PreviewRequest> {
     let (tx, rx) = mpsc::channel::<PreviewRequest>();
-    std::thread::spawn(move || {
+    debug::spawn("preview", move || {
         while let Ok(mut request) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 request = newer;
             }
+            let load = debug::span("preview.load", request.path.clone());
             let preview = kbach_search::preview::load(
                 std::path::Path::new(&request.path),
                 &request.location,
                 &request.query,
             );
+            drop(load);
             let model = model.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if model.lock().is_ok_and(|m| m.accepts_preview(&request)) {
@@ -1403,6 +1553,13 @@ fn preview_selected(
 
 fn show_preview(ui: &Launcher, preview: kbach_search::preview::Preview) {
     use kbach_search::preview::Preview;
+    let _s = debug::span("ui.show_preview", match &preview {
+        Preview::Message(_) => "message",
+        Preview::Image { .. } => "image",
+        Preview::Sheet { .. } => "sheet",
+        Preview::Text { .. } => "text",
+        Preview::Pages { .. } => "pages",
+    });
     match preview {
         Preview::Message(message) => {
             ui.set_preview_message(message.into());
@@ -1708,7 +1865,7 @@ impl OptionsCtl {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 match kbach_core::location::SearchLocation::folder(&folder) {
                     Ok(location) => c.edit(|d| d.add_folder(location)),
-                    Err(e) => log(&format!("add folder: {e:#}")),
+                    Err(e) => debug::log(&format!("add folder: {e:#}")),
                 }
                 c.show_lists();
             }
@@ -1800,7 +1957,7 @@ impl OptionsCtl {
         *self.draft.borrow_mut() = Some(draft);
         self.show_lists();
         if let Err(e) = window.show() {
-            log(&format!("options: {e}"));
+            debug::log(&format!("options: {e}"));
         }
         self.frame_theme(window.global::<Theme>().get_dark());
     }
@@ -1888,13 +2045,13 @@ impl OptionsCtl {
         if new.start_with_windows != old.start_with_windows || first_save {
             #[cfg(windows)]
             if let Err(e) = native::autostart(new.start_with_windows) {
-                log(&format!("autostart: {e:#}"));
+                debug::log(&format!("autostart: {e:#}"));
             }
         }
         *config = new.clone();
         drop(config);
         if let Err(e) = new.save(&Config::path()) {
-            log(&format!("save: {e:#}"));
+            debug::log(&format!("save: {e:#}"));
         }
         *self.draft.borrow_mut() = Some(kbach_search::settings::Settings::new(
             &new,
