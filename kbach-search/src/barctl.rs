@@ -813,6 +813,7 @@ impl BarCtl {
             return;
         };
         if !self.config.lock().is_ok_and(|c| c.explorer_type_search) {
+            log("bar: typing in File Explorer, but type to search is off in the settings");
             return;
         }
         self.detach();

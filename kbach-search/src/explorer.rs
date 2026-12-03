@@ -5,7 +5,7 @@
 use kbach_search::type_search::{self, Edges};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering},
         OnceLock,
     },
     time::Instant,
@@ -95,13 +95,81 @@ pub fn set_type_search(on: bool) {
 /// also acts on it.
 pub fn take_key(vk: u32, scan: u32) -> bool {
     if !TYPE_SEARCH.load(Ordering::Relaxed) {
+        let foreground = unsafe { GetForegroundWindow() };
+        if class_name(foreground) == "CabinetWClass" {
+            skipped(Skip::Off, foreground);
+        }
         return false;
     }
     let (Some((window, typing)), Some(send)) = (typed(vk, scan), EVENTS.get()) else {
         return false;
     };
+    SKIP.store(0, Ordering::Relaxed);
     send(BarEvent::Typed(window, typing));
     true
+}
+
+/// Why the hook left a key typed in File Explorer to Explorer. Logged when the reason changes, so
+/// a run shows why typing did not open the panel; never which key was typed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Skip {
+    Off = 1,
+    Modifier,
+    Focus,
+    NoText,
+    NotSearch,
+}
+static SKIP: AtomicU8 = AtomicU8::new(0);
+
+/// Logs `skip` unless it was the last reason logged. Called from the keyboard hook: the class
+/// names are read only when the reason changes, and the log is written on another thread.
+fn skipped(skip: Skip, window: HWND) {
+    if SKIP.swap(skip as u8, Ordering::Relaxed) == skip as u8 {
+        return;
+    }
+    let why = match skip {
+        Skip::Off => "type to search is off".to_string(),
+        Skip::Modifier => {
+            let held = [(VK_CONTROL, "Ctrl"), (VK_MENU, "Alt"), (VK_LWIN, "Win"), (VK_RWIN, "Win")]
+                .into_iter()
+                .filter(|(key, _)| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+                .join("+");
+            format!("{held} reads as held")
+        }
+        Skip::Focus => format!("the keyboard is not in its file list ({})", focus_detail(window)),
+        Skip::NoText => "the key types no text".to_string(),
+        Skip::NotSearch => "the key's text does not start a search".to_string(),
+    };
+    std::thread::spawn(move || super::log(&format!("type-to-search: left a key to File Explorer: {why}")));
+}
+
+/// Where a File Explorer window's thread has the keyboard, by window class, for the log.
+fn focus_detail(window: HWND) -> String {
+    unsafe {
+        let thread = GetWindowThreadProcessId(window, None);
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(thread, &mut info).is_err() {
+            return "no thread info".into();
+        }
+        let busy = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
+        let focus = info.hwndFocus;
+        if focus.is_invalid() {
+            return format!("no focus, busy={}", (info.flags & busy).0 != 0);
+        }
+        format!(
+            "focus {} in {}, inside the window={}, busy={}",
+            class_name(focus),
+            class_name(GetAncestor(focus, GA_PARENT)),
+            IsChild(window, focus).as_bool(),
+            (info.flags & busy).0 != 0
+        )
+    }
 }
 
 /// The hook keeps taking this File Explorer window's typing for the panel opening in it.
@@ -156,10 +224,8 @@ fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
                 },
             ));
         }
-        if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-            .into_iter()
-            .any(held)
-        {
+        if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(held) {
+            skipped(Skip::Modifier, foreground);
             return None;
         }
         let window = match opening {
@@ -172,7 +238,10 @@ fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
             // Explorer's focus may read as the bar's or as none while the panel takes it.
             Some(window) => window,
             None if keyboard_in(foreground) == Focus::FileList => foreground.0 as isize,
-            None => return None,
+            None => {
+                skipped(Skip::Focus, foreground);
+                return None;
+            }
         };
         if opening.is_some() {
             let key = match VIRTUAL_KEY(vk as u16) {
@@ -190,7 +259,10 @@ fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
             }
         }
         let thread = GetWindowThreadProcessId(hwnd(window), None);
-        let text = key_text(vk, scan, thread)?;
+        let Some(text) = key_text(vk, scan, thread) else {
+            skipped(Skip::NoText, foreground);
+            return None;
+        };
         if opening.is_some() {
             if !type_search::joins_search(&text) {
                 return None;
@@ -198,6 +270,7 @@ fn typed(vk: u32, scan: u32) -> Option<(isize, Typing)> {
             OPENING_AT.store(now(), Ordering::Relaxed);
         } else {
             if !type_search::starts_search(&text) {
+                skipped(Skip::NotSearch, foreground);
                 return None;
             }
             take_typing_for(window);
