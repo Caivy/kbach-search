@@ -9,7 +9,6 @@
 # --fast passes zlib compression to the installer build.
 #
 # Environment:
-#   KBACH_MODEL      model.onnx to bundle, with tokenizer.json beside it (default: pinned download)
 #   KBACH_INSTALLER  1 build the installer, 0 skip it, auto (default) build it when makensis is found
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,17 +34,9 @@ mkdir -p "$repo/dist"
 work=$(mktemp -d "$repo/dist/.package-windows.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 stage="$work/kbach-search-windows-x64"
-mkdir -p "$stage/models/granite-r1-107m"
+mkdir -p "$stage"
 cp target/$target/release/kbach-search.exe "$stage/"
-if [[ -n ${KBACH_MODEL:-} ]]; then
-    model=$KBACH_MODEL
-    tokenizer=$(dirname "$model")/tokenizer.json
-else
-    model=$(fetch_input model.onnx)
-    tokenizer=$(fetch_input tokenizer.json)
-fi
-ln -f "$model" "$stage/models/granite-r1-107m/model.onnx" 2>/dev/null || cp "$model" "$stage/models/granite-r1-107m/model.onnx"
-cp "$tokenizer" "$stage/models/granite-r1-107m/tokenizer.json"
+# The meaning-search model is not bundled: Options downloads it when meaning search is switched on.
 cp -r kbach-search/fonts "$stage/"
 # PDFium chromium/8125 matches pdfium-render's `pdfium_8125` API.
 for dll in onnxruntime.dll onnxruntime_providers_shared.dll DirectML.dll pdfium.dll; do

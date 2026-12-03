@@ -1,6 +1,7 @@
 //! Platform-independent launcher behavior.
 pub mod bar;
 pub mod history;
+pub mod meaning;
 pub mod preview;
 pub mod settings;
 pub mod type_search;

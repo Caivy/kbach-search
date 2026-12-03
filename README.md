@@ -6,7 +6,9 @@ Kbach Search indexes TXT, Markdown, DOCX, XLSX, PPTX, and PDF. Scanned PDFs requ
 
 ## Run on Windows
 
-Run `kbach-search-windows-x64-setup.exe` for a per-user install (administrator rights only if the Visual C++ runtime is missing; see [Windows installer](docs/windows-installer.md)), or extract the full portable ZIP and run `kbach-search.exe`, then choose your search locations in Settings and select **Start indexing**. Keep the model and runtime files beside the executable in the extracted folder.
+Run `kbach-search-windows-x64-setup.exe` for a per-user install (administrator rights only if the Visual C++ runtime is missing; see [Windows installer](docs/windows-installer.md)), or extract the full portable ZIP and run `kbach-search.exe`, then choose your search locations in Settings and select **Start indexing**. Keep the runtime files beside the executable in the extracted folder.
+
+Filename and text search work out of the box. Meaning search (topic and English↔Khmer matches) is optional: switch on **Options › General › Find documents by meaning** to download its 424 MB model once into `%LOCALAPPDATA%\kbach-search\models\granite-r1-107m\`; switching it off stops it, and **Remove model** frees the space. See [ADR 0006](docs/adr/0006-meaning-search-is-an-optional-download.md).
 
 See the [Windows run checklist](docs/windows-run-checklist.md) for launcher shortcuts and manual verification.
 
@@ -39,7 +41,7 @@ On Linux, install `cargo-xwin`, `curl`, `unzip`, and `zip`, and install the defa
 ./scripts/package-windows.sh
 ```
 
-The script creates `dist/kbach-search-windows-x64.zip` with the launcher, Granite model, ONNX Runtime with DirectML support, PDFium, and fonts. The same staged folder, `dist/kbach-search-windows-x64/`, feeds the offline setup installer. With NSIS (`makensis`) installed the script also writes `dist/kbach-search-windows-x64-setup.exe`; build only the installer from an existing staging folder with `./scripts/package-windows-installer.sh`. See [Windows installer](docs/windows-installer.md) for install, uninstall, and signing notes.
+The script creates `dist/kbach-search-windows-x64.zip` with the launcher, ONNX Runtime with DirectML support, PDFium, and fonts. The same staged folder, `dist/kbach-search-windows-x64/`, feeds the offline setup installer. With NSIS (`makensis`) installed the script also writes `dist/kbach-search-windows-x64-setup.exe`; build only the installer from an existing staging folder with `./scripts/package-windows-installer.sh`. See [Windows installer](docs/windows-installer.md) for install, uninstall, and signing notes.
 
 ## Repository layout
 

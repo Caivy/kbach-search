@@ -8,6 +8,7 @@ use kbach_core::{
 use kbach_search::{
     bar::{file_name_hits, Pending, SearchRequest, Surface},
     history::{self, History, Kind, Origin},
+    meaning::{self, Download, OnSave},
     LauncherModel, Message, PreviewRequest, Row,
 };
 use std::{
@@ -177,6 +178,13 @@ fn run() -> anyhow::Result<()> {
     }
     ui.set_has_locations(config.lock().is_ok_and(|c| !c.locations.is_empty()));
     let options = OptionsCtl::new(&ui, config.clone(), &look)?;
+    // A download stopped by quitting resumes where its partial file ends.
+    if let Ok(c) = config.lock() {
+        MEANING_ON.store(c.meaning_search, std::sync::atomic::Ordering::Relaxed);
+        if c.meaning_search && !model_installed() {
+            start_model_download(config.clone(), ui.as_weak());
+        }
+    }
     let oc = options.clone();
     ui.on_options(move || {
         oc.open(None);
@@ -240,6 +248,7 @@ fn run() -> anyhow::Result<()> {
             }
         };
         let mut search = LocationSearch::new(&model_path());
+        let mut meaning_was_ready = false;
         let mut pending = Pending::default();
         loop {
             if pending.is_empty() {
@@ -260,9 +269,15 @@ fn run() -> anyhow::Result<()> {
             let Ok(c) = worker_config.lock().map(|c| c.clone()) else {
                 return;
             };
+            // Switching meaning search off drops the loaded model with the open searchers.
+            let meaning_ready = meaning_ready(&c);
+            if meaning_was_ready && !meaning_ready {
+                search = LocationSearch::new(&model_path());
+            }
+            meaning_was_ready = meaning_ready;
             let rows = find(&mut search, &c, &request.query, false);
             reply(request.surface, &request.query, false, rows);
-            if !request.meaning {
+            if !request.meaning || !meaning_ready {
                 continue;
             }
             let deadline = std::time::Instant::now() + Duration::from_millis(350);
@@ -842,26 +857,35 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
         let device_window = weak.clone();
         let device_cancel = cancel.clone();
         let force_cpu = config.force_cpu;
+        let meaning = meaning_ready(&config);
         let load_embedder = move || {
-            let (embedder, label) = match embed::Embedder::load_with_cpu(&model_path(), force_cpu) {
-                Ok(emb) => {
-                    let label = match &emb.device {
-                        embed::Device::Cpu => "Meaning search on CPU".to_string(),
-                        embed::Device::DirectMl { adapter } => {
-                            format!("Meaning search on {adapter}")
+            let (embedder, label) =
+                match meaning.then(|| embed::Embedder::load_with_cpu(&model_path(), force_cpu)) {
+                    None => (None, String::new()),
+                    Some(loaded) => match loaded {
+                        Ok(emb) => {
+                            let label = match &emb.device {
+                                embed::Device::Cpu => "Meaning search on CPU".to_string(),
+                                embed::Device::DirectMl { adapter } => {
+                                    format!("Meaning search on {adapter}")
+                                }
+                            };
+                            (Some(emb), label)
                         }
-                    };
-                    (Some(emb), label)
-                }
-                Err(e) => {
-                    log(&format!("meaning search unavailable: {e:#}"));
-                    (None, format!("Meaning search unavailable: {e:#}"))
-                }
-            };
+                        Err(e) => {
+                            log(&format!("meaning search unavailable: {e:#}"));
+                            (None, format!("Meaning search unavailable: {e:#}"))
+                        }
+                    },
+                };
             let _ = device_window.upgrade_in_event_loop(move |ui| {
                 if !device_cancel.load(Ordering::Relaxed) {
                     ui.set_device(label.clone().into());
-                    with_options(|o| o.set_device(label.into()));
+                    with_options(|o| o.set_device(label.clone().into()));
+                    if let Ok(mut device) = DEVICE.lock() {
+                        *device = label;
+                    }
+                    show_meaning_status();
                 }
             });
             embedder
@@ -898,6 +922,134 @@ fn model_path() -> std::path::PathBuf {
         })
         .filter(|p| p.exists())
         .unwrap_or_else(embed::default_model_path)
+}
+
+/// The saved "Find by meaning" switch, for threads that do not hold the config.
+static MEANING_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DOWNLOAD: Mutex<Download> = Mutex::new(Download::Idle);
+/// Cancels the running download; replaced by each new one.
+static DOWNLOAD_CANCEL: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>> = Mutex::new(None);
+/// Where the index run loaded the model, such as "Meaning search on CPU".
+static DEVICE: Mutex<String> = Mutex::new(String::new());
+
+fn model_installed() -> bool {
+    let model = model_path();
+    model.exists() && model.with_file_name("tokenizer.json").exists()
+}
+
+fn meaning_ready(c: &Config) -> bool {
+    c.meaning_search && model_installed()
+}
+
+/// Where Options downloads the model: the per-user folder `model_path` falls back to.
+fn download_dir() -> std::path::PathBuf {
+    let model = embed::default_model_path();
+    model.parent().map(|p| p.to_path_buf()).unwrap_or(model)
+}
+
+/// Shows the line under "Find by meaning" (UI thread only).
+fn show_meaning_status() {
+    use std::sync::atomic::Ordering;
+    let installed = model_installed();
+    let download = DOWNLOAD.lock().map(|d| d.clone()).unwrap_or_default();
+    let device = DEVICE.lock().map(|d| d.clone()).unwrap_or_default();
+    let size =
+        kbach_core::model_download::total_size(&kbach_core::model_download::granite_r1_files());
+    let text = meaning::status(
+        MEANING_ON.load(Ordering::Relaxed),
+        installed,
+        &download,
+        &device,
+        size,
+    );
+    with_options(|o| {
+        o.set_meaning_status(text.into());
+        o.set_model_installed(installed);
+    });
+}
+
+fn set_download(state: Download, launcher: &slint::Weak<Launcher>) {
+    let note = match &state {
+        Download::Running { done, total } => Some(format!(
+            "Downloading the meaning model: {} of {} MB",
+            meaning::megabytes(*done),
+            meaning::megabytes(*total)
+        )),
+        Download::Failed(e) => Some(format!("Meaning model download failed: {e}")),
+        Download::Idle => None,
+    };
+    if let Ok(mut d) = DOWNLOAD.lock() {
+        *d = state;
+    }
+    let _ = launcher.upgrade_in_event_loop(move |ui| {
+        if let Some(note) = note {
+            mirror_status(&ui, note.into());
+        }
+        show_meaning_status();
+    });
+}
+
+/// Downloads the model in the background, then indexes so the passages get embedded.
+fn start_model_download(config: Arc<Mutex<Config>>, launcher: slint::Weak<Launcher>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut current) = DOWNLOAD_CANCEL.lock() {
+        if let Some(old) = current.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+    }
+    let files = kbach_core::model_download::granite_r1_files();
+    let total = kbach_core::model_download::total_size(&files);
+    set_download(Download::Running { done: 0, total }, &launcher);
+    std::thread::spawn(move || {
+        // A cancelled download may still be stopping curl; never let two write the same file.
+        let Ok(_serial) = SERIAL.lock() else { return };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut last = std::time::Instant::now();
+        let result = kbach_core::model_download::download(
+            &download_dir(),
+            &files,
+            &cancel,
+            |done, total| {
+                if last.elapsed() >= Duration::from_millis(250) {
+                    last = std::time::Instant::now();
+                    set_download(Download::Running { done, total }, &launcher);
+                }
+            },
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                log("meaning model downloaded");
+                set_download(Download::Idle, &launcher);
+                if let Ok(c) = config.lock() {
+                    if c.meaning_search {
+                        start_index(c.clone(), launcher.clone());
+                    }
+                }
+            }
+            Err(e) => {
+                log(&format!("meaning model download: {e:#}"));
+                set_download(Download::Failed(format!("{e:#}")), &launcher);
+            }
+        }
+    });
+}
+
+fn cancel_model_download() {
+    if let Ok(mut current) = DOWNLOAD_CANCEL.lock() {
+        if let Some(cancel) = current.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if let Ok(mut d) = DOWNLOAD.lock() {
+        *d = Download::Idle;
+    }
 }
 
 /// The registered app's icon for this file's type, looked up once per extension (UI thread only).
@@ -1743,6 +1895,26 @@ impl OptionsCtl {
                 launcher.invoke_reindex();
             }
         });
+        window.on_remove_model(move || {
+            let meaning_on = MEANING_ON.load(std::sync::atomic::Ordering::Relaxed);
+            if meaning_on {
+                with_options(|o| {
+                    o.set_meaning_status("Select Apply to switch meaning search off first".into())
+                });
+                return;
+            }
+            cancel_model_download();
+            let files = kbach_core::model_download::granite_r1_files();
+            match kbach_core::model_download::remove(&download_dir(), &files) {
+                Ok(()) => show_meaning_status(),
+                Err(e) => {
+                    log(&format!("remove model: {e:#}"));
+                    with_options(|o| {
+                        o.set_meaning_status(format!("Could not remove the model: {e:#}").into())
+                    });
+                }
+            }
+        });
         let c = ctl.clone();
         window.on_clear_history(move || {
             if let Ok(mut h) = HISTORY.lock() {
@@ -1772,6 +1944,7 @@ impl OptionsCtl {
         );
         use kbach_core::config::ThemeChoice;
         window.set_autostart(saved.start_with_windows);
+        window.set_meaning(saved.meaning_search);
         window.set_gpu(!saved.force_cpu);
         window.set_theme(match saved.theme {
             ThemeChoice::Light => 0,
@@ -1794,6 +1967,7 @@ impl OptionsCtl {
             status
         });
         window.set_history_note(Default::default());
+        show_meaning_status();
         if let Some(page) = page {
             window.set_page(page);
         }
@@ -1865,6 +2039,7 @@ impl OptionsCtl {
         use kbach_core::config::ThemeChoice;
         let c = &mut draft.config;
         c.start_with_windows = window.get_autostart();
+        c.meaning_search = window.get_meaning();
         c.force_cpu = !window.get_gpu();
         c.theme = match window.get_theme() {
             1 => ThemeChoice::Dark,
@@ -1884,7 +2059,16 @@ impl OptionsCtl {
             return;
         };
         let old = config.clone();
-        let reindex = draft.needs_reindex(&old) || (first_save && !new.locations.is_empty());
+        let download = DOWNLOAD.lock().map(|d| d.clone()).unwrap_or_default();
+        let meaning_action = meaning::on_save(
+            old.meaning_search,
+            new.meaning_search,
+            model_installed(),
+            &download,
+        );
+        let reindex = draft.needs_reindex(&old)
+            || (first_save && !new.locations.is_empty())
+            || matches!(meaning_action, OnSave::Embed | OnSave::Stop);
         if new.start_with_windows != old.start_with_windows || first_save {
             #[cfg(windows)]
             if let Err(e) = native::autostart(new.start_with_windows) {
@@ -1893,6 +2077,13 @@ impl OptionsCtl {
         }
         *config = new.clone();
         drop(config);
+        MEANING_ON.store(new.meaning_search, std::sync::atomic::Ordering::Relaxed);
+        match meaning_action {
+            OnSave::Download => start_model_download(self.config.clone(), launcher.as_weak()),
+            OnSave::Stop => cancel_model_download(),
+            OnSave::Embed | OnSave::Nothing => {}
+        }
+        show_meaning_status();
         if let Err(e) = new.save(&Config::path()) {
             log(&format!("save: {e:#}"));
         }

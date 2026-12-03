@@ -47,13 +47,12 @@ required=(
     kbach-search.exe onnxruntime.dll onnxruntime_providers_shared.dll DirectML.dll pdfium.dll
     PDFium-LICENSE.txt README.txt
     fonts/Inter.ttf fonts/NotoSansKhmer.ttf
-    models/granite-r1-107m/model.onnx models/granite-r1-107m/tokenizer.json
 )
 for f in "${required[@]}"; do [[ -f $payload/$f ]] || die "payload is missing $f"; done
 for f in kbach-search.exe onnxruntime.dll onnxruntime_providers_shared.dll DirectML.dll pdfium.dll; do
     is_pe_x64 "$payload/$f" || die "$f is not a Windows x64 PE file"
 done
-(($(stat -c %s "$payload/models/granite-r1-107m/model.onnx") > 1000000)) || die "model.onnx looks truncated"
+[[ ! -e $payload/models ]] || die "payload bundles models/; meaning search downloads its model on demand (restage with package-windows.sh)"
 [[ -z $(find "$payload" ! -type f ! -type d -print -quit) ]] || die "payload contains symlinks or special files"
 bad=$(cd "$payload" && find . -mindepth 1 | sed 's#^\./##' | grep -Ev '^[A-Za-z0-9._ /-]+$' || true)
 [[ -z $bad ]] || die "payload has file names the installer script does not accept: $bad"

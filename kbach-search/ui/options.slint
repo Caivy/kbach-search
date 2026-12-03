@@ -107,6 +107,11 @@ export component Options inherits Window {
     in-out property <int> page: 0;
     // General
     in-out property <bool> autostart;
+    // Find by meaning: off by default; switching it on downloads the model.
+    in-out property <bool> meaning;
+    in property <string> meaning-status;
+    in property <bool> model-installed;
+    callback remove-model();
     in-out property <bool> gpu: true;
     in property <string> device;
     in property <string> status;
@@ -162,7 +167,17 @@ export component Options inherits Window {
                         if root.page == 0: VerticalLayout { spacing: 10px;
                             PageTitle { text: "General"; }
                             Card { ToggleRow { label: "Start with Windows"; checked <=> root.autostart; } }
-                            Card { ToggleRow { row-height: 52px; label: "Use the GPU for meaning search"; detail: root.device; checked <=> root.gpu; } }
+                            SectionLabel { text: "Find by meaning"; }
+                            Card {
+                                ToggleRow { row-height: 52px; label: "Find documents by meaning"; detail: root.meaning-status; checked <=> root.meaning; }
+                                if root.meaning: ToggleRow { row-height: 52px; label: "Use the GPU for meaning search"; detail: root.device; checked <=> root.gpu; }
+                                if !root.meaning && root.model-installed: HorizontalLayout { height: 44px; padding-left: 14px; padding-right: 14px; spacing: 12px;
+                                    Text { text: "Free the disk space the model uses"; font-size: 14px; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                                    VerticalLayout { alignment: center; PushButton { label: "Remove model"; clicked => { root.remove-model(); } } }
+                                }
+                            }
+                            Text { text: "File names and the words inside files are always searched. Meaning search also finds documents about the same topic in other words, and Khmer documents from English searches (and the other way round). It needs a one-time model download and uses more memory and CPU while indexing."; font-size: 13px; color: Theme.sub; wrap: word-wrap; }
+                            SectionLabel { text: "Index"; }
                             Card {
                                 HorizontalLayout { height: 52px; padding-left: 14px; padding-right: 14px; spacing: 12px;
                                     VerticalLayout { alignment: center; horizontal-stretch: 1;
