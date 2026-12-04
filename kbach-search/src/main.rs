@@ -7,7 +7,7 @@ use kbach_core::{
 };
 use kbach_search::debug;
 use kbach_search::{
-    bar::{file_name_hits, Pending, SearchRequest, Surface},
+    bar::{Pending, SearchRequest, Surface},
     history::{self, History, Kind, Origin},
     meaning::{self, Download, OnSave},
     LauncherModel, Message, PreviewRequest, Row,
@@ -250,12 +250,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 Surface::Bar => {
                     let bm = worker_bar_model.clone();
-                    let rows = file_name_hits(rows);
                     let _ = bar_weak.upgrade_in_event_loop(move |_| {
                         if let Ok(mut m) = bm.lock() {
                             m.apply(Message::KeywordResults { query, rows });
                         }
-                        with_bar(|bar| bar.show_search());
+                        with_bar(|bar| {
+                            bar.landed();
+                            bar.show_search();
+                        });
                     });
                 }
             }
@@ -290,7 +292,7 @@ fn run() -> anyhow::Result<()> {
                 search = LocationSearch::new(&model_path());
             }
             meaning_was_ready = meaning_ready;
-            let rows = find(&mut search, &c, &request.query, false);
+            let rows = keyword_rows(&mut search, &c, request.surface, &request.query);
             reply(request.surface, &request.query, false, rows);
             if !request.meaning || !meaning_ready {
                 continue;
@@ -311,7 +313,8 @@ fn run() -> anyhow::Result<()> {
                         }
                         if let Some(other) = pending.take_next() {
                             if !other.query.trim().is_empty() {
-                                let rows = find(&mut search, &c, &other.query, false);
+                                let rows =
+                                    keyword_rows(&mut search, &c, other.surface, &other.query);
                                 reply(other.surface, &other.query, false, rows);
                             }
                         }
@@ -598,23 +601,12 @@ fn run() -> anyhow::Result<()> {
                     std::path::Path::new(&demo_folder),
                 )?;
                 let mut seen = HashSet::new();
-                let hits = kbach_core::locations::search_with_cpu(
-                    &[location],
-                    &model_path(),
-                    query,
-                    Opts {
-                        meaning: false,
-                        rank: Rank::Digup,
-                        top: 50,
-                        gate: 1.5,
-                    },
-                    true,
-                )?
-                .into_iter()
-                .filter(|hit| seen.insert(hit.path.clone()))
-                .map(row_from_hit)
-                .collect();
-                file_name_hits(hits)
+                kbach_core::locations::LocationSearch::new(&model_path())
+                    .search_names(&[location], true, query, 50, Err)?
+                    .into_iter()
+                    .filter(|hit| seen.insert(hit.path.clone()))
+                    .map(row_from_hit)
+                    .collect()
             }
         };
         bar.show()?;
@@ -839,7 +831,76 @@ fn start_debug_server(port: u16, ui: &Launcher, bar: &Bar, options: &OptionsCtl)
             }
         }),
     };
-    debug::serve(port, app_status, vec![summon, hide, query, screenshot]);
+    let bar_search = Route {
+        method: "POST",
+        path: "/bar",
+        run: Box::new(move |request: &Request| {
+            let Some(q) = request.param("q").map(str::to_owned) else {
+                return Response::error(400, "missing q");
+            };
+            let start = std::time::Instant::now();
+            let before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let b = before.clone();
+            let typed = on_ui(move || {
+                with_bar(|bar| b.store(bar.debug_type(&q), std::sync::atomic::Ordering::Relaxed))
+            });
+            if let Err(busy) = typed {
+                return busy;
+            }
+            let before = before.load(std::sync::atomic::Ordering::Relaxed);
+            // Waits for a worker reply and the folder walk (up to 30 s), then reports the rows shown.
+            loop {
+                let seen = on_ui(|| {
+                    let mut out = None;
+                    with_bar(|bar| out = Some(bar.debug_rows()));
+                    out
+                });
+                let (landed, walking, folder, rows) = match seen {
+                    Ok(Some(seen)) => seen,
+                    Ok(None) => return Response::error(500, "bar not registered"),
+                    Err(busy) => return busy,
+                };
+                let waited = start.elapsed();
+                if (landed > before && !walking) || waited > std::time::Duration::from_secs(30) {
+                    let count = rows.as_array().map_or(0, Vec::len);
+                    return Response::ok(json!({
+                        "landed": landed > before,
+                        "folder": folder.map(|f| f.display().to_string()),
+                        "elapsed_ms": waited.as_millis() as u64,
+                        "count": count,
+                        "rows": rows,
+                    }));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }),
+    };
+    debug::serve(port, app_status, vec![summon, hide, query, screenshot, bar_search]);
+}
+
+/// The keyword rows for one surface: the launcher's full keyword search, or the bar's file names
+/// only, which skips the document-content passes the bar would discard.
+fn keyword_rows(search: &mut LocationSearch, c: &Config, surface: Surface, query: &str) -> Vec<Row> {
+    match surface {
+        Surface::Launcher => find(search, c, query, false),
+        Surface::Bar => find_names(search, c, query),
+    }
+}
+
+/// File-name matches across the saved locations, one row per file.
+fn find_names(search: &mut LocationSearch, c: &Config, query: &str) -> Vec<Row> {
+    let _s = debug::span("search.names", query);
+    let mut seen_paths = HashSet::new();
+    search
+        .search_names(&c.locations, c.force_cpu, query, 50, |error| {
+            debug::log(&format!("search: {error:#}"));
+            Ok(())
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|result| seen_paths.insert(result.path.clone()))
+        .map(row_from_hit)
+        .collect()
 }
 
 /// One search for the worker: file names (and, with `meaning`, similar meaning) across the saved

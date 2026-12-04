@@ -151,6 +151,32 @@ impl LocationSearch {
         force_cpu: bool,
         query: &str,
         opts: Opts,
+        on_error: impl FnMut(anyhow::Error) -> Result<()>,
+    ) -> Result<Vec<LocationHit>> {
+        self.run(locations, force_cpu, query, Some(opts), opts.top, on_error)
+    }
+
+    /// Like `search`, but returns only the files whose names match, up to `top`, without any
+    /// document-content or meaning work.
+    pub fn search_names(
+        &mut self,
+        locations: &[SearchLocation],
+        force_cpu: bool,
+        query: &str,
+        top: usize,
+        on_error: impl FnMut(anyhow::Error) -> Result<()>,
+    ) -> Result<Vec<LocationHit>> {
+        self.run(locations, force_cpu, query, None, top, on_error)
+    }
+
+    /// `opts` is `None` for a file-name-only search.
+    fn run(
+        &mut self,
+        locations: &[SearchLocation],
+        force_cpu: bool,
+        query: &str,
+        opts: Option<Opts>,
+        top: usize,
         mut on_error: impl FnMut(anyhow::Error) -> Result<()>,
     ) -> Result<Vec<LocationHit>> {
         if self.force_cpu != force_cpu {
@@ -161,7 +187,7 @@ impl LocationSearch {
             .retain(|id, _| locations.iter().any(|location| &location.id == id));
         let mut hits = Vec::new();
         for location in locations {
-            if let Err(error) = self.search_location(location, query, opts, &mut hits) {
+            if let Err(error) = self.search_location(location, query, opts, top, &mut hits) {
                 on_error(error)?;
             }
         }
@@ -178,7 +204,8 @@ impl LocationSearch {
         &mut self,
         location: &SearchLocation,
         query: &str,
-        opts: Opts,
+        opts: Option<Opts>,
+        top: usize,
         hits: &mut Vec<LocationHit>,
     ) -> Result<()> {
         let Some(mount) = location.current_mount()? else {
@@ -207,7 +234,10 @@ impl LocationSearch {
             );
         }
         if let Some(open) = self.open.get_mut(&location.id) {
-            let (results, _) = open.searcher.search(query, opts)?;
+            let results = match opts {
+                Some(opts) => open.searcher.search(query, opts)?.0,
+                None => open.searcher.search_names(query, top)?,
+            };
             hits.extend(results.into_iter().map(|hit| LocationHit {
                 location_id: location.id.clone(),
                 path: open.root.join(&hit.path),

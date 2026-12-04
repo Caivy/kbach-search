@@ -102,6 +102,8 @@ struct State {
     walks: HashMap<PathBuf, (Instant, Arc<Vec<Entry>>)>,
     /// Folders being walked now.
     walking: HashSet<PathBuf>,
+    /// How many worker replies have reached the bar (the debug route waits on it).
+    landed: u64,
     /// Off Windows, the demo corpus stands in for the one folder open in File Explorer.
     #[cfg_attr(windows, allow(dead_code))]
     demo_folder: Option<String>,
@@ -153,6 +155,7 @@ impl BarCtl {
                 list_height: 0.0,
                 walks: HashMap::new(),
                 walking: HashSet::new(),
+                landed: 0,
                 demo_folder,
             })),
         };
@@ -191,6 +194,29 @@ impl BarCtl {
         self.state.borrow().panel.is_some()
     }
 
+    /// How many rows the open list shows before it scrolls.
+    fn visible_rows(&self) -> usize {
+        if self.panel() {
+            type_search::VISIBLE_ROWS
+        } else {
+            bar::MAX_ROWS
+        }
+    }
+
+    /// The folder this bar searches first: the panel's, or the one an Open/Save dialog shows now.
+    fn search_folder(&self) -> Option<PathBuf> {
+        let s = self.state.borrow();
+        if let Some(panel) = &s.panel {
+            return panel.folder.clone();
+        }
+        #[cfg(windows)]
+        {
+            s.target.and_then(explorer::dialog_folder).map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
     /// A list row: the name with its match spans, the parent folder as detail.
     fn row(path: &str, name: &str, spans: &[(usize, usize)], folder: bool, dark: bool) -> BarRow {
         let display = kbach_search::display_path(path);
@@ -222,11 +248,7 @@ impl BarCtl {
         };
         let headers = rows.iter().filter(|(r, _)| !r.header.is_empty()).count();
         let (rows, items): (Vec<BarRow>, Vec<Item>) = rows.into_iter().unzip();
-        let shown = if self.panel() {
-            rows.len().min(type_search::VISIBLE_ROWS)
-        } else {
-            rows.len()
-        };
+        let shown = rows.len().min(self.visible_rows());
         let height = bar::list_height(shown, headers, !hint.is_empty());
         {
             let mut s = self.state.borrow_mut();
@@ -401,12 +423,56 @@ impl BarCtl {
                 rows: recent,
             });
         }
+        if let Some(folder) = self.search_folder() {
+            self.walk(folder);
+        }
         self.show_search();
         let _ = self.tx.send(SearchRequest {
             surface: Surface::Bar,
             query: query.to_string(),
             meaning: false,
         });
+    }
+
+    /// The debug route's lever: types `query` into the bar as a keystroke would, and returns how
+    /// many worker replies had landed before.
+    pub(crate) fn debug_type(&self, query: &str) -> u64 {
+        let before = self.state.borrow().landed;
+        if let Some(bar) = self.window.upgrade() {
+            bar.set_query(query.into());
+        }
+        self.on_search(query);
+        before
+    }
+
+    /// A worker reply reached the bar.
+    pub(crate) fn landed(&self) {
+        self.state.borrow_mut().landed += 1;
+    }
+
+    /// The debug route's view: worker replies landed so far, whether the searched folder is still
+    /// being walked, the folder searched first, and the rows shown.
+    pub(crate) fn debug_rows(&self) -> (u64, bool, Option<PathBuf>, serde_json::Value) {
+        let folder = self.search_folder();
+        let s = self.state.borrow();
+        let details: Vec<String> = self.window.upgrade().map_or(vec![], |bar| {
+            bar.get_rows().iter().map(|r| r.detail.to_string()).collect()
+        });
+        let rows = s
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                serde_json::json!({
+                    "name": history::file_name(Path::new(&item.path)),
+                    "detail": details.get(i),
+                    "folder": item.folder,
+                    "path": item.path,
+                })
+            })
+            .collect();
+        let walking = folder.as_ref().is_some_and(|f| s.walking.contains(f));
+        (s.landed, walking, folder, serde_json::Value::Array(rows))
     }
 
     /// Shows the bar model's first rows; called after typing and when a search reply lands.
@@ -417,8 +483,8 @@ impl BarCtl {
         if bar.get_query().trim().is_empty() {
             return;
         }
-        if self.panel() {
-            return self.show_panel();
+        if self.panel() || self.search_folder().is_some() {
+            return self.show_folder_rows();
         }
         let dark = Self::dark(&bar);
         let rows = {
@@ -444,9 +510,9 @@ impl BarCtl {
         self.set_rows(Mode::Search, rows, "No matches yet");
     }
 
-    /// The panel's rows: the Explorer folder's and its subfolders' entries ranked together, then
-    /// the history and index rows of the bar model, the first nine on Ctrl+1..9.
-    fn show_panel(&self) {
+    /// The rows of a bar with a folder: its entries and its subfolders' ranked together, then the
+    /// history and index rows of the bar model. The panel puts its first nine on Ctrl+1..9.
+    fn show_folder_rows(&self) {
         let Some(bar) = self.window.upgrade() else {
             return;
         };
@@ -454,9 +520,11 @@ impl BarCtl {
         if query.trim().is_empty() {
             return self.close_list();
         }
+        let panel = self.panel();
+        let folder = self.search_folder();
         let (entries, walking) = {
             let s = self.state.borrow();
-            let folder = s.panel.as_ref().and_then(|p| p.folder.as_ref());
+            let folder = folder.as_ref();
             (
                 folder.and_then(|f| s.walks.get(f)).map(|(_, e)| e.clone()),
                 folder.is_some_and(|f| s.walking.contains(f)),
@@ -487,7 +555,7 @@ impl BarCtl {
             .map(|(i, hit)| {
                 let mut row = Self::row(&hit.path, &hit.name, &hit.spans, hit.folder, dark);
                 row.detail = hit.detail.into();
-                if i < type_search::VISIBLE_ROWS {
+                if panel && i < type_search::VISIBLE_ROWS {
                     row.keys = format!("Ctrl+{}", i + 1).into();
                 }
                 let item = Item {
@@ -505,9 +573,8 @@ impl BarCtl {
         self.set_rows(Mode::Search, rows, hint);
     }
 
-    /// Walks the panel's folder on a background thread, unless a recent walk is cached or one
-    /// is under way. The panel's rows refresh when it lands.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Walks a searched folder on a background thread, unless a recent walk is cached or one
+    /// is under way. The rows refresh when it lands.
     fn walk(&self, folder: PathBuf) {
         {
             let mut s = self.state.borrow_mut();
@@ -534,18 +601,18 @@ impl BarCtl {
         });
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     fn walked(&self, folder: PathBuf, entries: Arc<Vec<Entry>>) {
-        let showing = {
+        {
             let mut s = self.state.borrow_mut();
             s.walking.remove(&folder);
             s.walks.insert(folder.clone(), (Instant::now(), entries));
-            s.panel
-                .as_ref()
-                .is_some_and(|p| p.folder.as_ref() == Some(&folder))
+        }
+        let searching = {
+            let s = self.state.borrow();
+            s.open && s.mode == Mode::Search
         };
-        if showing && self.state.borrow().open {
-            self.show_panel();
+        if searching && self.search_folder().as_ref() == Some(&folder) {
+            self.show_folder_rows();
         }
     }
 
@@ -564,12 +631,12 @@ impl BarCtl {
                     let step = if action == "up" { -1 } else { 1 };
                     let selected = (bar.get_selected() + step).rem_euclid(count);
                     bar.set_selected(selected);
-                    // The panel's list scrolls as little as keeps the selection in view.
+                    // The list scrolls as little as keeps the selection in view.
                     let first = (-bar.get_list_scroll() / bar::ROW_HEIGHT).round().max(0.0);
                     let first = type_search::first_visible(
                         selected as usize,
                         first as usize,
-                        type_search::VISIBLE_ROWS,
+                        self.visible_rows(),
                     );
                     bar.set_list_scroll(-(first as f32) * bar::ROW_HEIGHT);
                 }
