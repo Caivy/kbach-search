@@ -369,6 +369,26 @@ impl SummonDetector {
         gesture
     }
 }
+/// The newest value waiting for the UI thread. A producer posts a `take` only when `put` finds the
+/// slot empty, so it never has more than one event-loop callback queued however fast it runs.
+#[derive(Default)]
+pub struct Latest<T>(std::sync::Mutex<Option<T>>);
+impl<T> Latest<T> {
+    /// Stores `value`, merged into one not yet taken. True when the slot was empty: the caller posts a `take`.
+    pub fn put(&self, value: T, merge: impl FnOnce(T, T) -> T) -> bool {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = slot.is_none();
+        *slot = Some(match slot.take() {
+            Some(old) => merge(old, value),
+            None => value,
+        });
+        was_empty
+    }
+    /// Empties the slot, returning what it held.
+    pub fn take(&self) -> Option<T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +634,18 @@ mod tests {
             d.on_key(Other, t + Duration::from_millis(351)),
             Gesture::None
         );
+    }
+    #[test]
+    fn latest_posts_once_until_taken() {
+        let slot = Latest::default();
+        let merge = |(_, a): (u32, bool), (n, b): (u32, bool)| (n, a || b);
+        assert!(slot.put((1, true), merge));
+        assert!(!slot.put((2, false), merge));
+        assert!(!slot.put((3, false), merge));
+        assert_eq!(slot.take(), Some((3, true)));
+        assert_eq!(slot.take(), None);
+        assert!(slot.put((4, false), merge));
+        assert_eq!(slot.take(), Some((4, false)));
     }
 }
 
