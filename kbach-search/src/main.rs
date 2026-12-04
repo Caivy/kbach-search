@@ -954,6 +954,7 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 std::time::Instant,
             )> = None;
             let mut logged_stage = None;
+            let pending = Arc::new(kbach_search::Latest::<(String, bool)>::default());
             for (id, stage) in rx {
                 let names_committed =
                     matches!(stage, kbach_core::scan::IndexStage::Scanning { .. });
@@ -1008,8 +1009,17 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                     kbach_core::scan::IndexStage::Ready => "Ready".into(),
                     _ => "Idle".into(),
                 };
+                if !pending.put((text, rerun), |(_, rerun_a), (text, rerun_b)| {
+                    (text, rerun_a || rerun_b)
+                }) {
+                    continue;
+                }
                 let cancel = progress_cancel.clone();
+                let pending = pending.clone();
                 let _ = progress.upgrade_in_event_loop(move |ui| {
+                    let Some((text, rerun)) = pending.take() else {
+                        return;
+                    };
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
