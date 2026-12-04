@@ -2,7 +2,7 @@
 
 Kbach Search is a Windows desktop launcher for finding local Khmer and English documents by filename, exact identifier, text, or meaning. Choose drives or folders to index, then double-tap Ctrl to search from anywhere. Results can open the document or reveal it in Explorer. Indexing and search run locally.
 
-Kbach Search indexes TXT, Markdown, DOCX, XLSX, PPTX, and PDF. Scanned PDFs require a text layer for content search.
+Kbach Search finds any file by its name, and searches the text of TXT, Markdown, DOCX, XLSX, PPTX, and PDF files. Scanned PDFs require a text layer for content search.
 
 ## Run on Windows
 

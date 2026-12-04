@@ -349,14 +349,13 @@ fn extraction_reports_progress_while_another_file_is_blocked() -> anyhow::Result
 }
 
 #[test]
-fn filename_matches_rank_above_content_matches_and_programs_are_not_listed() -> anyhow::Result<()> {
+fn filename_matches_rank_above_content_matches() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("AMEEncodingLog.txt"),
         "log line: sale officer poster exported",
     )?;
     std::fs::write(dir.path().join("Sales and Marketing Officer.png"), b"png")?;
-    std::fs::write(dir.path().join("sale officer.dll"), b"MZ")?;
     let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
     index.scan(|_| {})?;
     let mut searcher = Searcher::open(index, Path::new("unused"))?;
@@ -366,6 +365,20 @@ fn filename_matches_rank_above_content_matches_and_programs_are_not_listed() -> 
         paths,
         ["Sales and Marketing Officer.png", "AMEEncodingLog.txt"]
     );
+    Ok(())
+}
+
+#[test]
+fn every_file_is_found_by_name_whatever_its_type() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("URecorder_20260711_092219.m4a"), b"audio")?;
+    std::fs::write(dir.path().join("report.txt"), "quarterly report")?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    index.scan(|_| {})?;
+    let mut searcher = Searcher::open(index, Path::new("unused"))?;
+    let (hits, _) = searcher.search("URecorder_20260711_092219", opts())?;
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["URecorder_20260711_092219.m4a"]);
     Ok(())
 }
 
@@ -417,33 +430,6 @@ fn opening_a_searcher_does_not_break_an_indexer_mid_transaction() -> anyhow::Res
     )?;
     tx.execute("UPDATE files SET size = size", [])?;
     tx.commit()?;
-    Ok(())
-}
-
-#[test]
-fn an_index_from_before_document_types_drops_program_files_on_the_next_scan() -> anyhow::Result<()>
-{
-    let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("setup.dll"), b"MZ")?;
-    std::fs::write(dir.path().join("report.txt"), "quarterly report")?;
-    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
-    // As the previous version left it: every file listed, with a directory cache in the old shape.
-    index.conn.execute(
-        "INSERT INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status)
-         VALUES('setup.dll','setup.dll','setup','nameonly',2,1,'name-2-1','name-only')",
-        [],
-    )?;
-    index.conn.execute(
-        "INSERT INTO meta VALUES('directories', '{\"dirs\":{}}')",
-        [],
-    )?;
-    index.scan(|_| {})?;
-    let paths: Vec<String> = index
-        .conn
-        .prepare("SELECT path FROM files ORDER BY path")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    assert_eq!(paths, ["report.txt"]);
     Ok(())
 }
 
@@ -508,19 +494,5 @@ fn reusable_search_retries_a_location_after_its_index_is_created() -> anyhow::Re
     drop(search);
     std::fs::remove_dir_all(location.db_path().parent().unwrap())?;
     assert!(hits[0].path.ends_with("invoice.txt"));
-    Ok(())
-}
-
-#[test]
-fn every_file_is_found_by_name_whatever_its_type() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("URecorder_20260711_092219.m4a"), b"audio")?;
-    std::fs::write(dir.path().join("report.txt"), "quarterly report")?;
-    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
-    index.scan(|_| {})?;
-    let mut searcher = Searcher::open(index, Path::new("unused"))?;
-    let (hits, _) = searcher.search("URecorder_20260711_092219", opts())?;
-    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
-    assert_eq!(paths, ["URecorder_20260711_092219.m4a"]);
     Ok(())
 }

@@ -32,8 +32,8 @@ pub enum IndexStage {
     Embedding { done: usize, total: usize },
     Ready,
 }
-/// Bump when what a listing keeps changes (such as `DOCUMENT_EXTENSIONS`); older caches are dropped.
-const CACHE_VERSION: u32 = 2;
+/// Bump when what a listing keeps changes; older caches are dropped.
+const CACHE_VERSION: u32 = 3;
 #[derive(Default, Serialize, Deserialize)]
 pub struct DirectoryCache {
     #[serde(default)]
@@ -65,22 +65,16 @@ fn mtime(md: &std::fs::Metadata) -> u128 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos())
 }
-fn is_document(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        crate::config::DOCUMENT_EXTENSIONS
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(e))
-    })
-}
-/// Lists a directory's subdirectories and document files. Hidden and system entries are left out.
-/// On Windows the entry metadata comes with the listing; elsewhere only documents are stat'ed.
+/// Lists a directory's subdirectories and files: every file is findable by name, and extraction
+/// decides which ones have readable content. Hidden and system entries are left out.
+/// On Windows the entry metadata comes with the listing.
 fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir)?.flatten() {
         let Ok(kind) = e.file_type() else { continue };
         let path = e.path();
         let dir = kind.is_dir();
-        if !(dir || kind.is_file() && is_document(&path)) {
+        if !(dir || kind.is_file()) {
             continue;
         }
         #[cfg(windows)]

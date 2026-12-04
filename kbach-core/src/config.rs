@@ -21,13 +21,6 @@ pub fn default_excluded() -> Vec<PathBuf> {
     .map(PathBuf::from)
     .collect()
 }
-/// The file types kbach-search finds, as Gety does: office documents, text, web pages and images.
-/// Programs, libraries, logs and caches are never listed, so they cost nothing to walk past.
-pub const DOCUMENT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "csv", "rtf", "pdf", "doc", "docx", "odt", "xls", "xlsx", "xlsm", "ods", "ppt",
-    "pptx", "odp", "wps", "et", "dps", "html", "htm", "jpg", "jpeg", "png", "tif", "tiff", "bmp",
-    "webp", "gif", "avif", "heic",
-];
 /// The Appearance option: Light (the default), Dark, or whatever Windows apps use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
