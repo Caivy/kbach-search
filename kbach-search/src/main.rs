@@ -672,6 +672,7 @@ fn run() -> anyhow::Result<()> {
         bar.show()?;
         slint::invoke_from_event_loop(|| {
             if let Some(window) = explorer::bar_window() {
+                explorer::keep_off_taskbar(window);
                 explorer::hide(window);
             }
             // File Explorer or a dialog already in front sends no foreground event: dock now.
@@ -920,7 +921,8 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             "index.run",
             format!("{} locations", config.locations.len()),
         );
-        let (events, rx) = mpsc::channel();
+        let (events, rx) =
+            mpsc::channel::<(kbach_core::location::LocationId, kbach_core::scan::IndexStage)>();
         let progress = weak.clone();
         let ids = config
             .locations
@@ -934,7 +936,9 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 stages.insert(id, kbach_core::scan::IndexStage::Idle);
             }
             let mut last_update: Option<std::time::Instant> = None;
-            let mut files = 0;
+            // Each location's last name count. A location that moves on to extraction keeps its
+            // count here, so the total never drops while another location is still scanning.
+            let mut files_seen = std::collections::BTreeMap::new();
             // Re-running the visible query on every progress tick kept restarting the 350 ms meaning
             // debounce, so meaning results never arrived while indexing. Rerun on stage changes, or every 2 s.
             let mut last_rerun: Option<(
@@ -945,6 +949,10 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             for (id, stage) in rx {
                 let names_committed =
                     matches!(stage, kbach_core::scan::IndexStage::Scanning { .. });
+                if let kbach_core::scan::IndexStage::Scanning { files_seen: n } = stage {
+                    files_seen.insert(id.clone(), n);
+                }
+                let files: usize = files_seen.values().sum();
                 stages.insert(id, stage);
                 let stage = kbach_search::aggregate_stage(stages.values());
                 if logged_stage != Some(std::mem::discriminant(&stage)) {
@@ -968,12 +976,9 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                     last_rerun = Some((kind, std::time::Instant::now()));
                 }
                 use kbach_search::thousands;
-                if let kbach_core::scan::IndexStage::Scanning { files_seen } = stage {
-                    files = files.max(files_seen);
-                }
                 let text = match stage {
-                    kbach_core::scan::IndexStage::Scanning { files_seen } => {
-                        format!("Found {} files", thousands(files_seen))
+                    kbach_core::scan::IndexStage::Scanning { .. } => {
+                        format!("Found {} files", thousands(files))
                     }
                     kbach_core::scan::IndexStage::Extracting { done, total } => {
                         format!("Indexing {} of {} files", thousands(done), thousands(total))

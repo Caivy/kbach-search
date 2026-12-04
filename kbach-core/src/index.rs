@@ -492,9 +492,19 @@ impl Index {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let root = self.root.clone();
+        // An index kept inside its own search location never lists its own database files.
+        let mut excluded = excluded.to_vec();
+        if let (Some(dir), Some(name)) = (self.db_path.parent(), self.db_path.file_name()) {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut file = name.to_os_string();
+                file.push(suffix);
+                excluded.push(dir.join(file));
+            }
+        }
         let conn = &self.conn;
         let mut files_seen = 0;
-        let report = cache.walk_levels(&root, excluded, cancel, |batch| {
+        let report = cache.walk_levels(&root, &excluded, cancel, |batch| {
             if batch.is_empty() {
                 return Ok(());
             }

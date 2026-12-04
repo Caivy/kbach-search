@@ -29,7 +29,7 @@ use windows::{
 pub enum BarEvent {
     /// A window became the foreground window.
     Foreground(isize),
-    /// The watched window moved or resized.
+    /// The watched window was shown, moved or resized.
     Moved,
     /// The watched window was destroyed or hidden.
     Gone,
@@ -360,12 +360,13 @@ pub fn on_events(events: impl Fn(BarEvent) + Send + Sync + 'static) {
     let _ = EVENTS.set(Box::new(events));
 }
 
-/// Out-of-context WinEvent hooks for foreground changes, and moves and closes of the watched
-/// window. Call on a thread that pumps messages: the callbacks arrive through its message loop.
+/// Out-of-context WinEvent hooks for foreground changes, and shows, moves and closes of the
+/// watched window. Call on a thread that pumps messages: the callbacks arrive through its message loop.
 pub fn install_hooks() {
     unsafe {
         for event in [
             EVENT_SYSTEM_FOREGROUND,
+            EVENT_OBJECT_SHOW,
             EVENT_OBJECT_LOCATIONCHANGE,
             EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_HIDE,
@@ -405,7 +406,7 @@ unsafe extern "system" fn win_event(
         return;
     }
     match event {
-        EVENT_OBJECT_LOCATIONCHANGE => send(BarEvent::Moved),
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE => send(BarEvent::Moved),
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => send(BarEvent::Gone),
         _ => {}
     }
@@ -441,15 +442,20 @@ pub fn maybe_dialog(window: isize) -> bool {
     class_name(hwnd(window)) == "#32770"
 }
 
-/// The window still exists and is shown (a minimised window counts as shown).
+/// The window still exists, shown or not. An Open dialog takes the foreground a few hundred
+/// milliseconds before it is shown, and a hidden window may be shown again.
 pub fn alive(window: isize) -> bool {
-    let window = hwnd(window);
-    unsafe { IsWindow(Some(window)).as_bool() && IsWindowVisible(window).as_bool() }
+    unsafe { IsWindow(Some(hwnd(window))) }.as_bool()
 }
 
 /// The window exists, is shown and is not minimised: it can take the keyboard back.
 pub fn restored(window: isize) -> bool {
-    alive(window) && !unsafe { IsIconic(hwnd(window)) }.as_bool()
+    let window = hwnd(window);
+    unsafe {
+        IsWindow(Some(window)).as_bool()
+            && IsWindowVisible(window).as_bool()
+            && !IsIconic(window).as_bool()
+    }
 }
 
 /// The cursor in this window's client area, in physical px from its top-left corner.
@@ -473,30 +479,29 @@ pub fn own(window: isize) -> bool {
     pid == unsafe { GetCurrentProcessId() }
 }
 
-/// The dialog's file name box: control 1148, a ComboBoxEx32 holding an Edit, in Open dialogs;
-/// 1001 or 1152 in some Save and older dialogs.
+/// The dialog's file name box: the Edit with control ID 1148 (Open dialogs), 1001 (Save
+/// dialogs) or 1152 (older dialogs). Save dialogs keep it several levels down, inside their
+/// DirectUI host, so every descendant is searched. Other controls reuse 1001, such as the address
+/// bar's toolbar, so only an Edit counts.
 fn file_name_box(dialog: HWND) -> Option<HWND> {
-    for id in [1148, 1001, 1152] {
-        let Ok(control) = (unsafe { GetDlgItem(Some(dialog), id) }) else {
-            continue;
-        };
-        match class_name(control).as_str() {
-            "Edit" => return Some(control),
-            "ComboBoxEx32" | "ComboBox" => {
-                if let Some(edit) = child(control, w!("Edit")).or_else(|| {
-                    child(control, w!("ComboBox")).and_then(|combo| child(combo, w!("Edit")))
-                }) {
-                    return Some(edit);
-                }
-            }
-            _ => {}
+    unsafe extern "system" fn visit(window: HWND, found: LPARAM) -> windows::core::BOOL {
+        let found = unsafe { &mut *(found.0 as *mut Option<HWND>) };
+        let id = unsafe { GetDlgCtrlID(window) };
+        if matches!(id, 1148 | 1001 | 1152) && class_name(window) == "Edit" {
+            *found = Some(window);
+            return false.into();
         }
+        true.into()
     }
-    None
-}
-
-fn child(parent: HWND, class: PCWSTR) -> Option<HWND> {
-    unsafe { FindWindowExW(Some(parent), None, class, PCWSTR::null()) }.ok()
+    let mut found = None;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(dialog),
+            Some(visit),
+            LPARAM(&mut found as *mut Option<HWND> as isize),
+        );
+    }
+    found
 }
 
 /// This process's bar window. Found once, then kept: Slint keeps the one window for the run.
@@ -566,13 +571,40 @@ fn work_area(window: HWND, fallback: RECT) -> RECT {
     }
 }
 
-/// Makes the bar a tool window owned by the target, so it follows the target's z-order and
-/// hides when the target minimises.
+/// Keeps the bar a tool window with no taskbar button. winit rewrites the whole extended style
+/// from its own flags whenever one of them changes, which puts `WS_EX_APPWINDOW` (a taskbar
+/// button, even for an owned window) back and drops `WS_EX_TOOLWINDOW`, so every style change
+/// is filtered on its way in. Call once, on the UI thread, before the bar is first docked.
+pub fn keep_off_taskbar(bar: isize) {
+    unsafe extern "system" fn filter(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if message == WM_STYLECHANGING && wparam.0 as i32 == GWL_EXSTYLE.0 {
+            let change = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
+            change.styleNew = (change.styleNew | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        }
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+    let bar = hwnd(bar);
+    unsafe {
+        if !SetWindowSubclass(bar, Some(filter), 1, 0).as_bool() {
+            kbach_search::debug::log("bar: could not filter its window style");
+        }
+        let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
+        SetWindowLongPtrW(bar, GWL_EXSTYLE, style);
+    }
+}
+
+/// Makes the bar owned by the target, so it follows the target's z-order and hides when the
+/// target minimises.
 fn own_by(bar: HWND, target: HWND) {
     unsafe {
         SetWindowLongPtrW(bar, GWLP_HWNDPARENT, target.0 as isize);
-        let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
-        SetWindowLongPtrW(bar, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
     }
 }
 
