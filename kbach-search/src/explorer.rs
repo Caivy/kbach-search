@@ -482,26 +482,31 @@ pub fn own(window: isize) -> bool {
 /// The dialog's file name box: the Edit with control ID 1148 (Open dialogs), 1001 (Save
 /// dialogs) or 1152 (older dialogs). Save dialogs keep it several levels down, inside their
 /// DirectUI host, so every descendant is searched. Other controls reuse 1001, such as the address
-/// bar's toolbar, so only an Edit counts.
+/// bar's toolbar, so only an Edit counts. ComboBoxes also create Edit 1001; Run hosts such a
+/// ComboBox directly in its dialog.
 fn file_name_box(dialog: HWND) -> Option<HWND> {
-    unsafe extern "system" fn visit(window: HWND, found: LPARAM) -> windows::core::BOOL {
-        let found = unsafe { &mut *(found.0 as *mut Option<HWND>) };
-        let id = unsafe { GetDlgCtrlID(window) };
-        if matches!(id, 1148 | 1001 | 1152) && class_name(window) == "Edit" {
+    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> windows::core::BOOL {
+        let (dialog, found) = unsafe { &mut *(search.0 as *mut (HWND, Option<HWND>)) };
+        let named = match unsafe { GetDlgCtrlID(window) } {
+            1148 | 1152 => true,
+            1001 => *dialog != unsafe { GetAncestor(GetAncestor(window, GA_PARENT), GA_PARENT) },
+            _ => false,
+        };
+        if named && class_name(window) == "Edit" {
             *found = Some(window);
             return false.into();
         }
         true.into()
     }
-    let mut found = None;
+    let mut search = (dialog, None);
     unsafe {
         let _ = EnumChildWindows(
             Some(dialog),
             Some(visit),
-            LPARAM(&mut found as *mut Option<HWND> as isize),
+            LPARAM(&mut search as *mut (HWND, Option<HWND>) as isize),
         );
     }
-    found
+    search.1
 }
 
 /// This process's bar window. Found once, then kept: Slint keeps the one window for the run.
@@ -985,5 +990,67 @@ pub fn dialog_pick(dialog: isize, path: &str) -> bool {
             LPARAM(ok),
         )
         .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(class: PCWSTR, style: u32, parent: Option<HWND>, id: isize) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                None,
+                WINDOW_STYLE(style) | if parent.is_some() { WS_CHILD } else { WS_POPUP },
+                0,
+                0,
+                300,
+                200,
+                parent,
+                Some(HMENU(id as *mut _)),
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+
+    fn dialog() -> HWND {
+        window(w!("#32770"), 0, None, 0)
+    }
+
+    fn file_name_combo(parent: HWND, id: isize) -> HWND {
+        window(w!("ComboBox"), CBS_DROPDOWN as u32, Some(parent), id)
+    }
+
+    fn classified(dialog: HWND) -> Option<Target> {
+        let target = classify(dialog.0 as isize);
+        unsafe { DestroyWindow(dialog) }.unwrap();
+        target
+    }
+
+    #[test]
+    fn run_dialog_is_not_a_file_dialog() {
+        // Run: its command line is a dropdown ComboBox, ID 12298, right in the dialog.
+        let run = dialog();
+        file_name_combo(run, 12298);
+        assert_eq!(classified(run), None);
+    }
+
+    #[test]
+    fn save_dialog_is_a_file_dialog() {
+        let save = dialog();
+        let direct_ui_host = window(w!("Static"), 0, Some(save), 0);
+        file_name_combo(direct_ui_host, 0);
+        assert_eq!(classified(save), Some(Target::Dialog));
+    }
+
+    #[test]
+    fn open_dialog_is_a_file_dialog() {
+        let open = dialog();
+        window(w!("Edit"), 0, Some(open), 1148);
+        assert_eq!(classified(open), Some(Target::Dialog));
     }
 }
