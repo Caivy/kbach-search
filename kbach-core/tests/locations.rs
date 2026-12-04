@@ -510,3 +510,17 @@ fn reusable_search_retries_a_location_after_its_index_is_created() -> anyhow::Re
     assert!(hits[0].path.ends_with("invoice.txt"));
     Ok(())
 }
+
+#[test]
+fn every_file_is_found_by_name_whatever_its_type() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("URecorder_20260711_092219.m4a"), b"audio")?;
+    std::fs::write(dir.path().join("report.txt"), "quarterly report")?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    index.scan(|_| {})?;
+    let mut searcher = Searcher::open(index, Path::new("unused"))?;
+    let (hits, _) = searcher.search("URecorder_20260711_092219", opts())?;
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["URecorder_20260711_092219.m4a"]);
+    Ok(())
+}
