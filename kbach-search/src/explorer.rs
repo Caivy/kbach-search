@@ -987,3 +987,65 @@ pub fn dialog_pick(dialog: isize, path: &str) -> bool {
         .is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(class: PCWSTR, style: u32, parent: Option<HWND>, id: isize) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                None,
+                WINDOW_STYLE(style) | if parent.is_some() { WS_CHILD } else { WS_POPUP },
+                0,
+                0,
+                300,
+                200,
+                parent,
+                Some(HMENU(id as *mut _)),
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+
+    fn dialog() -> HWND {
+        window(w!("#32770"), 0, None, 0)
+    }
+
+    fn file_name_combo(parent: HWND, id: isize) -> HWND {
+        window(w!("ComboBox"), CBS_DROPDOWN as u32, Some(parent), id)
+    }
+
+    fn classified(dialog: HWND) -> Option<Target> {
+        let target = classify(dialog.0 as isize);
+        unsafe { DestroyWindow(dialog) }.unwrap();
+        target
+    }
+
+    #[test]
+    fn run_dialog_is_not_a_file_dialog() {
+        // Run: its command line is a dropdown ComboBox, ID 12298, right in the dialog.
+        let run = dialog();
+        file_name_combo(run, 12298);
+        assert_eq!(classified(run), None);
+    }
+
+    #[test]
+    fn save_dialog_is_a_file_dialog() {
+        let save = dialog();
+        let direct_ui_host = window(w!("Static"), 0, Some(save), 0);
+        file_name_combo(direct_ui_host, 0);
+        assert_eq!(classified(save), Some(Target::Dialog));
+    }
+
+    #[test]
+    fn open_dialog_is_a_file_dialog() {
+        let open = dialog();
+        window(w!("Edit"), 0, Some(open), 1148);
+        assert_eq!(classified(open), Some(Target::Dialog));
+    }
+}
