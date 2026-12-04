@@ -3,12 +3,11 @@ use kbach_core::{
     index::Index,
     location::SearchLocation,
     locations,
-    scan::DirectoryCache,
     search::{Opts, Rank, Searcher},
 };
 use std::{path::Path, sync::atomic::AtomicBool};
 #[test]
-fn scanner_excludes_hidden_and_reuses_directories_but_detects_file_edits() -> anyhow::Result<()> {
+fn scanner_excludes_hidden_and_detects_file_edits_in_place() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     for name in ["visible", "node_modules", ".hidden"] {
         std::fs::create_dir(dir.path().join(name))?;
@@ -23,19 +22,16 @@ fn scanner_excludes_hidden_and_reuses_directories_but_detects_file_edits() -> an
         assert!(hidden.success());
     }
     let cancel = AtomicBool::new(false);
-    let mut cache = DirectoryCache::default();
-    let first = cache.walk(dir.path(), &kbach_core::config::default_excluded(), &cancel)?;
-    assert_eq!(first.files.len(), 1);
-    assert_eq!(first.directories_read, 2);
-    let next = cache.walk(dir.path(), &kbach_core::config::default_excluded(), &cancel)?;
-    assert_eq!(next.directories_read, 0);
-    assert_eq!(next.directories_reused, 2);
+    let found =
+        kbach_core::scan::walk(dir.path(), &kbach_core::config::default_excluded(), &cancel)?;
+    assert_eq!(found.files.len(), 1);
     let mut idx = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
     idx.scan(|_| {})?;
+    assert_eq!(idx.scan(|_| {})?.unchanged, 1);
+    // Rewriting a file leaves its directory's modified time alone on NTFS; the edit is still seen.
     std::fs::write(dir.path().join("visible/a.txt"), "hello changed content")?;
     let report = idx.scan(|_| {})?;
     assert_eq!(report.changed, 1);
-    assert_eq!(report.directories_read, 0);
     Ok(())
 }
 #[test]
@@ -177,7 +173,8 @@ fn cancel_before_scan_leaves_existing_index_untouched() -> anyhow::Result<()> {
 }
 
 #[test]
-fn extraction_counts_unchanged_files_and_survives_disappearing_file() -> anyhow::Result<()> {
+fn unchanged_files_are_not_reread_and_a_deleted_file_leaves_on_the_next_scan() -> anyhow::Result<()>
+{
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("a.txt"), "searchable alpha content")?;
     std::fs::write(dir.path().join("b.txt"), "searchable beta content")?;
@@ -185,29 +182,21 @@ fn extraction_counts_unchanged_files_and_survives_disappearing_file() -> anyhow:
     index.scan(|_| {})?;
     let cancel = AtomicBool::new(false);
     let report = index.scan_names(&[], &cancel)?;
+    // Gone after the listing: its listed size and time still match, so nothing opens it.
     std::fs::remove_file(dir.path().join("a.txt"))?;
     let mut visited = 0;
-    let mut committed = false;
-    let stats = index.scan_report(
-        report,
-        &cancel,
-        |_| visited += 1,
-        |_| {
-            committed = true;
-            Ok(())
-        },
-    )?;
+    let stats = index.scan_report(report, &cancel, |_| visited += 1, |_| Ok(()))?;
     assert_eq!(visited, 2);
-    assert_eq!(stats.unchanged, 1);
-    assert_eq!(stats.errors, 1);
-    assert!(committed);
-    let status: String =
-        index
-            .conn
-            .query_row("SELECT status FROM files WHERE path='a.txt'", [], |r| {
-                r.get(0)
-            })?;
-    assert_eq!(status, "error");
+    assert_eq!(stats.unchanged, 2);
+    assert_eq!(stats.errors, 0);
+    let next = index.scan(|_| {})?;
+    assert_eq!(next.removed, 1);
+    let paths: Vec<String> = index
+        .conn
+        .prepare("SELECT path FROM files")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(paths, ["b.txt"]);
     Ok(())
 }
 
@@ -216,7 +205,7 @@ fn new_file_metadata_failure_is_persisted() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
     let report = kbach_core::scan::ScanReport {
-        files: vec![index.root.join("vanished.txt")],
+        files: vec![index.root.join("vanished.txt").into()],
         ..Default::default()
     };
     let stats = index.scan_report(report, &AtomicBool::new(false), |_| {}, |_| Ok(()))?;
@@ -242,7 +231,7 @@ fn cancelled_extraction_keeps_committed_batches_and_does_not_prune() -> anyhow::
         .map(|i| {
             let path = index.root.join(format!("new{i}.txt"));
             std::fs::write(&path, "new searchable content").unwrap();
-            path
+            path.into()
         })
         .collect();
     let cancel = AtomicBool::new(false);
@@ -330,7 +319,7 @@ fn extraction_reports_progress_while_another_file_is_blocked() -> anyhow::Result
     });
     index.scan_report(
         kbach_core::scan::ScanReport {
-            files: vec![dir.path().join("blocked.txt"), fast],
+            files: vec![dir.path().join("blocked.txt").into(), fast.into()],
             ..Default::default()
         },
         &AtomicBool::new(false),
@@ -494,5 +483,49 @@ fn reusable_search_retries_a_location_after_its_index_is_created() -> anyhow::Re
     drop(search);
     std::fs::remove_dir_all(location.db_path().parent().unwrap())?;
     assert!(hits[0].path.ends_with("invoice.txt"));
+    Ok(())
+}
+
+#[test]
+fn updating_changed_paths_touches_only_those_paths() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("old"))?;
+    std::fs::write(dir.path().join("old/a.txt"), "alpha")?;
+    // Shares the removed folder's name as a prefix, and must stay.
+    std::fs::write(dir.path().join("old.txt"), "sibling")?;
+    std::fs::write(dir.path().join("notes.txt"), "first draft")?;
+    std::fs::write(dir.path().join("keep.txt"), "kept")?;
+    let mut index = Index::open(dir.path(), Some(&dir.path().join(".index.sqlite")))?;
+    index.scan(|_| {})?;
+    // keep.txt goes away without being reported: an update must not prune it.
+    std::fs::remove_file(dir.path().join("keep.txt"))?;
+    std::fs::remove_dir_all(dir.path().join("old"))?;
+    std::fs::write(dir.path().join("notes.txt"), "second draft with more words")?;
+    std::fs::create_dir(dir.path().join("Telegram Desktop"))?;
+    std::fs::write(
+        dir.path().join("Telegram Desktop/URecorder_1.m4a"),
+        b"audio",
+    )?;
+    let stats = index.update_paths(
+        &["old".into(), "notes.txt".into(), "Telegram Desktop".into()],
+        &kbach_core::config::default_excluded(),
+        &AtomicBool::new(false),
+    )?;
+    // Name rows go in before files are read, so a new file counts as changed, as in a scan.
+    assert_eq!((stats.new + stats.changed, stats.removed), (2, 1));
+    let paths: Vec<String> = index
+        .conn
+        .prepare("SELECT path FROM files ORDER BY path")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        paths,
+        [
+            "Telegram Desktop/URecorder_1.m4a",
+            "keep.txt",
+            "notes.txt",
+            "old.txt"
+        ]
+    );
     Ok(())
 }

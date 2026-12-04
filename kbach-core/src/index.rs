@@ -226,8 +226,6 @@ pub struct ScanStats {
     /// extension -> count of files not indexed at all (images, executables, …)
     pub skipped: BTreeMap<String, usize>,
     pub seconds: f64,
-    pub directories_read: usize,
-    pub directories_reused: usize,
 }
 
 #[derive(Debug, Default)]
@@ -481,18 +479,9 @@ impl Index {
         self.scan_names_with(excluded, cancel, |_| {})
     }
 
-    pub(crate) fn scan_names_with(
-        &mut self,
-        excluded: &[PathBuf],
-        cancel: &std::sync::atomic::AtomicBool,
-        mut committed: impl FnMut(usize),
-    ) -> Result<crate::scan::ScanReport> {
-        let mut cache: crate::scan::DirectoryCache = self
-            .meta("directories")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let root = self.root.clone();
-        // An index kept inside its own search location never lists its own database files.
+    /// The excluded paths plus this index's own database files: an index kept inside its own
+    /// search location never lists them.
+    fn with_own_files(&self, excluded: &[PathBuf]) -> Vec<PathBuf> {
         let mut excluded = excluded.to_vec();
         if let (Some(dir), Some(name)) = (self.db_path.parent(), self.db_path.file_name()) {
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -502,45 +491,132 @@ impl Index {
                 excluded.push(dir.join(file));
             }
         }
-        let conn = &self.conn;
+        excluded
+    }
+
+    /// Adds a name row for each file not in the index yet, so it is findable by name before
+    /// its text is read.
+    fn insert_names(
+        &self,
+        entries: &[crate::scan::Entry],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        let tx = begin_immediate(&self.conn)?;
+        let mut st = self.conn.prepare_cached(
+            "INSERT OR IGNORE INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status)
+             VALUES(?1,?2,?3,'nameonly',?4,?5,'','pending')",
+        )?;
+        for entry in entries {
+            crate::scan::check_cancel(cancel)?;
+            let rel = entry
+                .path
+                .strip_prefix(&self.root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+            let stem = entry.path.file_stem().unwrap_or_default().to_string_lossy();
+            // The empty sha256 is what makes extraction read the file; mtime here only orders results.
+            st.execute(params![
+                rel,
+                norm(&name),
+                norm(&stem),
+                entry.size as i64,
+                entry.mtime as i64
+            ])?;
+        }
+        drop(st);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Brings the index up to date for these paths only, relative to the root, as a change
+    /// watcher reports them. A file is read again if it changed, a directory is walked, and a
+    /// path that no longer exists leaves the index with everything under it. Unlike a scan,
+    /// nothing else is touched. New passages get their vectors on the next full index run.
+    pub fn update_paths(
+        &mut self,
+        changed: &[PathBuf],
+        excluded: &[PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ScanStats> {
+        let excluded = self.with_own_files(excluded);
+        let mut entries = Vec::new();
+        let mut gone = Vec::new();
+        for rel in changed {
+            let path = self.root.join(rel);
+            if crate::scan::is_excluded(&path, &self.root, &excluded) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(md) if md.is_dir() => {
+                    entries.extend(crate::scan::walk(&path, &excluded, cancel)?.files)
+                }
+                Ok(md) if md.is_file() => entries.push(crate::scan::Entry {
+                    path,
+                    dir: false,
+                    size: md.len(),
+                    mtime: md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos()),
+                }),
+                Ok(_) => {}
+                Err(_) => gone.push(rel.to_string_lossy().replace('\\', "/")),
+            }
+        }
+        let mut stats = ScanStats::default();
+        if !gone.is_empty() {
+            let tx = begin_immediate(&self.conn)?;
+            for rel in &gone {
+                let ids = self
+                    .conn
+                    .prepare_cached(
+                        // The path and everything under it ('0' follows '/'), by the path index.
+                        "SELECT id FROM files WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')",
+                    )?
+                    .query_map([rel], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for id in ids {
+                    self.delete_passages(id)?;
+                    self.conn.execute("DELETE FROM files WHERE id=?1", [id])?;
+                    stats.removed += 1;
+                }
+            }
+            tx.commit()?;
+        }
+        if entries.is_empty() {
+            return Ok(stats);
+        }
+        self.insert_names(&entries, cancel)?;
+        let read = self.read_files(&entries, false, cancel, |_| {}, |_| Ok(()))?;
+        Ok(ScanStats {
+            removed: stats.removed,
+            ..read
+        })
+    }
+
+    pub(crate) fn scan_names_with(
+        &mut self,
+        excluded: &[PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+        mut committed: impl FnMut(usize),
+    ) -> Result<crate::scan::ScanReport> {
+        let root = self.root.clone();
+        let excluded = self.with_own_files(excluded);
         let mut files_seen = 0;
-        let report = cache.walk_levels(&root, &excluded, cancel, |batch| {
+        let report = crate::scan::walk_levels(&root, &excluded, cancel, |batch| {
             if batch.is_empty() {
                 return Ok(());
             }
-            let tx = begin_immediate(conn)?;
-            let mut st = conn.prepare_cached(
-                "INSERT OR IGNORE INTO files(path,name_norm,stem_norm,kind,size,mtime_ns,sha256,status)
-                 VALUES(?1,?2,?3,'nameonly',?4,?5,'','pending')",
-            )?;
-            for entry in batch {
-                crate::scan::check_cancel(cancel)?;
-                let rel = entry
-                    .path
-                    .strip_prefix(&root)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-                let stem = entry.path.file_stem().unwrap_or_default().to_string_lossy();
-                // The empty sha256 is what makes extraction read the file; mtime here only orders results.
-                st.execute(params![
-                    rel,
-                    norm(&name),
-                    norm(&stem),
-                    entry.size as i64,
-                    entry.mtime as i64
-                ])?;
-            }
-            drop(st);
-            tx.commit()?;
+            self.insert_names(batch, cancel)?;
             files_seen += batch.len();
             committed(files_seen);
             Ok(())
         })?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta VALUES('directories',?1)",
-            [serde_json::to_string(&cache)?],
-        )?;
+        // Listings were cached here before every directory was listed on each scan.
+        self.conn
+            .execute("DELETE FROM meta WHERE key='directories'", [])?;
         Ok(report)
     }
 
@@ -565,6 +641,20 @@ impl Index {
     pub fn scan_report(
         &mut self,
         report: crate::scan::ScanReport,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: impl FnMut(&str),
+        batch_ready: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<ScanStats> {
+        self.read_files(&report.files, true, cancel, progress, batch_ready)
+    }
+
+    /// Reads each file whose size or modified time differs from the index. With `whole`, the
+    /// files are everything in the location: rows for any other path are removed, and the
+    /// location-wide records are written.
+    fn read_files(
+        &mut self,
+        files: &[crate::scan::Entry],
+        whole: bool,
         cancel: &std::sync::atomic::AtomicBool,
         mut progress: impl FnMut(&str),
         mut batch_ready: impl FnMut(&mut Self) -> Result<()>,
@@ -593,15 +683,13 @@ impl Index {
             }
         }
         let force = self.meta("extract_version").as_deref() != Some(EXTRACT_VERSION);
-        stats.directories_read = report.directories_read;
-        stats.directories_reused = report.directories_reused;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(
                 std::thread::available_parallelism()
                     .map_or(1, |n| n.get().saturating_sub(1).max(1)),
             )
             .build()?;
-        for paths in report.files.chunks(EXTRACTION_BATCH_SIZE) {
+        for entries in files.chunks(EXTRACTION_BATCH_SIZE) {
             crate::scan::check_cancel(cancel)?;
             let (send, receive) = std::sync::mpsc::channel();
             // A batch bounds extracted text in memory. Only this thread touches SQLite.
@@ -611,12 +699,33 @@ impl Index {
                 let pool = &pool;
                 threads.spawn(move || {
                     pool.scope(|scope| {
-                        for path in paths {
+                        for entry in entries {
+                            let path = &entry.path;
                             let send = send.clone();
                             let known = &known;
                             scope.spawn(move |_| {
                                 let result = (|| -> Result<_> {
                                     crate::scan::check_cancel(cancel)?;
+                                    let rel = path
+                                        .strip_prefix(root)?
+                                        .to_string_lossy()
+                                        .replace('\\', "/");
+                                    let old = known.get(&rel).filter(|_| !force);
+                                    // The listing's size and time match the index: nothing to
+                                    // open. Opening every file was most of a scan on a hard disk.
+                                    let (size, mtime) = (entry.size as i64, entry.mtime as i64);
+                                    if mtime != 0
+                                        && old.is_some_and(|o| {
+                                            o.1 == size && o.2 == mtime && !o.3.is_empty()
+                                        })
+                                    {
+                                        return Ok(PreparedFile {
+                                            size,
+                                            mtime,
+                                            kind: Kind::NameOnly,
+                                            outcome: PreparedOutcome::Unchanged,
+                                        });
+                                    }
                                     let md = path.metadata()?;
                                     let mtime = md
                                         .modified()?
@@ -624,11 +733,6 @@ impl Index {
                                         .map(|d| d.as_nanos() as i64)
                                         .unwrap_or(0);
                                     let size = md.len() as i64;
-                                    let rel = path
-                                        .strip_prefix(root)?
-                                        .to_string_lossy()
-                                        .replace('\\', "/");
-                                    let old = known.get(&rel).filter(|_| !force);
                                     if old.is_some_and(|o| {
                                         o.1 == size && o.2 == mtime && !o.3.is_empty()
                                     }) {
@@ -678,7 +782,7 @@ impl Index {
                         }
                     })
                 });
-                let mut prepared_batch = Vec::with_capacity(paths.len());
+                let mut prepared_batch = Vec::with_capacity(entries.len());
                 for (path, prepared) in receive {
                     crate::scan::check_cancel(cancel)?;
                     let rel = path
@@ -803,26 +907,28 @@ impl Index {
             batch_ready(self)?;
         }
         crate::scan::check_cancel(cancel)?;
-        let seen_set: std::collections::HashSet<&String> = seen.iter().collect();
-        let tx = begin_immediate(&self.conn)?;
-        for (rel, (id, ..)) in &known {
-            crate::scan::check_cancel(cancel)?;
-            if !seen_set.contains(rel) {
-                self.delete_passages(*id)?;
-                self.conn.execute("DELETE FROM files WHERE id=?1", [id])?;
-                stats.removed += 1;
+        if whole {
+            let seen_set: std::collections::HashSet<&String> = seen.iter().collect();
+            let tx = begin_immediate(&self.conn)?;
+            for (rel, (id, ..)) in &known {
+                crate::scan::check_cancel(cancel)?;
+                if !seen_set.contains(rel) {
+                    self.delete_passages(*id)?;
+                    self.conn.execute("DELETE FROM files WHERE id=?1", [id])?;
+                    stats.removed += 1;
+                }
             }
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta VALUES('skipped', ?1)",
+                [serde_json::to_string(&stats.skipped)?],
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta VALUES('extract_version', ?1)",
+                [EXTRACT_VERSION],
+            )?;
+            crate::scan::check_cancel(cancel)?;
+            tx.commit()?;
         }
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta VALUES('skipped', ?1)",
-            [serde_json::to_string(&stats.skipped)?],
-        )?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta VALUES('extract_version', ?1)",
-            [EXTRACT_VERSION],
-        )?;
-        crate::scan::check_cancel(cancel)?;
-        tx.commit()?;
         batch_ready(self)?;
         stats.seconds = t0.elapsed().as_secs_f64();
         Ok(stats)
