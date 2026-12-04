@@ -507,7 +507,13 @@ fn updating_changed_paths_touches_only_those_paths() -> anyhow::Result<()> {
         b"audio",
     )?;
     let stats = index.update_paths(
-        &["old".into(), "notes.txt".into(), "Telegram Desktop".into()],
+        // The folder and the file in it, as Windows reports a new folder.
+        &[
+            "old".into(),
+            "notes.txt".into(),
+            "Telegram Desktop".into(),
+            "Telegram Desktop/URecorder_1.m4a".into(),
+        ],
         &kbach_core::config::default_excluded(),
         &AtomicBool::new(false),
     )?;

@@ -588,6 +588,9 @@ impl Index {
         if entries.is_empty() {
             return Ok(stats);
         }
+        // A new folder and the files in it are reported together: read each file once.
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries.dedup_by(|a, b| a.path == b.path);
         self.insert_names(&entries, cancel)?;
         let read = self.read_files(&entries, false, cancel, |_| {}, |_| Ok(()))?;
         Ok(ScanStats {
