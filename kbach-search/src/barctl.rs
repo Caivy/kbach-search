@@ -923,8 +923,9 @@ impl BarCtl {
         true
     }
 
-    /// The docked window, while it still exists and is shown. A closed or hidden target detaches
-    /// the bar, so it never lingers on screen or acts on a dead window.
+    /// The docked window, while it still exists. A closed target detaches the bar, so it never
+    /// acts on a dead window. A target not shown yet, or hidden, keeps it: `place` hides the bar
+    /// until the target's show event docks it.
     #[cfg(windows)]
     fn live_target(&self) -> Option<isize> {
         let target = self.state.borrow().target?;
@@ -1007,7 +1008,10 @@ impl BarCtl {
                 return;
             }
             BarEvent::Gone => {
-                self.live_target();
+                // Destroyed: detach. Hidden: the bar hides with it until it is shown again.
+                if self.live_target().is_some() {
+                    self.place();
+                }
                 return;
             }
             BarEvent::Foreground(window) => window,
