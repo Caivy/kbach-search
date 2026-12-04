@@ -672,6 +672,7 @@ fn run() -> anyhow::Result<()> {
         bar.show()?;
         slint::invoke_from_event_loop(|| {
             if let Some(window) = explorer::bar_window() {
+                explorer::keep_off_taskbar(window);
                 explorer::hide(window);
             }
             // File Explorer or a dialog already in front sends no foreground event: dock now.

@@ -566,13 +566,40 @@ fn work_area(window: HWND, fallback: RECT) -> RECT {
     }
 }
 
-/// Makes the bar a tool window owned by the target, so it follows the target's z-order and
-/// hides when the target minimises.
+/// Keeps the bar a tool window with no taskbar button. winit rewrites the whole extended style
+/// from its own flags whenever one of them changes, which puts `WS_EX_APPWINDOW` (a taskbar
+/// button, even for an owned window) back and drops `WS_EX_TOOLWINDOW`, so every style change
+/// is filtered on its way in. Call once, on the UI thread, before the bar is first docked.
+pub fn keep_off_taskbar(bar: isize) {
+    unsafe extern "system" fn filter(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if message == WM_STYLECHANGING && wparam.0 as i32 == GWL_EXSTYLE.0 {
+            let change = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
+            change.styleNew = (change.styleNew | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        }
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+    let bar = hwnd(bar);
+    unsafe {
+        if !SetWindowSubclass(bar, Some(filter), 1, 0).as_bool() {
+            kbach_search::debug::log("bar: could not filter its window style");
+        }
+        let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
+        SetWindowLongPtrW(bar, GWL_EXSTYLE, style);
+    }
+}
+
+/// Makes the bar owned by the target, so it follows the target's z-order and hides when the
+/// target minimises.
 fn own_by(bar: HWND, target: HWND) {
     unsafe {
         SetWindowLongPtrW(bar, GWLP_HWNDPARENT, target.0 as isize);
-        let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
-        SetWindowLongPtrW(bar, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW.0 as isize);
     }
 }
 
