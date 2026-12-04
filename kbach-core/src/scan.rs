@@ -1,9 +1,9 @@
-//! Parallel directory enumeration; cached listings avoid rereading unchanged directories.
+//! Parallel directory enumeration. Each listing carries its files' size and modified time, so
+//! finding what changed needs no call per file.
 use anyhow::Result;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::UNIX_EPOCH,
@@ -32,32 +32,31 @@ pub enum IndexStage {
     Embedding { done: usize, total: usize },
     Ready,
 }
-/// Bump when what a listing keeps changes; older caches are dropped.
-const CACHE_VERSION: u32 = 3;
-#[derive(Default, Serialize, Deserialize)]
-pub struct DirectoryCache {
-    #[serde(default)]
-    version: u32,
-    dirs: BTreeMap<PathBuf, Listing>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct Listing {
-    mtime: u128,
-    children: Vec<Entry>,
-}
-/// A directory child as the listing reported it, so walking needs no extra call per file.
-#[derive(Clone, Serialize, Deserialize)]
+/// A directory child as its directory's listing reported it: on Windows the size and modified
+/// time come with the listing, so no file is opened to read them. `size` and `mtime` are 0 for a
+/// directory, and for an entry made from a bare path, which never matches the index and so is
+/// always read.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
     pub dir: bool,
     pub size: u64,
     pub mtime: u128,
 }
+impl From<PathBuf> for Entry {
+    fn from(path: PathBuf) -> Self {
+        Entry {
+            path,
+            dir: false,
+            size: 0,
+            mtime: 0,
+        }
+    }
+}
 #[derive(Default)]
 pub struct ScanReport {
-    pub files: Vec<PathBuf>,
-    pub directories_read: usize,
-    pub directories_reused: usize,
+    /// Every file found, newest first.
+    pub files: Vec<Entry>,
 }
 fn mtime(md: &std::fs::Metadata) -> u128 {
     md.modified()
@@ -107,90 +106,56 @@ fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
     }
     Ok(out)
 }
-impl DirectoryCache {
-    pub fn walk(
-        &mut self,
-        root: &Path,
-        excluded: &[PathBuf],
-        cancel: &AtomicBool,
-    ) -> Result<ScanReport> {
-        self.walk_levels(root, excluded, cancel, |_| Ok(()))
-    }
-    /// Breadth-first walk; `found` receives document files in batches within each level,
-    /// so one wide level does not hold up publication of the first filenames.
-    pub fn walk_levels(
-        &mut self,
-        root: &Path,
-        excluded: &[PathBuf],
-        cancel: &AtomicBool,
-        mut found: impl FnMut(&[Entry]) -> Result<()>,
-    ) -> Result<ScanReport> {
-        if self.version != CACHE_VERSION {
-            self.dirs.clear();
-            self.version = CACHE_VERSION;
+/// Whether the walk skips this path itself: an absolute excluded path and everything under it,
+/// or a relative one matched from the root (`Program Files`) or by name anywhere (`node_modules`).
+/// Paths under a skipped directory are never reached by the walk, so check every ancestor too
+/// when the path did not come from a walk.
+pub fn is_excluded(path: &Path, root: &Path, excluded: &[PathBuf]) -> bool {
+    excluded.iter().any(|p| {
+        if p.is_absolute() {
+            path.starts_with(p)
+        } else {
+            path.strip_prefix(root).unwrap_or(path).starts_with(p)
+                || path.file_name() == Some(p.as_os_str())
         }
-        let mut report = ScanReport::default();
-        let mut files: Vec<Entry> = Vec::new();
-        let mut frontier = vec![root.to_path_buf()];
-        let mut next_cache = BTreeMap::new();
-        while !frontier.is_empty() {
-            const DIRECTORY_BATCH: usize = 128;
-            let level = std::mem::take(&mut frontier);
-            for directories in level.chunks(DIRECTORY_BATCH) {
-                check_cancel(cancel)?;
-                let listings: Vec<_> = directories
-                    .par_iter()
-                    .map(|dir| -> Result<_> {
-                        let mtime = mtime(&dir.metadata()?);
-                        let cached = self.dirs.get(dir).filter(|l| l.mtime == mtime);
-                        let listing = if let Some(l) = cached {
-                            l.clone()
-                        } else {
-                            Listing {
-                                mtime,
-                                children: list(dir)?,
-                            }
-                        };
-                        Ok((dir.clone(), listing, cached.is_some()))
-                    })
-                    .collect();
-                let batch_start = files.len();
-                for item in listings {
-                    // Unreadable directories are omitted, never followed through symlinks.
-                    let Ok((dir, listing, reused)) = item else {
+    })
+}
+pub fn walk(root: &Path, excluded: &[PathBuf], cancel: &AtomicBool) -> Result<ScanReport> {
+    walk_levels(root, excluded, cancel, |_| Ok(()))
+}
+/// Breadth-first walk that lists every directory; `found` receives files in batches within
+/// each level, so one wide level does not hold up publication of the first filenames.
+pub fn walk_levels(
+    root: &Path,
+    excluded: &[PathBuf],
+    cancel: &AtomicBool,
+    mut found: impl FnMut(&[Entry]) -> Result<()>,
+) -> Result<ScanReport> {
+    let mut files: Vec<Entry> = Vec::new();
+    let mut frontier = vec![root.to_path_buf()];
+    while !frontier.is_empty() {
+        const DIRECTORY_BATCH: usize = 128;
+        let level = std::mem::take(&mut frontier);
+        for directories in level.chunks(DIRECTORY_BATCH) {
+            check_cancel(cancel)?;
+            let listings: Vec<_> = directories.par_iter().map(|dir| list(dir)).collect();
+            let batch_start = files.len();
+            // Unreadable directories are omitted, never followed through symlinks.
+            for children in listings.into_iter().flatten() {
+                for child in children {
+                    if is_excluded(&child.path, root, excluded) {
                         continue;
-                    };
-                    if reused {
-                        report.directories_reused += 1;
+                    }
+                    if child.dir {
+                        frontier.push(child.path);
                     } else {
-                        report.directories_read += 1;
+                        files.push(child);
                     }
-                    for child in &listing.children {
-                        let path = &child.path;
-                        if excluded.iter().any(|p| {
-                            if p.is_absolute() {
-                                path.starts_with(p)
-                            } else {
-                                path.strip_prefix(root).unwrap_or(path).starts_with(p)
-                                    || path.file_name() == Some(p.as_os_str())
-                            }
-                        }) {
-                            continue;
-                        }
-                        if child.dir {
-                            frontier.push(path.clone());
-                        } else {
-                            files.push(child.clone());
-                        }
-                    }
-                    next_cache.insert(dir, listing);
                 }
-                found(&files[batch_start..])?;
             }
+            found(&files[batch_start..])?;
         }
-        self.dirs = next_cache;
-        files.sort_by_key(|f| std::cmp::Reverse(f.mtime));
-        report.files = files.into_iter().map(|f| f.path).collect();
-        Ok(report)
     }
+    files.sort_by_key(|f| std::cmp::Reverse(f.mtime));
+    Ok(ScanReport { files })
 }

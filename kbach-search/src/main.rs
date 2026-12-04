@@ -22,6 +22,8 @@ mod explorer;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
+#[cfg(windows)]
+mod watch;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 slint::slint! {
     export { Theme } from "../ui/theme.slint";
@@ -900,12 +902,13 @@ fn open_file(path: &str) {
 }
 
 fn start_index(config: Config, weak: slint::Weak<Launcher>) {
+    #[cfg(windows)]
+    watch_locations(&config, &weak);
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         OnceLock,
     };
     static CURRENT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
-    static SERIAL: Mutex<()> = Mutex::new(());
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut current) = CURRENT.get_or_init(|| Mutex::new(None)).lock() {
         if let Some(old) = current.replace(cancel.clone()) {
@@ -913,7 +916,9 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
         }
     }
     debug::spawn("index", move || {
-        let Ok(_serial) = SERIAL.lock() else { return };
+        let Ok(_writer) = INDEX_WRITER.lock() else {
+            return;
+        };
         if cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -930,6 +935,9 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
             .map(|l| l.id.clone())
             .collect::<Vec<_>>();
         let progress_cancel = cancel.clone();
+        // With an index already on disk for every location, a run only looks for changes; counting
+        // files up from zero again would read as indexing from scratch.
+        let checking = config.locations.iter().all(|l| l.db_path().exists());
         let progress_thread = debug::spawn("index-progress", move || {
             let mut stages = std::collections::BTreeMap::new();
             for id in ids {
@@ -977,6 +985,12 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 }
                 use kbach_search::thousands;
                 let text = match stage {
+                    kbach_core::scan::IndexStage::Scanning { .. }
+                    | kbach_core::scan::IndexStage::Extracting { .. }
+                        if checking =>
+                    {
+                        "Checking for changes…".into()
+                    }
                     kbach_core::scan::IndexStage::Scanning { .. } => {
                         format!("Found {} files", thousands(files))
                     }
@@ -1063,6 +1077,72 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 }
             });
         }
+    });
+}
+
+/// One index writer at a time: a full index run, or an update of the paths the watcher saw.
+static INDEX_WRITER: Mutex<()> = Mutex::new(());
+
+/// Keeps watching the configured locations. Changed paths are updated in place with the latest
+/// configuration; changes Windows could not report in full run the whole index again.
+#[cfg(windows)]
+fn watch_locations(config: &Config, weak: &slint::Weak<Launcher>) {
+    static LATEST: Mutex<Option<(Config, slint::Weak<Launcher>)>> = Mutex::new(None);
+    if let Ok(mut latest) = LATEST.lock() {
+        *latest = Some((config.clone(), weak.clone()));
+    }
+    let roots = config
+        .locations
+        .iter()
+        .filter_map(|l| Some((l.id.clone(), l.mount()?.to_path_buf(), l.excluded.clone())))
+        .collect();
+    watch::watch(roots, |changes| {
+        let Some((config, weak)) = LATEST.lock().ok().and_then(|l| l.clone()) else {
+            return;
+        };
+        if changes.lost {
+            debug::log("watch: changes were lost, indexing again");
+            let _ = slint::invoke_from_event_loop(move || start_index(config, weak));
+            return;
+        }
+        let Ok(_writer) = INDEX_WRITER.lock() else {
+            return;
+        };
+        for (id, paths) in changes.paths {
+            let Some(location) = config.locations.iter().find(|l| l.id == id) else {
+                continue;
+            };
+            let paths: Vec<_> = paths.into_iter().collect();
+            let _s = debug::span("watch.update", format!("{} paths", paths.len()));
+            let updated = location.open().and_then(|index| match index {
+                Some(mut index) => index
+                    .update_paths(
+                        &paths,
+                        &location.excluded,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                    .map(Some),
+                None => Ok(None),
+            });
+            match updated {
+                Ok(Some(stats)) => debug::log(&format!(
+                    "watch: {} paths in {id}: {} read, {} unchanged, {} removed, {} errors",
+                    paths.len(),
+                    stats.new + stats.changed,
+                    stats.unchanged,
+                    stats.removed,
+                    stats.errors
+                )),
+                Ok(None) => {}
+                Err(e) => debug::log(&format!("watch: updating {id}: {e:#}")),
+            }
+        }
+        let _ = weak.upgrade_in_event_loop(|ui| {
+            let query = ui.get_query();
+            if !query.trim().is_empty() {
+                ui.invoke_search(query);
+            }
+        });
     });
 }
 

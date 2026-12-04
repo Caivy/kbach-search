@@ -1,6 +1,6 @@
 # Every file is findable by name
 
-This reverses ADR 0004. The directory walk lists every file again, whatever its type, so a file name typed into the launcher finds the file. Only documents get their text read: extraction already treats a type it cannot read as name-only (`content_kind` in `kbach-core/src/index.rs`). `DOCUMENT_EXTENSIONS` is gone, and `CACHE_VERSION` went to 3, so cached listings are read again on the next scan.
+This reverses ADR 0004. The directory walk lists every file again, whatever its type, so a file name typed into the launcher finds the file. Only documents get their text read: extraction already treats a type it cannot read as name-only (`content_kind` in `kbach-core/src/index.rs`). `DOCUMENT_EXTENSIONS` is gone (the folder cache this once invalidated is gone; see ADR 0008).
 
 A user searched for a voice recording, `URecorder_20260711_092219.m4a`, by its exact name and got no result. Listary found it at once. Audio, video, design files (`.psd`, `.ai`, `.prproj`), archives and installers were all invisible, and these are files the people we build for look for by name every day.
 
