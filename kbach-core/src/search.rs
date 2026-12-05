@@ -443,11 +443,9 @@ impl Searcher {
         }
     }
 
-    fn lexical_tiers(&self, query: &str, q: &str, hits: &mut HashMap<i64, Hit>) -> Result<()> {
-        let qlen = q.chars().count();
-        if qlen < 2 {
-            return Ok(());
-        }
+    /// Filename tiers 6 (exact), 5 (prefix) and 4 (contains the query or every query word), from
+    /// the in-memory file names alone.
+    fn name_tiers(&self, q: &str, hits: &mut HashMap<i64, Hit>) {
         let words = terms(q);
         let names: Vec<(i64, u8, &str)> = self
             .files
@@ -470,6 +468,36 @@ impl Searcher {
         for (id, tier, reason) in names {
             self.put(hits, id, tier, reason, None, None);
         }
+    }
+
+    /// The files whose names match `query`, best first, up to `top`: the filename hits a full
+    /// `search` returns, without any document-content, full-text or meaning work.
+    pub fn search_names(&mut self, query: &str, top: usize) -> Result<Vec<Hit>> {
+        let q = norm(query).trim().to_string();
+        let mut hits: HashMap<i64, Hit> = HashMap::new();
+        self.refresh()?;
+        if q.chars().count() >= 2 {
+            self.name_tiers(&q, &mut hits);
+        }
+        let mut out: Vec<Hit> = hits.into_values().collect();
+        let compare = |a: &Hit, b: &Hit| a.rank().compare(&b.rank()).then(a.path.cmp(&b.path));
+        if top < out.len() {
+            out.select_nth_unstable_by(top, compare);
+            out.truncate(top);
+        }
+        out.sort_unstable_by(compare);
+        for h in out.iter_mut() {
+            self.fill_location(h)?;
+        }
+        Ok(out)
+    }
+
+    fn lexical_tiers(&self, query: &str, q: &str, hits: &mut HashMap<i64, Hit>) -> Result<()> {
+        let qlen = q.chars().count();
+        if qlen < 2 {
+            return Ok(());
+        }
+        self.name_tiers(q, hits);
         if is_identifier_query(query) {
             let mut st = self.conn.prepare_cached(
                 "SELECT i.passage_id, i.ident = ?1, p.file_id FROM idents i JOIN passages p ON p.id = i.passage_id

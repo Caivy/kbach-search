@@ -509,6 +509,35 @@ fn file_name_box(dialog: HWND) -> Option<HWND> {
     search.1
 }
 
+/// The folder an Open/Save dialog shows, read from its address breadcrumb (`Address: D:\Assets`,
+/// the prefix localized). None when the text is not an absolute path to an existing folder.
+pub fn dialog_folder(dialog: isize) -> Option<String> {
+    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> windows::core::BOOL {
+        let found = unsafe { &mut *(search.0 as *mut Option<HWND>) };
+        if class_name(window) == "Breadcrumb Parent" {
+            *found = Some(window);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut breadcrumb = None;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd(dialog)),
+            Some(visit),
+            LPARAM(&mut breadcrumb as *mut Option<HWND> as isize),
+        );
+    }
+    let toolbar =
+        unsafe { FindWindowExW(Some(breadcrumb?), None, w!("ToolbarWindow32"), None) }.ok()?;
+    let mut buffer = [0u16; 1024];
+    let len = unsafe { GetWindowTextW(toolbar, &mut buffer) };
+    let text = String::from_utf16_lossy(&buffer[..len.max(0) as usize]);
+    let (_, path) = text.split_once(": ")?;
+    let path = std::path::Path::new(path.trim());
+    (path.is_absolute() && path.is_dir()).then(|| path.to_string_lossy().into_owned())
+}
+
 /// This process's bar window. Found once, then kept: Slint keeps the one window for the run.
 pub fn bar_window() -> Option<isize> {
     let kept = BAR.load(Ordering::Relaxed);
@@ -1045,6 +1074,63 @@ mod tests {
         let direct_ui_host = window(w!("Static"), 0, Some(save), 0);
         file_name_combo(direct_ui_host, 0);
         assert_eq!(classified(save), Some(Target::Dialog));
+    }
+
+    unsafe extern "system" fn plain(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(window, msg, w, l) }
+    }
+
+    fn folder_of(address: &str) -> Option<String> {
+        for class in [w!("Breadcrumb Parent"), w!("ToolbarWindow32")] {
+            let registered = WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            unsafe { RegisterClassW(&registered) };
+        }
+        let open = dialog();
+        let parent = window(w!("Breadcrumb Parent"), 0, Some(open), 0);
+        let toolbar = window(w!("ToolbarWindow32"), 0, Some(parent), 0);
+        let text = HSTRING::from(address);
+        unsafe { SetWindowTextW(toolbar, &text) }.unwrap();
+        let folder = dialog_folder(open.0 as isize);
+        unsafe { DestroyWindow(open) }.unwrap();
+        folder
+    }
+
+    #[test]
+    fn dialog_folder_reads_the_address_breadcrumb() {
+        let temp = std::env::temp_dir();
+        let shown = temp.to_string_lossy().into_owned();
+        assert_eq!(folder_of(&format!("Address: {shown}")), Some(shown.clone()));
+        assert_eq!(folder_of(&format!("Adresse: {shown}")), Some(shown));
+    }
+
+    #[test]
+    fn dialog_folder_ignores_what_is_not_a_folder_path() {
+        assert_eq!(folder_of("Address: Desktop"), None);
+        assert_eq!(folder_of("Address: C:\\no\\such\\kbach\\folder"), None);
+        assert_eq!(folder_of("Desktop"), None);
+    }
+
+    /// Run by hand while a real Open dialog is up: prints each dialog's folder.
+    #[test]
+    #[ignore]
+    fn live_dialog_folder() {
+        unsafe extern "system" fn visit(window: HWND, found: LPARAM) -> windows::core::BOOL {
+            let found = unsafe { &mut *(found.0 as *mut Vec<isize>) };
+            if class_name(window) == "#32770" {
+                found.push(window.0 as isize);
+            }
+            true.into()
+        }
+        let mut dialogs = vec![];
+        unsafe { EnumWindows(Some(visit), LPARAM(&mut dialogs as *mut Vec<isize> as isize)) }
+            .unwrap();
+        for dialog in dialogs {
+            println!("dialog {dialog:#x}: {:?}", dialog_folder(dialog));
+        }
     }
 
     #[test]

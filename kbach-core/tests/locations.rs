@@ -535,3 +535,41 @@ fn updating_changed_paths_touches_only_those_paths() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn name_search_skips_content_matches_and_ranks_exact_names_first() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("minutes.txt"),
+        "the water festival budget was approved",
+    )?;
+    std::fs::write(dir.path().join("water festival poster.png"), b"png")?;
+    std::fs::write(dir.path().join("water festival.png"), b"png")?;
+    std::fs::write(dir.path().join("the big water festival.png"), b"png")?;
+    let location = SearchLocation::folder(dir.path())?;
+    location.open()?.unwrap().scan(|_| {})?;
+    let locations = std::slice::from_ref(&location);
+    let mut search = locations::LocationSearch::new(Path::new("unused"));
+    let names = search.search_names(locations, false, "water festival", 10, Err)?;
+    let full = search.search(locations, false, "water festival", opts(), Err)?;
+    drop(search);
+    std::fs::remove_dir_all(location.db_path().parent().unwrap())?;
+    let paths: Vec<String> = names
+        .iter()
+        .map(|hit| hit.path.file_name().unwrap().to_string_lossy().into())
+        .collect();
+    // Exact name, then prefix, then contains; the file that only mentions the words is left out.
+    assert_eq!(
+        paths,
+        [
+            "water festival.png",
+            "water festival poster.png",
+            "the big water festival.png"
+        ]
+    );
+    assert!(names
+        .iter()
+        .all(|hit| matches!(hit.match_source, locations::MatchSource::Filename { .. })));
+    assert!(full.iter().any(|hit| hit.path.ends_with("minutes.txt")));
+    Ok(())
+}
