@@ -91,6 +91,11 @@ struct State {
     /// The last window reported in the foreground, for the dialog retry.
     #[cfg_attr(not(windows), allow(dead_code))]
     foreground: isize,
+    /// The dialog the bar last handed a file to. Its app may hang opening the file, and docking
+    /// on it again would block in `SetWindowPos` until the app answers, so the bar stays off it
+    /// until another window comes to the front.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    picked: Option<isize>,
     mode: Mode,
     open: bool,
     /// One per shown row.
@@ -149,6 +154,7 @@ impl BarCtl {
                 target: None,
                 panel: None,
                 foreground: 0,
+                picked: None,
                 mode: Mode::Quick,
                 open: false,
                 items: vec![],
@@ -725,6 +731,13 @@ impl BarCtl {
             self.detach();
             opened
         } else {
+            // A picked file closes the dialog, and its app may hang while it opens the file.
+            // Moving a bar owned by that dialog waits on the app's thread, and once the bar
+            // stops responding Windows gives its "Not Responding" ghost a taskbar button.
+            if !item.folder {
+                self.detach();
+                self.state.borrow_mut().picked = Some(target);
+            }
             Self::open(Some(target), &item)
         };
         #[cfg(not(windows))]
@@ -1119,6 +1132,13 @@ impl BarCtl {
         }
         if self.retake(window) {
             return;
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            if s.picked == Some(window) {
+                return;
+            }
+            s.picked = None;
         }
         let dialog_bar = self.config.lock().map(|c| c.dialog_bar).unwrap_or(false);
         match explorer::classify(window) {

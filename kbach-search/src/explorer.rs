@@ -759,6 +759,24 @@ pub fn hide(bar: isize) {
         }
         SetWindowLongPtrW(bar, GWLP_HWNDPARENT, 0);
     }
+    drop_taskbar_button(bar);
+}
+
+/// Removes any taskbar button for the hidden bar. When the dialog that owns the bar closes, the
+/// taskbar can add a button for the bar and keep it after the bar hides, showing the bar's last
+/// frame until the app quits.
+fn drop_taskbar_button(bar: HWND) {
+    let dropped = unsafe { CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_ALL) }
+        .and_then(|taskbar| unsafe {
+            taskbar.HrInit()?;
+            taskbar.DeleteTab(bar)
+        });
+    if let Err(e) = dropped {
+        kbach_search::debug::log(&format!(
+            "bar: could not drop its taskbar button: {}",
+            describe(&e)
+        ));
+    }
 }
 
 /// The topmost window that can take the keyboard: shown, enabled, not minimised, cloaked or a
