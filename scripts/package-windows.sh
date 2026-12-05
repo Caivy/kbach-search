@@ -43,7 +43,7 @@ for dll in onnxruntime.dll onnxruntime_providers_shared.dll DirectML.dll pdfium.
     cp "$(fetch_input $dll)" "$stage/$dll"
 done
 cp "$(fetch_input pdfium-license)" "$stage/PDFium-LICENSE.txt"
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' kbach-search/Cargo.toml | head -n1)
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
 printf '%s\n' "$version" > "$stage/VERSION.txt"
 cat > "$stage/README.txt" <<'TEXT'
 kbach-search preview

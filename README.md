@@ -10,9 +10,16 @@ Run `kbach-search-windows-x64-setup.exe` for a per-user install (administrator r
 
 Filename and text search work out of the box. Meaning search (topic and English↔Khmer matches) is optional: switch on **Options › General › Find documents by meaning** to download its 424 MB model once into `%LOCALAPPDATA%\kbach-search\models\granite-r1-107m\`; switching it off stops it, and **Remove model** frees the space. See [ADR 0006](docs/adr/0006-meaning-search-is-an-optional-download.md).
 
+The app checks GitHub Releases when it starts. **Options › About** updates an installed copy after the download's checksum matches, then restarts the app. A portable copy links the release page instead. See [App updates](docs/releases.md#app-updates).
+
 See the [Windows run checklist](docs/windows-run-checklist.md) for launcher shortcuts and manual verification.
 
 ## Build and test
+
+The current version is **0.1.0**. CI builds and tests Windows packages on pull
+requests and `main`; pushing a matching `v0.1.0` tag publishes a GitHub Release
+with an installer, portable ZIP and checksums. See [Releases](docs/releases.md)
+for version bumps and publishing commands.
 
 Run these commands from the repository root with Rust and Cargo. The Linux tests use Poppler's `pdftotext` for PDF extraction when PDFium is unavailable.
 

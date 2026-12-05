@@ -2,6 +2,9 @@
 members = ["kbach-core", "kbach-cli", "kbach-search"]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.0"
+
 [profile.release]
 debug = false
 strip = true
