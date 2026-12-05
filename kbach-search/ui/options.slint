@@ -140,6 +140,12 @@ export component Options inherits Window {
     in-out property <bool> dialog-bar: true;
     // About
     in property <string> version;
+    in property <string> update-text;
+    in property <string> update-button;
+    in property <bool> update-primary;
+    in property <string> update-page;
+    callback update-action();
+    callback open-update-page();
 
     callback ok();
     callback cancel();
@@ -271,6 +277,17 @@ export component Options inherits Window {
                                     Text { text: "Finds files by name, by the words inside them, and by meaning in Khmer or English."; font-size: 13px; color: Theme.sub; wrap: word-wrap; }
                                 }
                             }
+                            SectionLabel { text: "Updates"; }
+                            Card {
+                                HorizontalLayout { min-height: 52px; padding-left: 14px; padding-right: 14px; spacing: 12px;
+                                    VerticalLayout { alignment: center; horizontal-stretch: 1;
+                                        Text { text: root.update-text; font-size: 14px; color: Theme.ink; wrap: word-wrap; }
+                                    }
+                                    if root.update-page != "": VerticalLayout { alignment: center; PushButton { label: "What's new"; clicked => { root.open-update-page(); } } }
+                                    if root.update-button != "": VerticalLayout { alignment: center; PushButton { label: root.update-button; primary: root.update-primary; clicked => { root.update-action(); } } }
+                                }
+                            }
+                            Text { text: "Updates come from the project's GitHub releases. Setup installs them over this copy and keeps your settings, index and history."; font-size: 13px; color: Theme.sub; wrap: word-wrap; }
                         }
                     }
                 }

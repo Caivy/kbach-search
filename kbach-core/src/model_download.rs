@@ -1,6 +1,7 @@
 //! The meaning-search model is an optional download, not part of the installer. Its files are
 //! pinned by URL, size and SHA-256; each downloads to `<name>.part` (resumed after a cancel or a
-//! dropped connection) and is renamed into place only once its hash matches.
+//! dropped connection) and is renamed into place only once its hash matches. App updates download
+//! their installer the same way.
 use crate::scan::Cancelled;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -72,7 +73,7 @@ pub fn download(
             std::fs::remove_file(&part)?;
         }
         if !std::fs::metadata(&part).is_ok_and(|m| m.len() == file.size) {
-            fetch(&file.url, &part, cancel, |got| {
+            fetch(&file.url, &part, file.size, cancel, |got| {
                 progress(before + got, total)
             })?;
         }
@@ -123,10 +124,31 @@ fn curl() -> PathBuf {
     PathBuf::from("curl")
 }
 
-fn fetch(url: &str, part: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> Result<()> {
+/// A curl.exe command that opens no console window.
+pub fn curl_command() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(curl());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn fetch(
+    url: &str,
+    part: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<()> {
+    let mut command = curl_command();
     command
         .args(["--fail", "--silent", "--show-error", "--location"])
+        .args(["--proto-redir", "=https", "--max-filesize"])
+        .arg(size.to_string())
         .args([
             "--retry",
             "3",
@@ -134,6 +156,10 @@ fn fetch(url: &str, part: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u
             "2",
             "--connect-timeout",
             "30",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "60",
         ])
         .args(["--continue-at", "-", "--output"])
         .arg(part)
@@ -141,15 +167,7 @@ fn fetch(url: &str, part: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .spawn()
-        .context("start curl.exe for the model download")?;
+    let mut child = command.spawn().context("start curl.exe for the download")?;
     let mut stderr = child.stderr.take();
     let error = std::thread::spawn(move || {
         let mut text = String::new();
@@ -186,7 +204,8 @@ fn fetch(url: &str, part: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+/// The file's SHA-256 in lowercase hex.
+pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 1 << 20];

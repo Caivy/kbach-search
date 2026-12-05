@@ -213,6 +213,41 @@ pub fn dark() -> bool {
     value == 0
 }
 
+pub fn registered_install_dir() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Registry::*;
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KbachSearch");
+    let value = w!("InstallLocation");
+    let mut size = 0u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+        let mut text = vec![0u16; (size as usize).div_ceil(2)];
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+        let len = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        (len > 0).then(|| std::ffi::OsString::from_wide(&text[..len]).into())
+    }
+}
+
 pub fn tray() -> anyhow::Result<(tray_icon::TrayIcon, Vec<tray_icon::menu::MenuId>)> {
     use tray_icon::{
         menu::{Menu, MenuItem},

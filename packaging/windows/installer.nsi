@@ -29,14 +29,27 @@ RequestExecutionLevel user
   SetCompressorDictSize 32
 !endif
 
-!define APP_NAME "Kbach Search"
+!ifndef APP_NAME
+  !define APP_NAME "Kbach Search"
+!endif
 !define APP_EXE "kbach-search.exe"
 !define MANIFEST_NAME "install-manifest.txt"
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KbachSearch"
+!ifndef UNINST_KEY
+  !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KbachSearch"
+!endif
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
-!define RUN_VALUE "kbach-search"
+!ifndef RUN_VALUE
+  !define RUN_VALUE "kbach-search"
+!endif
 !define ERROR_ALREADY_EXISTS 183
-!define APP_MUTEX "Local\kbach-search-instance"
+!ifndef APP_MUTEX
+  !define APP_MUTEX "Local\kbach-search-instance"
+!endif
+!ifndef APP_DATA_DIR
+  !define APP_DATA_DIR "$LOCALAPPDATA\kbach-search"
+!endif
+!define UPDATE_WAIT_ATTEMPTS 120
+!define UPDATE_WAIT_MS 250
 !getdllversion "${VCREDIST}" VC_
 !define VC_VERSION "${VC_1}.${VC_2}.${VC_3}.${VC_4}"
 
@@ -58,6 +71,9 @@ VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 !include "x64.nsh"
 !include "Sections.nsh"
 !include "WordFunc.nsh"
+!include "FileFunc.nsh"
+
+Var UpdateMode
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN
@@ -193,6 +209,40 @@ Function LaunchApp
   Exec '"$INSTDIR\${APP_EXE}"'
 FunctionEnd
 
+Function WaitForApp
+  Push $R0
+  Push $R1
+  Push $R2
+  StrCpy $R2 0
+  wait:
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "${APP_MUTEX}") p .R0 ?e'
+  Pop $R1
+  StrCmp $R0 0 +2
+  System::Call 'kernel32::CloseHandle(p R0)'
+  StrCmp $R1 ${ERROR_ALREADY_EXISTS} busy
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 done
+  ClearErrors
+  FileOpen $R0 "$INSTDIR\${APP_EXE}" a
+  IfErrors busy
+  FileClose $R0
+  Goto done
+  busy:
+  IntOp $R2 $R2 + 1
+  IntCmp $R2 ${UPDATE_WAIT_ATTEMPTS} timeout
+  Sleep ${UPDATE_WAIT_MS}
+  Goto wait
+  timeout:
+  Pop $R2
+  Pop $R1
+  Pop $R0
+  SetErrorLevel 5
+  Abort
+  done:
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
 Function GuardInstallDir
   StrLen $0 "$INSTDIR"
   ${If} $0 <= 3
@@ -246,6 +296,9 @@ FunctionEnd
 
 Section "${APP_NAME}" SecMain
   SectionIn RO
+  ${If} $UpdateMode == 1
+    Call WaitForApp
+  ${EndIf}
   Call CheckNotRunning
   Call GuardInstallDir
   Call EnsureVCRuntime
@@ -315,6 +368,31 @@ Function .onInit
   ${EndIf}
   IfFileExists "$DESKTOP\${APP_NAME}.lnk" 0 +2
   SectionSetFlags ${SecDesktop} ${SF_SELECTED}
+  ; NSIS cuts ` /D=...` off the command line before GetParameters sees it.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+  ${AndIf} $1 == ""
+    StrCpy $UpdateMode 1
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  ${If} $UpdateMode == 1
+  ${AndIf} ${Silent}
+    Call LaunchApp
+  ${EndIf}
+FunctionEnd
+
+Function .onInstFailed
+  ${If} $UpdateMode == 1
+  ${AndIf} ${Silent}
+  ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
+    GetErrorLevel $0
+    SetOutPath "$INSTDIR"
+    Exec '"$INSTDIR\${APP_EXE}" --update-failed $0'
+  ${EndIf}
 FunctionEnd
 
 
@@ -344,7 +422,8 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   ; The meaning-search model the app downloaded on demand (424 MB); it can always be downloaded again.
-  RMDir /r "$LOCALAPPDATA\kbach-search\models\granite-r1-107m"
-  RMDir "$LOCALAPPDATA\kbach-search\models"
+  RMDir /r "${APP_DATA_DIR}\models\granite-r1-107m"
+  RMDir "${APP_DATA_DIR}\models"
+  RMDir /r "${APP_DATA_DIR}\updates"
   skip_registration:
 SectionEnd

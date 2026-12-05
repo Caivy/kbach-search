@@ -10,6 +10,7 @@ use kbach_search::{
     bar::{Pending, SearchRequest, Surface},
     history::{self, History, Kind, Origin},
     meaning::{self, Download, OnSave},
+    update::{self, Installation, UpdateAction, UpdateEvent, UpdateState, UpdateWork},
     LauncherModel, Message, PreviewRequest, Row,
 };
 use std::{
@@ -398,8 +399,13 @@ fn run() -> anyhow::Result<()> {
     let am = model.clone();
     let aw = ui.as_weak();
     let action_preview = preview.clone();
+    let update_options = options.clone();
     ui.on_action(move |action| {
         if let Some(ui) = aw.upgrade() {
+            if action == "update" {
+                update_options.open(Some(ABOUT_PAGE));
+                return;
+            }
             if action == "hide" {
                 #[cfg(windows)]
                 native::return_to_previous();
@@ -535,7 +541,7 @@ fn run() -> anyhow::Result<()> {
         }
     });
     ui.invoke_refresh_recent();
-    if std::env::args().any(|a| a == "--demo-screenshot") {
+    if demo && std::env::var_os("KBACH_OPTIONS").is_none() {
         // PROTOTYPE: KBACH_DEMO_FOLDER / KBACH_DEMO_QUERY stress the layouts with longer passages.
         let folder = demo_folder.clone();
         demo_history(std::path::Path::new(&folder));
@@ -690,8 +696,23 @@ fn run() -> anyhow::Result<()> {
         }
         drop(startup);
     })?;
-    if first_run && !demo {
+    let update_failure = std::env::args()
+        .skip_while(|arg| arg != "--update-failed")
+        .nth(1)
+        .and_then(|code| code.parse::<u32>().ok());
+    if let Some(code) = update_failure {
+        UPDATE.with(|state| *state.borrow_mut() = UpdateState::InstallFailed { code });
+        options.open(Some(ABOUT_PAGE));
+    } else if first_run && !demo {
         options.open(Some(2));
+    }
+    if !demo && update_failure.is_none() {
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(AUTO_UPDATE_CHECK_DELAY, move || {
+            if let Some(ui) = weak.upgrade() {
+                update_event(UpdateEvent::Check { manual: false }, &ui);
+            }
+        });
     }
     if let Some(port) = debug_port() {
         start_debug_server(port, &ui, &bar, &options);
@@ -2112,6 +2133,148 @@ thread_local! {
     static OPTIONS: std::cell::RefCell<Option<Options>> = Default::default();
 }
 
+const ABOUT_PAGE: i32 = 5;
+const AUTO_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(10);
+
+thread_local! {
+    static UPDATE: std::cell::RefCell<UpdateState> = Default::default();
+}
+
+fn installation() -> &'static Installation {
+    static INSTALLATION: std::sync::OnceLock<Installation> = std::sync::OnceLock::new();
+    INSTALLATION.get_or_init(|| {
+        #[cfg(windows)]
+        if let Ok(exe) = std::env::current_exe() {
+            return update::installation(&exe, native::registered_install_dir());
+        }
+        Installation::Portable
+    })
+}
+
+fn updates_dir() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kbach-search")
+        .join("updates")
+}
+
+fn update_event(event: UpdateEvent, launcher: &Launcher) {
+    let work = UPDATE.with(|u| u.borrow_mut().apply(event));
+    match work {
+        UpdateWork::Nothing => {}
+        UpdateWork::Check => start_update_check(launcher.as_weak()),
+        UpdateWork::Download(release) => start_update_download(release, launcher.as_weak()),
+        UpdateWork::Quit => {
+            debug::log("update: setup started, quitting so it can replace the files");
+            let _ = slint::quit_event_loop();
+        }
+    }
+    show_update(launcher);
+}
+
+fn post_update_event(event: UpdateEvent, launcher: &slint::Weak<Launcher>) {
+    let _ = launcher.upgrade_in_event_loop(move |ui| update_event(event, &ui));
+}
+
+fn start_update_check(launcher: slint::Weak<Launcher>) {
+    debug::spawn("update-check", move || {
+        let result = update::check(update::ReleaseVersion::current());
+        match &result {
+            Ok(Some(release)) => debug::log(&format!("update: {} available", release.version())),
+            Ok(None) => {
+                let _ = std::fs::remove_dir_all(updates_dir());
+            }
+            Err(e) => debug::log(&format!("update check: {e:#}")),
+        }
+        post_update_event(
+            UpdateEvent::Checked(result.map_err(|e| format!("{e:#}"))),
+            &launcher,
+        );
+    });
+}
+
+fn start_update_download(release: update::UpdateRelease, launcher: slint::Weak<Launcher>) {
+    let dir = match installation() {
+        Installation::Installed { dir } => dir.clone(),
+        Installation::Portable => {
+            let error = "this copy was not installed with Setup".into();
+            post_update_event(UpdateEvent::Started(Err(error)), &launcher);
+            return;
+        }
+    };
+    debug::spawn("update-download", move || {
+        let mut last = std::time::Instant::now();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let download_dir = updates_dir().join(format!("session-{}", std::process::id()));
+        let result = update::download(&release, &download_dir, &cancel, |done, _| {
+            if last.elapsed() >= Duration::from_millis(250) {
+                last = std::time::Instant::now();
+                post_update_event(UpdateEvent::Progress(done), &launcher);
+            }
+        })
+        .and_then(|installer| {
+            #[cfg(windows)]
+            {
+                debug::log(&format!("update: starting {}", installer.path().display()));
+                installer.start(&dir).map(drop)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (installer, &dir);
+                anyhow::bail!("updates install only on Windows")
+            }
+        });
+        if let Err(e) = &result {
+            debug::log(&format!("update: {e:#}"));
+        }
+        post_update_event(
+            UpdateEvent::Started(result.map_err(|e| format!("{e:#}"))),
+            &launcher,
+        );
+    });
+}
+
+fn show_update(launcher: &Launcher) {
+    let (view, note, page) = UPDATE.with(|u| {
+        let state = u.borrow();
+        let page = state
+            .release()
+            .map(|r| r.page().to_owned())
+            .unwrap_or_default();
+        (
+            update::view(&state, installation()),
+            update::launcher_note(&state),
+            page,
+        )
+    });
+    launcher.set_update_note(note.into());
+    with_options(|o| {
+        o.set_update_text(view.text.into());
+        o.set_update_button(view.button.into());
+        o.set_update_primary(view.action == UpdateAction::Install);
+        o.set_update_page(if view.notes {
+            page.into()
+        } else {
+            Default::default()
+        });
+    });
+}
+
+fn update_action(launcher: &Launcher) {
+    let (action, page) = UPDATE.with(|u| {
+        let state = u.borrow();
+        let page = state.release().map(|r| r.page().to_owned());
+        (update::view(&state, installation()).action, page)
+    });
+    match action {
+        UpdateAction::Check => update_event(UpdateEvent::Check { manual: true }, launcher),
+        UpdateAction::Install => update_event(UpdateEvent::Install, launcher),
+        UpdateAction::OpenPage => page.iter().for_each(|page| open_file(page)),
+        UpdateAction::None => {}
+    }
+}
+
 fn with_options(f: impl FnOnce(&Options)) {
     if let Some(options) = OPTIONS.with(|o| o.borrow().as_ref().map(|w| w.clone_strong())) {
         f(&options);
@@ -2230,6 +2393,18 @@ impl OptionsCtl {
             }
         });
         let c = ctl.clone();
+        window.on_update_action(move || {
+            if let Some(launcher) = c.launcher.upgrade() {
+                update_action(&launcher);
+            }
+        });
+        window.on_open_update_page(|| {
+            let page = UPDATE.with(|u| u.borrow().release().map(|r| r.page().to_owned()));
+            if let Some(page) = page {
+                open_file(&page);
+            }
+        });
+        let c = ctl.clone();
         window.on_clear_history(move || {
             if let Ok(mut h) = HISTORY.lock() {
                 h.clear(history::now());
@@ -2282,6 +2457,9 @@ impl OptionsCtl {
         });
         window.set_history_note(Default::default());
         show_meaning_status();
+        if let Some(launcher) = self.launcher.upgrade() {
+            show_update(&launcher);
+        }
         if let Some(page) = page {
             window.set_page(page);
         }

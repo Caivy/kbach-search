@@ -6,6 +6,7 @@ pub mod meaning;
 pub mod preview;
 pub mod settings;
 pub mod type_search;
+pub mod update;
 use kbach_core::{
     embed::Device, passage_location::PassageLocation, scan::IndexStage, search::HitRank,
 };
@@ -900,5 +901,78 @@ mod bar_markup {
         actions.borrow_mut().clear();
         key(Key::DownArrow.into());
         assert_eq!(*actions.borrow(), vec!["down", "down"]);
+    }
+}
+
+/// The update controls of `ui/options.slint` and `ui/launcher.slint`, as main.rs drives them.
+/// Slint's element queries need its debug info, so these run on request:
+/// `SLINT_EMIT_DEBUG_INFO=1 cargo test -p kbach-search --lib update_markup -- --ignored`
+#[cfg(test)]
+mod update_markup {
+    const _: Option<&str> = option_env!("SLINT_EMIT_DEBUG_INFO");
+
+    slint::slint! {
+        export { Options } from "../ui/options.slint";
+        export { Launcher } from "../ui/launcher.slint";
+    }
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{platform::PointerEventButton, ComponentHandle};
+    use std::{cell::RefCell, rc::Rc};
+
+    fn shown(
+        root: &impl i_slint_backend_testing::ElementRoot,
+        label: &str,
+    ) -> Option<ElementHandle> {
+        ElementHandle::find_by_accessible_label(root, label).next()
+    }
+
+    fn click(root: &impl i_slint_backend_testing::ElementRoot, label: &str) {
+        shown(root, label)
+            .unwrap_or_else(|| panic!("no {label:?} shown"))
+            .mock_single_click(PointerEventButton::Left);
+    }
+
+    #[test]
+    #[ignore = "needs SLINT_EMIT_DEBUG_INFO=1 at build time"]
+    fn the_about_page_shows_the_update_and_runs_its_buttons() {
+        i_slint_backend_testing::init_no_event_loop();
+        let options = Options::new().unwrap();
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let seen = clicks.clone();
+        options.on_update_action(move || seen.borrow_mut().push("update"));
+        let seen = clicks.clone();
+        options.on_open_update_page(move || seen.borrow_mut().push("page"));
+        options.set_page(5);
+        options.set_update_text("Version 0.2.0 is available.".into());
+        options.set_update_button("Update and restart".into());
+        options.set_update_primary(true);
+        options.set_update_page("https://github.com/Caivy/kbach-search/releases/tag/v0.2.0".into());
+        options.show().unwrap();
+        assert!(shown(&options, "Version 0.2.0 is available.").is_some());
+        click(&options, "Update and restart");
+        click(&options, "What's new");
+        assert_eq!(*clicks.borrow(), ["update", "page"]);
+
+        options.set_update_text("Downloading version 0.2.0: 12 of 30 MB".into());
+        options.set_update_button("".into());
+        options.set_update_page("".into());
+        assert!(shown(&options, "Downloading version 0.2.0: 12 of 30 MB").is_some());
+        assert!(shown(&options, "Update and restart").is_none());
+        assert!(shown(&options, "What's new").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs SLINT_EMIT_DEBUG_INFO=1 at build time"]
+    fn the_launcher_footer_leads_to_a_waiting_update() {
+        i_slint_backend_testing::init_no_event_loop();
+        let launcher = Launcher::new().unwrap();
+        let actions = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = actions.clone();
+        launcher.on_action(move |a| seen.borrow_mut().push(a.to_string()));
+        launcher.show().unwrap();
+        assert!(shown(&launcher, "Version 0.2.0 available").is_none());
+        launcher.set_update_note("Version 0.2.0 available".into());
+        click(&launcher, "Version 0.2.0 available");
+        assert_eq!(*actions.borrow(), ["update"]);
     }
 }
