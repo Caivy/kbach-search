@@ -32,8 +32,8 @@ die() { echo "package-windows-installer: $*" >&2; exit 1; }
 
 makensis=$(find_makensis) || die "makensis not found (install NSIS 3.x or set MAKENSIS)"
 
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' kbach-search/Cargo.toml | head -n1)
-[[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "kbach-search/Cargo.toml version '$version' is not x.y.z"
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+[[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "Cargo.toml workspace version '$version' is not x.y.z"
 for part in "${BASH_REMATCH[@]:1}"; do ((part <= 65535)) || die "version part $part exceeds 65535"; done
 
 [[ -d $payload ]] || die "payload directory not found: $payload (run scripts/package-windows.sh first)"

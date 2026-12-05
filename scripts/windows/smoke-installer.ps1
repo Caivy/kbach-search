@@ -36,7 +36,7 @@ function Invoke-Exe([string]$file, [string[]]$arguments) {
 
 if (-not (Test-Path -LiteralPath $Installer -PathType Leaf)) { Write-Host "FAIL: installer not found: $Installer"; exit 1 }
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
-$version = (Select-String -Path (Join-Path $repo 'kbach-search\Cargo.toml') -Pattern '^version = "(.+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+$version = (Select-String -Path (Join-Path $repo 'Cargo.toml') -Pattern '^version = "(.+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
 
 # Guard: never touch a real install.
 $existing = Get-InstallLocation
