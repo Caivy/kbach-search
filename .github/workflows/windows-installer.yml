@@ -2,8 +2,9 @@ name: windows-installer
 
 on:
   workflow_dispatch:
+  # No run on pushes to main: branch protection requires a passing, up-to-date PR run, which
+  # already tested the exact tree that lands. A tag push still builds the release from source.
   push:
-    branches: [main]
     tags: ['v*']
   pull_request:
 
