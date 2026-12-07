@@ -14,8 +14,10 @@ Each numeric component must be at most 65535.
 
 ## CI
 
-The `windows-installer` workflow runs on pull requests, pushes to `main`, pushes
-of `v*` tags, and manual dispatch. It checks the workspace and lockfile versions,
+The `windows-installer` workflow runs on pull requests, pushes of `v*` tags, and
+manual dispatch. It does not run on pushes to `main`: branch protection requires
+its `build` check to pass on a pull request that is up to date with `main`, so
+the tree that merges has already been built and tested. It checks the workspace and lockfile versions,
 builds the Windows x64 package, runs workspace tests with the bundled runtimes,
 verifies installer contents, and smoke-tests installation and uninstallation.
 The three existing build files remain available as an Actions artifact.
@@ -29,8 +31,8 @@ allow that permission.
 
 ## Publish v0.1.0
 
-First merge the release workflow and version changes into `main`, and wait for
-its CI run to pass. Then run from a clean checkout:
+First merge the release workflow and version changes into `main` through a pull
+request whose `build` check passed. Then run from a clean checkout:
 
 ```sh
 git switch main
@@ -62,12 +64,14 @@ unsigned installer; this workflow does not add a signing certificate.
    to `0.1.1`.
 2. Run `cargo check --workspace` to update workspace entries in `Cargo.lock`.
 3. Run `python scripts/check-version.py --tag v0.1.1`.
-4. Commit both `Cargo.toml` and `Cargo.lock`, merge to `main`, and wait for CI.
+4. Commit both `Cargo.toml` and `Cargo.lock` in a pull request, and merge it once
+   its `build` check passes.
 5. Create and push an annotated `v0.1.1` tag using the commands above with the
    new version.
 
-For branch protection, require the `build` check from the `windows-installer`
-workflow. Restrict creation and deletion of `v*` tags to release maintainers
+Branch protection on `main` requires the `build` check from the
+`windows-installer` workflow and requires branches to be up to date before
+merging. Without the up-to-date rule, a merge could land an untested tree. Restrict creation and deletion of `v*` tags to release maintainers
 using a GitHub tag ruleset if the repository has multiple writers.
 
 ## App updates
