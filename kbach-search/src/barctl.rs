@@ -232,6 +232,7 @@ impl BarCtl {
             .unwrap_or_default();
         BarRow {
             name: styled(name, spans, kbach_search::Mark::window(dark)),
+            selected_name: styled(name, spans, kbach_search::Mark::Selected),
             khmer: kbach_search::has_khmer(name),
             detail: parent.into(),
             header: Default::default(),

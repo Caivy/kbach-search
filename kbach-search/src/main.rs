@@ -735,14 +735,15 @@ fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         bar.show()?;
-        slint::invoke_from_event_loop(|| {
+        slint::invoke_from_event_loop(move || {
             if let Some(window) = explorer::bar_window() {
                 explorer::keep_off_taskbar(window);
                 explorer::hide(window);
             }
-            // File Explorer or a dialog already in front sends no foreground event: dock now.
+            // File Explorer or a dialog already in front sends no foreground event: dock now. The
+            // demo keeps its staged bar instead of following whatever window is in front.
             let foreground = explorer::foreground();
-            if foreground != 0 {
+            if foreground != 0 && !demo {
                 with_bar(|bar| bar.on_event(explorer::BarEvent::Foreground(foreground), true));
             }
         })?;

@@ -5,7 +5,7 @@
 pub const BOX_HEIGHT: f32 = 38.0;
 pub const ROW_HEIGHT: f32 = 32.0;
 pub const HEADER_HEIGHT: f32 = 24.0;
-/// The selected row's folder path over the rows, with its 1 px divider.
+/// The selected row's path beside the rows, with its 1 px line.
 pub const CRUMBS_HEIGHT: f32 = 33.0;
 /// Up to 8 result rows.
 pub const MAX_ROWS: usize = 8;
@@ -91,7 +91,7 @@ pub const WIDTH: f32 = 520.0;
 pub const NAME_SIZE: f32 = 15.0;
 pub const DETAIL_SIZE: f32 = 13.0;
 
-/// Roughly how wide `text` sets in Inter at `size` px: narrow, wide and capital letters apart.
+/// Roughly how wide `text` sets in Kantumruy Pro at `size` px: narrow, wide and capital letters apart.
 pub fn text_width(text: &str, size: f32) -> f32 {
     let em: f32 = text
         .chars()
