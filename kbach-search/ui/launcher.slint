@@ -12,13 +12,19 @@ export struct GridRow { number: string, focus: bool, cells: [GridCell] }
 export struct TextBlock { text: styled-text, focus: bool, heading: bool }
 export struct PdfPage { image: image, number: int, focus: bool, aspect: float }
 
-// A key or two and what they do, in the key guide. Clicking it does the same.
+// A key or two and what they do, in the key guide. Clicking it does the same. A hint that is not
+// shown takes no room; `room` is its width with the gap after it, whether shown or not.
 component KeyHint inherits Rectangle {
     horizontal-stretch: 0;
     in property <[string]> keys;
     in property <string> label;
+    in property <bool> shown: true;
+    out property <length> room: row.preferred-width + 14px;
     callback clicked();
-    HorizontalLayout {
+    visible: root.shown;
+    width: root.shown ? root.room : 0px;
+    row := HorizontalLayout {
+        alignment: start;
         spacing: 4px;
         for key in root.keys: VerticalLayout { alignment: center; Kbd { text: key; } }
         Text { text: root.label; font-size: 12.5px; color: Theme.sub; vertical-alignment: center; }
@@ -296,18 +302,21 @@ export component Launcher inherits Window {
                 }
             }
         }
-        // The key guide, the index status, and the menu.
-        Rectangle { height: 42px; background: Theme.chrome;
+        // The key guide, the index status, and the menu. The status always shows in full: while it
+        // needs the room, the guide drops "more", then "show in folder", then "move", then "open".
+        footer := Rectangle { height: 42px; background: Theme.chrome;
+            property <length> guide-room: self.width - 26px - tail.preferred-width;
             Rectangle { y: 0px; height: 1px; background: Theme.divider; }
-            HorizontalLayout { padding-left: 18px; padding-right: 8px; spacing: 14px;
-                if !root.actions-open: KeyHint { keys: ["↑", "↓"]; label: "move"; }
-                if !root.actions-open: KeyHint { keys: ["Enter"]; label: "open"; }
-                if !root.actions-open: KeyHint { keys: ["Ctrl", "Enter"]; label: "show in folder"; }
-                if !root.actions-open: KeyHint { keys: ["→"]; label: "more"; clicked => { if root.rows.length > 0 { root.open-actions(); } } }
+            HorizontalLayout { padding-left: 18px; padding-right: 8px; spacing: 0px;
+                move := KeyHint { keys: ["↑", "↓"]; label: "move"; shown: !root.actions-open && footer.guide-room >= open.room + move.room; }
+                open := KeyHint { keys: ["Enter"]; label: "open"; shown: !root.actions-open && footer.guide-room >= open.room; }
+                reveal := KeyHint { keys: ["Ctrl", "Enter"]; label: "show in folder"; shown: !root.actions-open && footer.guide-room >= open.room + move.room + reveal.room; }
+                more := KeyHint { keys: ["→"]; label: "more"; shown: !root.actions-open && footer.guide-room >= open.room + move.room + reveal.room + more.room; clicked => { if root.rows.length > 0 { root.open-actions(); } } }
                 if root.actions-open: KeyHint { keys: ["↑", "↓"]; label: "choose"; }
                 if root.actions-open: KeyHint { keys: ["Enter"]; label: "do it"; }
                 if root.actions-open: KeyHint { keys: ["←"]; label: "back"; clicked => { root.actions-open = false; } }
-                Text { text: root.summon-warning == "" ? root.status : root.summon-warning; font-size: 12.5px; color: Theme.sub; horizontal-alignment: right; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                tail := HorizontalLayout { spacing: 14px; horizontal-stretch: 1;
+                Text { text: root.summon-warning == "" ? root.status : root.summon-warning; font-size: 12.5px; color: Theme.sub; horizontal-alignment: right; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: min(self.preferred-width, footer.width - 120px); }
                 if root.update-note != "": VerticalLayout { alignment: center; ChromeButton { label: root.update-note; glyph: "\u{E896}"; clicked => { root.action("update"); } } }
                 VerticalLayout { alignment: center;
                     menu-button := ChromeButton { width: 30px; glyph: "\u{E700}"; glyph-first: true; clicked => { menu.show(); }
@@ -322,6 +331,7 @@ export component Launcher inherits Window {
                             }
                         }
                     }
+                }
                 }
             }
         }

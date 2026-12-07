@@ -631,6 +631,10 @@ fn run() -> anyhow::Result<()> {
         if let Some(progress) = &demo_progress {
             mirror_progress(&ui, progress);
         }
+        // KBACH_STATUS stands in for the footer's status, such as a model download.
+        if let Ok(status) = std::env::var("KBACH_STATUS") {
+            ui.set_status(status.into());
+        }
         ui.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         bar.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         if std::env::var_os("KBACH_EMPTY").is_some() {
