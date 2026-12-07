@@ -3176,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "kbach-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "kbach-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "calamine",
@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "kbach-search"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "arboard",
