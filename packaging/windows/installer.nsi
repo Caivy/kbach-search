@@ -76,6 +76,8 @@ VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 Var UpdateMode
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "..\..\assets\icon.ico"
+!define MUI_UNICON "..\..\assets\icon.ico"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchApp

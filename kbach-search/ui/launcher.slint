@@ -13,7 +13,7 @@ export struct PdfPage { image: image, number: int, focus: bool, aspect: float }
 export component Launcher inherits Window {
     // 640 px for the recent list or no results; 1100 px with the preview pane while a query has results.
     in property <bool> wide: false;
-    title: "kbach-search"; width: root.wide ? 1100px : 640px; height: 520px; no-frame: true;
+    title: "kbach-search"; icon: @image-url("../../assets/icon-64.png"); width: root.wide ? 1100px : 640px; height: 520px; no-frame: true;
     callback apply-theme(bool);
     apply-theme(dark) => { Theme.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     init => { Palette.color-scheme = ColorScheme.light; }

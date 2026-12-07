@@ -260,10 +260,15 @@ pub fn tray() -> anyhow::Result<(tray_icon::TrayIcon, Vec<tray_icon::menu::MenuI
         ids.push(item.id().clone());
         menu.append(&item)?;
     }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../../assets/icon-32.png")));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info()?;
     let mut pixels = vec![0u8; 32 * 32 * 4];
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[35, 71, 197, 255]);
-    }
+    let frame = reader.next_frame(&mut pixels)?;
+    anyhow::ensure!(
+        (frame.width, frame.height, frame.color_type) == (32, 32, png::ColorType::Rgba),
+        "tray icon must be a 32x32 RGBA png"
+    );
     let icon = Icon::from_rgba(pixels, 32, 32)?;
     Ok((
         TrayIconBuilder::new()
