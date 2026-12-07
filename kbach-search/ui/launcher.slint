@@ -1,14 +1,30 @@
 import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { FileIcon, Clipped, ActionButton, Glyph, ChromeButton } from "widgets.slint";
+import { FileIcon, Clipped, ActionButton, Glyph, ChromeButton, Kbd, Pattern } from "widgets.slint";
 
-// One launcher row. `header` names the group this row starts ("Recent", "Files"), or is empty.
-export struct ResultRow { name: styled-text, khmer: bool, meta: string, header: string, folder: bool, path: string, source: string, location: string, extension: string, icon: image, modified: string, size: string }
+// One launcher row. `header` names the group this row starts ("Recent", "Files"), or is empty. The
+// name comes twice, its matched letters marked for the window and for the selected row; `snippet`
+// is the passage that matched, shown under the selected row when the match is not by name.
+export struct ResultRow { name: styled-text, selected-name: styled-text, khmer: bool, meta: string, header: string, folder: bool, path: string, source: string, location: string, extension: string, icon: image, modified: string, size: string, snippet: styled-text, has-snippet: bool, snippet-khmer: bool }
 export struct ActionItem { id: string, label: string, glyph: string, keys: string }
 export struct GridCell { text: string, hit: bool }
 export struct GridRow { number: string, focus: bool, cells: [GridCell] }
 export struct TextBlock { text: styled-text, focus: bool, heading: bool }
 export struct PdfPage { image: image, number: int, focus: bool, aspect: float }
+
+// A key or two and what they do, in the key guide. Clicking it does the same.
+component KeyHint inherits Rectangle {
+    horizontal-stretch: 0;
+    in property <[string]> keys;
+    in property <string> label;
+    callback clicked();
+    HorizontalLayout {
+        spacing: 4px;
+        for key in root.keys: VerticalLayout { alignment: center; Kbd { text: key; } }
+        Text { text: root.label; font-size: 12.5px; color: Theme.sub; vertical-alignment: center; }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
 
 export component Launcher inherits Window {
     // 640 px for the recent list or no results; 1100 px with the preview pane while a query has results.
@@ -43,12 +59,18 @@ export component Launcher inherits Window {
     in property <bool> has-locations: false;
     callback reindex();
 
+    // The index run's progress ("Reading 1,300 of 5,250", "5,250 files") or a note, such as a
+    // failed run, at the right of the key guide.
     in property <string> status;
     in property <string> summon-warning;
     // "Version 0.2.0 available" while an update waits; it opens Options' About page.
     in property <string> update-note;
     // Where meaning search runs ("Meaning search on CPU"); the Options window shows it.
     in property <string> device;
+    // Meaning search is on, so a query with no match does not offer to turn it on.
+    in property <bool> meaning-on;
+    // Turns meaning search on as Options does, downloading the model when it is missing.
+    callback turn-on-meaning();
     in-out property <string> query;
     // The query holds Khmer, so the box switches to the Khmer font.
     in property <bool> query-khmer;
@@ -68,7 +90,7 @@ export component Launcher inherits Window {
     pure callback caret-at-end(int) -> bool;
     function found-by(source: string) -> string { return source == "Meaning" ? "Similar meaning" : source == "Text" ? "Words inside" : "File name"; }
 
-    Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius: 8px; clip: true; background: Theme.window; border-width: 1px; border-color: Theme.window-border; drop-shadow-blur: 12px; drop-shadow-offset-y: 4px; drop-shadow-color: #14203c40;
+    Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius: 16px; clip: true; background: Theme.window; border-width: 1px; border-color: Theme.window-border; drop-shadow-blur: 14px; drop-shadow-offset-y: 4px; drop-shadow-color: #0b282638;
     // The search box keeps focus. Launcher keys are taken before it sees them; the rest
     // (letters, Ctrl+A/V/X/Z, word jumps) reach it.
     FocusScope { capture-key-pressed(event) => {
@@ -93,46 +115,71 @@ export component Launcher inherits Window {
         return reject;
     }
     VerticalLayout { spacing: 0px;
-        // Search box.
-        Rectangle { height: 60px;
-            HorizontalLayout { padding-left: 20px; padding-right: 20px; spacing: 12px;
-                Rectangle { horizontal-stretch: 1;
-                    if root.query == "": Text { width: parent.width; height: parent.height; text: "Search files, folders and contents"; font-family: Theme.latin-font; font-size: 22px; color: Theme.faint; vertical-alignment: center; overflow: elide; }
-                    input := TextInput { width: parent.width; height: parent.height; text <=> root.query; single-line: true; font-family: root.query-khmer ? Theme.khmer-font : Theme.latin-font; font-size: 22px; color: Theme.ink; selection-background-color: Theme.selected; selection-foreground-color: Theme.ink; vertical-alignment: center; edited => { root.search(self.text); } }
+        // The green band with the kbach pattern, and the white search box on it.
+        Rectangle { height: 78px; background: @linear-gradient(135deg, Theme.band-start 0%, Theme.band-end 100%);
+            Pattern { source: @image-url("kbach/kbach-khmer-03.svg"); tile: 46px; tint: #f5c77721; }
+            // The honey ring while the box has the keyboard.
+            Rectangle { x: 13px; y: 11px; width: parent.width - 26px; height: 56px; border-radius: 13px; background: input.has-focus ? Theme.honey : transparent; }
+            Rectangle { x: 16px; y: 14px; width: parent.width - 32px; height: 50px; border-radius: 10px; background: Theme.window;
+                HorizontalLayout { padding-left: 16px; padding-right: 14px; spacing: 8px;
+                    Rectangle { horizontal-stretch: 1;
+                        if root.query == "": Text { width: parent.width; height: parent.height; text: "Search your documents"; font-family: Theme.latin-font; font-size: 20px; color: Theme.faint; vertical-alignment: center; overflow: elide; }
+                        input := TextInput { width: parent.width; height: parent.height; text <=> root.query; single-line: true; font-family: root.query-khmer ? Theme.khmer-font : Theme.latin-font; font-size: 20px; color: Theme.ink; selection-background-color: Theme.cream; selection-foreground-color: Theme.ink; vertical-alignment: center; edited => { root.search(self.text); } }
+                    }
+                    // Press Ctrl twice to bring this window up.
+                    VerticalLayout { alignment: center; Kbd { text: "Ctrl"; } }
+                    VerticalLayout { alignment: center; Kbd { text: "Ctrl"; } }
                 }
-                Glyph { width: 20px; text: "\u{E721}"; }
             }
         }
-        Rectangle { height: 1px; background: Theme.divider; }
         HorizontalLayout { vertical-stretch: 1;
             Rectangle { width: root.wide ? 460px : root.width - 16px; clip: true;
-                if root.rows.length == 0: VerticalLayout { padding-left: 18px; padding-right: 18px; spacing: 6px; alignment: start;
-                    Text { height: 30px; text: root.query == "" ? "Recent files" : "Files"; font-size: 13px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
-                    Text { text: !root.has-locations ? "Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English." : root.query == "" ? "Files you open from kbach-search show up here." : "No files match. Try fewer words, part of a file name, or the same idea in Khmer or English."; wrap: word-wrap; font-size: 13px; color: Theme.sub; }
-                    if !root.has-locations: HorizontalLayout { alignment: start; padding-top: 8px;
-                        Rectangle { width: 170px; height: 32px; border-radius: 6px; background: Theme.accent;
-                            Text { text: "Add a folder    Ctrl+O"; font-size: 13px; color: Theme.on-accent; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.add-folder(); } }
+                VerticalLayout { spacing: 0px;
+                    // Nothing typed: a line on what to type, over the recent files.
+                    if root.query == "" && root.has-locations: HorizontalLayout { padding-left: 18px; padding-right: 18px; height: 40px;
+                        Text { text: "Type part of a file name, or words inside a document."; font-size: 13px; color: Theme.sub; vertical-alignment: bottom; overflow: elide; }
+                    }
+                    if root.rows.length == 0: VerticalLayout { padding-left: 18px; padding-right: 18px; padding-top: 14px; spacing: 4px; alignment: start;
+                        if !root.has-locations: VerticalLayout { spacing: 6px;
+                            Text { text: "Pick the places to search"; font-size: 15px; font-weight: 600; color: Theme.ink; }
+                            Text { text: "Add a folder or choose drives to find files by name, by the words inside them, and by meaning in Khmer or English."; wrap: word-wrap; font-size: 13px; color: Theme.sub; }
+                            HorizontalLayout { alignment: start; padding-top: 8px;
+                                ActionButton { label: "Add a folder"; keys: "Ctrl+O"; primary: true; clicked => { root.add-folder(); } }
+                            }
+                        }
+                        if root.has-locations && root.query == "": Text { text: "Files you open from Kbach show up here."; wrap: word-wrap; font-size: 13px; color: Theme.faint; }
+                        if root.has-locations && root.query != "": VerticalLayout { spacing: 4px;
+                            Text { text: "Nothing matches “" + root.query + "”"; font-family: root.query-khmer ? Theme.khmer-font : Theme.latin-font; font-size: 15px; font-weight: 600; color: Theme.ink; overflow: elide; }
+                            Text { text: "Try fewer words or part of a file name."; font-size: 13px; color: Theme.sub; }
+                            if !root.meaning-on: HorizontalLayout { alignment: start; padding-top: 10px;
+                                Rectangle { height: 36px; border-radius: 8px; background: meaning-touch.has-hover ? Theme.accent-hover : Theme.accent;
+                                    HorizontalLayout { padding-left: 16px; padding-right: 16px;
+                                        Text { text: "Turn on meaning search"; font-size: 14px; font-weight: 500; color: Theme.on-accent; vertical-alignment: center; }
+                                    }
+                                    meaning-touch := TouchArea { clicked => { root.turn-on-meaning(); } }
+                                }
+                            }
                         }
                     }
-                }
-                list := ScrollView { width: parent.width; height: parent.height; visible: root.rows.length > 0;
-                    VerticalLayout { alignment: start; padding-bottom: 6px;
-                        for row[i] in root.rows: VerticalLayout {
-                            if row.header != "": Rectangle { height: 30px;
-                                Text { x: 18px; width: parent.width - 36px; height: parent.height; text: row.header; font-size: 13px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
-                            }
-                            Rectangle { height: 52px;
-                                Rectangle { x: 6px; width: parent.width - 12px; border-radius: 6px; background: i == root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent; }
-                                HorizontalLayout { padding-left: 18px; padding-right: 18px; spacing: 12px;
-                                    VerticalLayout { alignment: center; FileIcon { size: 32px; icon: row.icon; ext: row.extension; folder: row.folder; } }
-                                    VerticalLayout { alignment: center; spacing: 0px; horizontal-stretch: 1; min-width: 0px;
-                                        Clipped { text: row.name; font: row.khmer ? Theme.khmer-font : Theme.latin-font; size: row.khmer ? 16px : 15px; ink: Theme.ink; lines: 1; }
-                                        Text { text: row.meta; font-size: 12px; color: Theme.sub; overflow: elide; }
-                                    }
-                                    if i < 9: Text { text: "Ctrl+" + (i + 1); font-size: 13px; color: Theme.faint; vertical-alignment: center; }
+                    list := ScrollView { vertical-stretch: 1; visible: root.rows.length > 0;
+                        VerticalLayout { alignment: start; padding-bottom: 6px;
+                            for row[i] in root.rows: VerticalLayout {
+                                if row.header != "": Rectangle { height: 30px;
+                                    Text { x: 18px; width: parent.width - 36px; height: parent.height; text: row.header; font-size: 13px; color: Theme.sub; vertical-alignment: center; }
                                 }
-                                touch := TouchArea { clicked => { root.select(i); } double-clicked => { root.open(i); } }
+                                Rectangle { height: i == root.selected && row.has-snippet ? 74px : 52px;
+                                    Rectangle { x: 8px; width: parent.width - 16px; border-radius: 10px; background: i == root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent; }
+                                    HorizontalLayout { padding-left: 18px; padding-right: 20px; spacing: 12px;
+                                        VerticalLayout { alignment: start; padding-top: 9px; FileIcon { size: 34px; icon: row.icon; ext: row.extension; folder: row.folder; } }
+                                        VerticalLayout { alignment: start; padding-top: 6px; spacing: 0px; horizontal-stretch: 1; min-width: 0px;
+                                            Clipped { text: i == root.selected ? row.selected-name : row.name; font: row.khmer ? Theme.khmer-font : Theme.latin-font; size: row.khmer ? 16px : 15.5px; ink: i == root.selected ? Theme.on-selected : Theme.ink; lines: 1; height: 24px; }
+                                            Text { text: row.meta; font-size: 12.5px; color: i == root.selected ? Theme.on-selected-sub : Theme.sub; overflow: elide; }
+                                            if i == root.selected && row.has-snippet: Clipped { text: row.snippet; font: row.snippet-khmer ? Theme.khmer-font : Theme.latin-font; size: 13px; ink: #e7f0ec; lines: 1; height: 24px; }
+                                        }
+                                        if i < 9: VerticalLayout { alignment: start; padding-top: 17px; Text { text: "Ctrl+" + (i + 1); font-size: 12px; color: i == root.selected ? Theme.on-selected-faint : Theme.faint; } }
+                                    }
+                                    touch := TouchArea { clicked => { root.select(i); } double-clicked => { root.open(i); } }
+                                }
                             }
                         }
                     }
@@ -146,15 +193,15 @@ export component Launcher inherits Window {
                         }
                     ]
                     VerticalLayout { alignment: start; padding-bottom: 6px;
-                        Rectangle { height: 30px;
-                            Text { x: 18px; width: parent.width - 36px; height: parent.height; text: root.actions-title; font-family: Theme.khmer-font; font-size: 13px; font-weight: 600; color: Theme.ink; vertical-alignment: center; overflow: elide; }
+                        Rectangle { height: 34px;
+                            Text { x: 18px; width: parent.width - 36px; height: parent.height; text: root.actions-title; font-family: Theme.khmer-font; font-size: 13px; color: Theme.sub; vertical-alignment: center; overflow: elide; }
                         }
-                        for item[k] in root.action-items: Rectangle { height: 40px;
-                            Rectangle { x: 6px; width: parent.width - 12px; border-radius: 6px; background: k == root.action-selected ? Theme.selected : action-touch.has-hover ? Theme.hover : transparent; }
-                            HorizontalLayout { padding-left: 18px; padding-right: 18px; spacing: 12px;
-                                Glyph { width: 20px; text: item.glyph; }
-                                Text { text: item.label; font-size: 15px; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                                Text { text: item.keys; font-size: 13px; color: Theme.faint; vertical-alignment: center; }
+                        for item[k] in root.action-items: Rectangle { height: 42px;
+                            Rectangle { x: 8px; width: parent.width - 16px; border-radius: 10px; background: k == root.action-selected ? Theme.selected : action-touch.has-hover ? Theme.hover : transparent; }
+                            HorizontalLayout { padding-left: 20px; padding-right: 20px; spacing: 12px;
+                                Glyph { width: 20px; text: item.glyph; color: k == root.action-selected ? Theme.honey : Theme.sub; }
+                                Text { text: item.label; font-size: 15px; color: k == root.action-selected ? Theme.on-selected : Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: item.keys; font-size: 12px; color: k == root.action-selected ? Theme.on-selected-faint : Theme.faint; vertical-alignment: center; }
                             }
                             action-touch := TouchArea { clicked => { root.run-action(item.id); } }
                         }
@@ -246,28 +293,33 @@ export component Launcher inherits Window {
                 }
             }
         }
-        // Footer: menu, index status, Options and Actions.
-        Rectangle { height: 44px; background: Theme.chrome;
+        // The key guide, the index status, and the menu.
+        Rectangle { height: 42px; background: Theme.chrome;
             Rectangle { y: 0px; height: 1px; background: Theme.divider; }
-            HorizontalLayout { padding-left: 8px; padding-right: 10px; spacing: 6px;
+            HorizontalLayout { padding-left: 18px; padding-right: 8px; spacing: 14px;
+                if !root.actions-open: KeyHint { keys: ["↑", "↓"]; label: "move"; }
+                if !root.actions-open: KeyHint { keys: ["Enter"]; label: "open"; }
+                if !root.actions-open: KeyHint { keys: ["Ctrl", "Enter"]; label: "show in folder"; }
+                if !root.actions-open: KeyHint { keys: ["→"]; label: "more"; clicked => { if root.rows.length > 0 { root.open-actions(); } } }
+                if root.actions-open: KeyHint { keys: ["↑", "↓"]; label: "choose"; }
+                if root.actions-open: KeyHint { keys: ["Enter"]; label: "do it"; }
+                if root.actions-open: KeyHint { keys: ["←"]; label: "back"; clicked => { root.actions-open = false; } }
+                Text { text: root.summon-warning == "" ? root.status : root.summon-warning; font-size: 12.5px; color: Theme.sub; horizontal-alignment: right; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                if root.update-note != "": VerticalLayout { alignment: center; ChromeButton { label: root.update-note; glyph: "\u{E896}"; clicked => { root.action("update"); } } }
                 VerticalLayout { alignment: center;
-                    menu-button := ChromeButton { width: 32px; glyph: "\u{E700}"; glyph-first: true; clicked => { menu.show(); }
-                        menu := PopupWindow { x: 0px; y: -self.height - 6px; width: 180px; height: 3 * 32px + 10px;
-                            Rectangle { background: Theme.window; border-radius: 6px; border-width: 1px; border-color: Theme.card-border; drop-shadow-blur: 10px; drop-shadow-color: #14203c30;
+                    menu-button := ChromeButton { width: 30px; glyph: "\u{E700}"; glyph-first: true; clicked => { menu.show(); }
+                        menu := PopupWindow { x: parent.width - self.width; y: -self.height - 6px; width: 180px; height: 4 * 32px + 10px;
+                            Rectangle { background: Theme.window; border-radius: 8px; border-width: 1px; border-color: Theme.card-border; drop-shadow-blur: 10px; drop-shadow-color: #0b282630;
                                 VerticalLayout { padding: 5px;
-                                    for item in [{ label: "Add folder", id: "o" }, { label: "Reindex", id: "reindex" }, { label: "Quit", id: "quit" }]: Rectangle { height: 32px; border-radius: 4px; background: item-touch.has-hover ? Theme.hover : transparent;
+                                    for item in [{ label: "Add folder", id: "o" }, { label: "Reindex", id: "reindex" }, { label: "Options", id: "options" }, { label: "Quit", id: "quit" }]: Rectangle { height: 32px; border-radius: 5px; background: item-touch.has-hover ? Theme.hover : transparent;
                                         Text { x: 12px; height: parent.height; text: item.label; font-size: 13px; color: Theme.ink; vertical-alignment: center; }
-                                        item-touch := TouchArea { clicked => { root.action(item.id); } }
+                                        item-touch := TouchArea { clicked => { if item.id == "options" { root.options(); } else { root.action(item.id); } } }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                Text { text: root.summon-warning == "" ? root.status : root.summon-warning + ". " + root.status; font-size: 12px; color: Theme.faint; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                if root.update-note != "": VerticalLayout { alignment: center; ChromeButton { label: root.update-note; glyph: "\u{E896}"; clicked => { root.action("update"); } } }
-                VerticalLayout { alignment: center; ChromeButton { label: "Options"; glyph: "\u{E713}"; clicked => { root.options(); } } }
-                VerticalLayout { alignment: center; ChromeButton { label: "Actions"; glyph: "\u{E72A}"; clicked => { if root.actions-open { root.actions-open = false; } else if root.rows.length > 0 { root.open-actions(); } } } }
             }
         }
     }

@@ -48,6 +48,26 @@ impl Row {
         }
     }
 }
+impl Row {
+    /// The passage that matched, shown under the row when it is selected: only for a match by the
+    /// words inside or by meaning, since a match by name shows in the name.
+    pub fn snippet(&self) -> Option<&str> {
+        let by_contents = self.source == "Text" || self.source == "Meaning";
+        (by_contents && !self.passage.trim().is_empty()).then_some(self.passage.as_str())
+    }
+}
+#[test]
+fn only_a_match_by_contents_shows_its_passage() {
+    let mut row = tests::row("a", 1);
+    row.passage = "Staff on official trips claim a per diem".into();
+    assert_eq!(row.snippet(), None);
+    row.source = "Text".into();
+    assert_eq!(row.snippet(), Some("Staff on official trips claim a per diem"));
+    row.source = "Meaning".into();
+    assert!(row.snippet().is_some());
+    row.passage = "  ".into();
+    assert_eq!(row.snippet(), None);
+}
 /// The `source` of a row that only the history found.
 pub const RECENT: &str = "Recent";
 #[derive(Clone, Debug, PartialEq)]
@@ -111,9 +131,11 @@ impl PreviewSelection {
     }
 }
 
-/// Launcher list geometry, shared with `ui/launcher.slint`.
+/// Launcher list geometry, shared with `ui/launcher.slint`. The selected row grows by the snippet
+/// line when it shows one.
 pub const ROW_HEIGHT: f32 = 52.0;
 pub const HEADER_HEIGHT: f32 = 30.0;
+pub const SNIPPET_HEIGHT: f32 = 22.0;
 
 pub enum Message {
     KeywordResults { query: String, rows: Vec<Row> },
@@ -261,9 +283,7 @@ impl LauncherModel {
         self.rows
             .iter()
             .map(|row| {
-                let group = if empty {
-                    "Recent files"
-                } else if row.recent.is_some() {
+                let group = if empty || row.recent.is_some() {
                     "Recent"
                 } else {
                     "Files"
@@ -465,7 +485,7 @@ mod tests {
         });
         let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["new", "older"]);
-        assert_eq!(m.headers(), vec!["Recent files", ""]);
+        assert_eq!(m.headers(), vec!["Recent", ""]);
     }
     #[test]
     fn selection_survives_merge_and_stale_results_are_dropped() {
@@ -852,8 +872,30 @@ fn a_run_over_an_existing_index_only_checks_for_changes() {
     assert_eq!(ready.footer(), "400 files");
 }
 
-/// Convert validated UTF-8 evidence spans to Slint's coloured Markdown text.
-pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
+/// Where marked letters show, which sets how they stand out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// On the light window: dark gold.
+    Light,
+    /// On the dark window: honey.
+    Dark,
+    /// On a selected row's forest fill: honey, underlined.
+    Selected,
+}
+
+impl Mark {
+    /// The window's mark for the light or dark theme.
+    pub fn window(dark: bool) -> Self {
+        if dark {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+}
+
+/// Convert validated UTF-8 evidence spans to Slint's marked-up Markdown text.
+pub fn highlight(text: &str, spans: &[(usize, usize)], mark: Mark) -> String {
     fn escape(s: &str) -> String {
         s.chars()
             .flat_map(|c| {
@@ -877,13 +919,14 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
             continue;
         }
         result.push_str(&escape(&text[cursor..start]));
-        result.push_str(if dark {
-            "<font color=\"#93a9ff\">"
-        } else {
-            "<font color=\"#1a6ef5\">"
-        });
+        let (open, close) = match mark {
+            Mark::Light => ("<font color=\"#a8660e\">", "</font>"),
+            Mark::Dark => ("<font color=\"#f5c777\">", "</font>"),
+            Mark::Selected => ("<u><font color=\"#f5c777\">", "</font></u>"),
+        };
+        result.push_str(open);
         result.push_str(&escape(&text[start..end]));
-        result.push_str("</font>");
+        result.push_str(close);
         cursor = end;
     }
     result.push_str(&escape(&text[cursor..]));
@@ -892,9 +935,18 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
 #[test]
 fn highlighting_preserves_khmer_boundaries_and_escapes_markup() {
     assert_eq!(
-        highlight("ក<", &[(0, 3), (1, 2)], false),
-        "<font color=\"#1a6ef5\">ក</font>\\<"
+        highlight("ក<", &[(0, 3), (1, 2)], Mark::Light),
+        "<font color=\"#a8660e\">ក</font>\\<"
     );
+}
+#[test]
+fn a_selected_row_underlines_its_marked_letters_in_honey() {
+    let marked = highlight("travel-policy.txt", &[(0, 6)], Mark::Selected);
+    assert_eq!(
+        marked,
+        "<u><font color=\"#f5c777\">travel</font></u>\\-policy\\.txt"
+    );
+    assert!(slint::StyledText::from_markdown(&marked).is_ok());
 }
 
 /// Normalize Windows verbatim paths for presentation only.
@@ -1091,7 +1143,8 @@ mod welcome_markup {
     }
 }
 
-/// The update controls of `ui/options.slint` and `ui/launcher.slint`, as main.rs drives them.
+/// The update controls of `ui/options.slint` and `ui/launcher.slint`, and the launcher's offer of
+/// meaning search for a query with no match, as main.rs drives them.
 /// Slint's element queries need its debug info, so these run on request:
 /// `SLINT_EMIT_DEBUG_INFO=1 cargo test -p kbach-search --lib update_markup -- --ignored`
 #[cfg(test)]
@@ -1161,5 +1214,23 @@ mod update_markup {
         launcher.set_update_note("Version 0.2.0 available".into());
         click(&launcher, "Version 0.2.0 available");
         assert_eq!(*actions.borrow(), ["update"]);
+    }
+
+    #[test]
+    #[ignore = "needs SLINT_EMIT_DEBUG_INFO=1 at build time"]
+    fn a_query_with_no_match_offers_meaning_search_while_it_is_off() {
+        i_slint_backend_testing::init_no_event_loop();
+        let launcher = Launcher::new().unwrap();
+        let turned_on = Rc::new(RefCell::new(0));
+        let seen = turned_on.clone();
+        launcher.on_turn_on_meaning(move || *seen.borrow_mut() += 1);
+        launcher.set_has_locations(true);
+        launcher.set_query("journey".into());
+        launcher.show().unwrap();
+        assert!(shown(&launcher, "Nothing matches “journey”").is_some());
+        click(&launcher, "Turn on meaning search");
+        assert_eq!(*turned_on.borrow(), 1);
+        launcher.set_meaning_on(true);
+        assert!(shown(&launcher, "Turn on meaning search").is_none());
     }
 }

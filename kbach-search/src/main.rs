@@ -196,6 +196,7 @@ fn run() -> anyhow::Result<()> {
     // A download stopped by quitting resumes where its partial file ends.
     if let Ok(c) = config.lock() {
         MEANING_ON.store(c.meaning_search, std::sync::atomic::Ordering::Relaxed);
+        ui.set_meaning_on(c.meaning_search);
         if c.meaning_search && !model_installed() {
             start_model_download(config.clone(), ui.as_weak());
         }
@@ -522,6 +523,27 @@ fn run() -> anyhow::Result<()> {
             ui.invoke_action(action.into());
         }
     });
+    let mw = ui.as_weak();
+    let mc = config.clone();
+    ui.on_turn_on_meaning(move || {
+        let Some(ui) = mw.upgrade() else {
+            return;
+        };
+        let Ok(mut c) = mc.lock() else {
+            return;
+        };
+        let was = c.meaning_search;
+        c.meaning_search = true;
+        if let Err(e) = c.save(&Config::path()) {
+            debug::log(&format!("save: {e:#}"));
+        }
+        let saved = c.clone();
+        drop(c);
+        if switch_meaning(was, &mc, &ui) {
+            start_index(saved, ui.as_weak());
+        }
+        ui.invoke_search(ui.get_query());
+    });
     let fw = ui.as_weak();
     let fc = config.clone();
     ui.on_add_folder(move || {
@@ -584,6 +606,10 @@ fn run() -> anyhow::Result<()> {
             true,
         )?;
         ui.set_query(query.into());
+        ui.set_has_locations(true);
+        if let Some(progress) = &demo_progress {
+            mirror_progress(&ui, progress);
+        }
         ui.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         bar.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         if std::env::var_os("KBACH_EMPTY").is_some() {
@@ -1551,8 +1577,17 @@ fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<Previe
                 } else {
                     app_icon(&r.name)
                 },
-                name: styled(&r.name, &r.name_spans, dark),
+                name: styled(&r.name, &r.name_spans, kbach_search::Mark::window(dark)),
+                selected_name: styled(&r.name, &r.name_spans, kbach_search::Mark::Selected),
                 khmer: kbach_search::has_khmer(&r.name),
+                // One line: a newline would start a second paragraph. Both are one byte, so the
+                // spans still fit.
+                snippet: r
+                    .snippet()
+                    .map(|p| styled(&p.replace(['\n', '\r'], " "), &r.passage_spans, kbach_search::Mark::Selected))
+                    .unwrap_or_default(),
+                has_snippet: r.snippet().is_some(),
+                snippet_khmer: r.snippet().is_some_and(kbach_search::has_khmer),
                 meta: meta_line(&what, &r.path, wide).into(),
                 header: header.into(),
                 folder,
@@ -1614,10 +1649,16 @@ fn keep_selected_in_view(ui: &Launcher, m: &LauncherModel) {
     };
     let scrolled = -ui.get_list_scroll();
     let height = ui.get_list_height();
+    let row = kbach_search::ROW_HEIGHT
+        + if m.selected_row().is_some_and(|r| r.snippet().is_some()) {
+            kbach_search::SNIPPET_HEIGHT
+        } else {
+            0.0
+        };
     if top - header < scrolled || index == 0 {
         ui.set_list_scroll(-(top - header));
-    } else if height > 0.0 && top + kbach_search::ROW_HEIGHT > scrolled + height {
-        ui.set_list_scroll(-(top + kbach_search::ROW_HEIGHT + 6.0 - height));
+    } else if height > 0.0 && top + row > scrolled + height {
+        ui.set_list_scroll(-(top + row + 6.0 - height));
     }
 }
 
@@ -1960,7 +2001,7 @@ fn show_preview(ui: &Launcher, preview: kbach_search::preview::Preview) {
                         slint::StyledText::from_markdown(&format!("**{}**", b.text))
                             .unwrap_or_else(|_| slint::StyledText::from_plain_text(&b.text))
                     } else {
-                        styled(&b.text, &b.spans, dark)
+                        styled(&b.text, &b.spans, kbach_search::Mark::window(dark))
                     },
                     focus: b.focus,
                     heading: b.heading,
@@ -2009,8 +2050,8 @@ fn extension(name: &str) -> String {
         .to_uppercase()
 }
 
-fn styled(text: &str, spans: &[(usize, usize)], dark: bool) -> slint::StyledText {
-    slint::StyledText::from_markdown(&kbach_search::highlight(text, spans, dark))
+fn styled(text: &str, spans: &[(usize, usize)], mark: kbach_search::Mark) -> slint::StyledText {
+    slint::StyledText::from_markdown(&kbach_search::highlight(text, spans, mark))
         .unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
 }
 
@@ -2283,6 +2324,23 @@ fn with_options(f: impl FnOnce(&Options)) {
     if let Some(options) = OPTIONS.with(|o| o.borrow().as_ref().map(|w| w.clone_strong())) {
         f(&options);
     }
+}
+
+/// Applies the saved "Find by meaning" switch after it was `was`: downloads the model when it is
+/// missing, or stops a download. True when the index must run again to embed or drop passages.
+fn switch_meaning(was: bool, config: &Arc<Mutex<Config>>, launcher: &Launcher) -> bool {
+    let on = config.lock().is_ok_and(|c| c.meaning_search);
+    let download = DOWNLOAD.lock().map(|d| d.clone()).unwrap_or_default();
+    let action = meaning::on_save(was, on, model_installed(), &download);
+    MEANING_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    match action {
+        OnSave::Download => start_model_download(config.clone(), launcher.as_weak()),
+        OnSave::Stop => cancel_model_download(),
+        OnSave::Embed | OnSave::Nothing => {}
+    }
+    show_meaning_status();
+    launcher.set_meaning_on(on);
+    matches!(action, OnSave::Embed | OnSave::Stop)
 }
 
 /// Shows a note, such as a failed index run, in the launcher's footer and in Options.
@@ -2563,16 +2621,7 @@ impl OptionsCtl {
             return;
         };
         let old = config.clone();
-        let download = DOWNLOAD.lock().map(|d| d.clone()).unwrap_or_default();
-        let meaning_action = meaning::on_save(
-            old.meaning_search,
-            new.meaning_search,
-            model_installed(),
-            &download,
-        );
-        let reindex = draft.needs_reindex(&old)
-            || (first_save && !new.locations.is_empty())
-            || matches!(meaning_action, OnSave::Embed | OnSave::Stop);
+        let reindex = draft.needs_reindex(&old) || (first_save && !new.locations.is_empty());
         if new.start_with_windows != old.start_with_windows || first_save {
             #[cfg(windows)]
             if let Err(e) = native::autostart(new.start_with_windows) {
@@ -2581,13 +2630,7 @@ impl OptionsCtl {
         }
         *config = new.clone();
         drop(config);
-        MEANING_ON.store(new.meaning_search, std::sync::atomic::Ordering::Relaxed);
-        match meaning_action {
-            OnSave::Download => start_model_download(self.config.clone(), launcher.as_weak()),
-            OnSave::Stop => cancel_model_download(),
-            OnSave::Embed | OnSave::Nothing => {}
-        }
-        show_meaning_status();
+        let reindex = switch_meaning(old.meaning_search, &self.config, &launcher) || reindex;
         if let Err(e) = new.save(&Config::path()) {
             debug::log(&format!("save: {e:#}"));
         }
