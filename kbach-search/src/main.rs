@@ -554,7 +554,18 @@ fn run() -> anyhow::Result<()> {
     let fw = ui.as_weak();
     let fc = config.clone();
     ui.on_add_folder(move || {
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+        // The picker blocks the event loop, so the launcher cannot hide itself as it loses the
+        // keyboard, and staying topmost it would cover the picker's buttons. It steps aside while
+        // the picker is open and comes back after.
+        let shown = fw.upgrade().filter(|ui| ui.window().is_visible());
+        if let Some(ui) = &shown {
+            let _ = ui.hide();
+        }
+        let picked = rfd::FileDialog::new().pick_folder();
+        if let Some(ui) = &shown {
+            show_launcher(ui);
+        }
+        if let Some(folder) = picked {
             if let Ok(location) = kbach_core::location::SearchLocation::folder(&folder) {
                 if let Ok(mut c) = fc.lock() {
                     if !c.locations.iter().any(|l| l.id == location.id) {
