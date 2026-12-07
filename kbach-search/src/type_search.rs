@@ -1,6 +1,6 @@
 //! Type-to-search in File Explorer: when typing in a folder opens the panel, what the panel
 //! lists, and where it goes. Platform-independent, so it is unit-tested on any host.
-use crate::{display_path, elide_middle, history};
+use crate::{display_path, history};
 use std::{
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf, MAIN_SEPARATOR_STR},
@@ -116,15 +116,12 @@ pub struct Found {
 pub struct Hit {
     pub name: String,
     pub spans: Vec<(usize, usize)>,
-    /// Empty for the folder's own entries, relative in its subfolders, and the absolute folder,
-    /// middle-elided, elsewhere.
+    /// Empty for the folder's own entries, relative in its subfolders, and the absolute folder
+    /// elsewhere. The list elides it to fit.
     pub detail: String,
     pub path: String,
     pub folder: bool,
 }
-
-/// Paths longer than this are middle-elided, to fit the row's 170 px detail column.
-const DETAIL: usize = 26;
 
 /// The lead an entry of the folder itself has over a subfolder's entry with the same fuzzy score.
 const HERE: f32 = 0.05;
@@ -150,7 +147,7 @@ pub fn rows(query: &str, entries: &[Entry], found: Vec<Found>, limit: usize) -> 
             let hit = Hit {
                 name: e.name.clone(),
                 spans,
-                detail: elide_middle(&e.parent, DETAIL),
+                detail: e.parent.clone(),
                 path: e.path.to_string_lossy().into_owned(),
                 folder: e.folder,
             };
@@ -172,7 +169,7 @@ pub fn rows(query: &str, entries: &[Entry], found: Vec<Found>, limit: usize) -> 
         Hit {
             name: f.name,
             spans: f.spans,
-            detail: elide_middle(&parent, DETAIL),
+            detail: parent,
             path: shown,
             folder: f.folder,
         }
@@ -359,8 +356,7 @@ mod tests {
         );
         assert_eq!(hits[0].detail, "");
         assert_eq!(hits[0].spans, vec![(0, 1)]);
-        assert!(hits[5].detail.contains("...") && hits[5].detail.ends_with("Product png"));
-        assert_eq!(hits[5].detail.chars().count(), DETAIL);
+        assert!(hits[5].detail.ends_with("Product png") && !hits[5].detail.contains("..."));
         assert_eq!(rows("d", &entries, vec![], 2).len(), 2);
         assert!(rows("xyz", &entries, vec![], MAX_ROWS).is_empty());
     }

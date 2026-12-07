@@ -782,16 +782,18 @@ fn display_paths_hide_verbatim_prefixes() {
     assert_eq!(display_path("/tmp/file"), "/tmp/file");
 }
 
-/// `D:\Samnang\Project\Catalog` -> `D:\Samn...ject\Catalog`: Listary's middle ellipsis, keeping
-/// more of the end, which names the folder.
+/// `C:\Users\Admin\Documents\iCare\Grand Text` -> `C:\Users\Admin\Documents...\Grand Text`:
+/// Listary's middle ellipsis. The last folder stays whole when it takes at most half the room,
+/// and the start of the path fills the rest; a longer last folder keeps 3/5 of the room.
 pub fn elide_middle(text: &str, max: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max || max < 5 {
         return text.to_owned();
     }
     let keep = max - 3;
-    let head = keep * 2 / 5;
-    let tail = keep - head;
+    let last = chars.len() - chars.iter().rposition(|&c| c == '\\' || c == '/').unwrap_or(0);
+    let tail = if last <= keep / 2 { last } else { keep - keep * 2 / 5 };
+    let head = keep - tail;
     let mut out: String = chars[..head].iter().collect();
     out.push_str("...");
     out.extend(&chars[chars.len() - tail..]);
@@ -801,9 +803,11 @@ pub fn elide_middle(text: &str, max: usize) -> String {
 #[test]
 fn elide_middle_keeps_both_ends_of_a_folder() {
     assert_eq!(elide_middle(r"C:\Users\Admin", 40), r"C:\Users\Admin");
-    let out = elide_middle(r"D:\Samnang\Project\Khmer New Year\Catalog", 24);
+    let out = elide_middle(r"C:\Users\Admin\Documents\iCare\Grand Text", 38);
+    assert_eq!(out, r"C:\Users\Admin\Documents...\Grand Text");
+    let out = elide_middle(r"D:\Samnang\Project\Khmer New Year background", 24);
     assert_eq!(out.chars().count(), 24);
-    assert!(out.starts_with(r"D:\Sam") && out.ends_with(r"Year\Catalog") && out.contains("..."));
+    assert_eq!(out, r"D:\Samna...ar background");
     assert_eq!(elide_middle("ឯកសារ​ថ្មី​ទាំងអស់", 10).chars().count(), 10);
 }
 

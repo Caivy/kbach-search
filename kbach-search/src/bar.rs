@@ -5,6 +5,8 @@
 pub const BOX_HEIGHT: f32 = 38.0;
 pub const ROW_HEIGHT: f32 = 32.0;
 pub const HEADER_HEIGHT: f32 = 24.0;
+/// The selected row's folder path over the rows, with its 1 px divider.
+pub const CRUMBS_HEIGHT: f32 = 33.0;
 /// Up to 8 result rows.
 pub const MAX_ROWS: usize = 8;
 
@@ -26,7 +28,7 @@ pub struct SearchRequest {
 /// Returns the dropdown height in logical pixels.
 pub fn list_height(rows: usize, headers: usize, hint: bool) -> f32 {
     if rows > 0 {
-        1.0 + 8.0 + rows as f32 * ROW_HEIGHT + headers as f32 * HEADER_HEIGHT
+        1.0 + CRUMBS_HEIGHT + 8.0 + rows as f32 * ROW_HEIGHT + headers as f32 * HEADER_HEIGHT
     } else if hint {
         1.0 + 8.0 + ROW_HEIGHT
     } else {
@@ -84,7 +86,84 @@ pub fn list_side(
 }
 
 /// The bar window's width (logical px).
-pub const WIDTH: f32 = 480.0;
+pub const WIDTH: f32 = 520.0;
+/// A row's name and folder font sizes (logical px), as bar.slint sets them.
+pub const NAME_SIZE: f32 = 15.0;
+pub const DETAIL_SIZE: f32 = 13.0;
+
+/// Roughly how wide `text` sets in Inter at `size` px: narrow, wide and capital letters apart.
+pub fn text_width(text: &str, size: f32) -> f32 {
+    let em: f32 = text
+        .chars()
+        .map(|c| match c {
+            'i' | 'j' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | ' ' | '\\' | '/' => 0.3,
+            'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '-' => 0.38,
+            'm' | 'w' | 'M' | 'W' => 0.86,
+            'A'..='Z' | '0'..='9' | '_' => 0.66,
+            c if c.is_ascii() => 0.55,
+            _ => 0.7,
+        })
+        .sum();
+    em * size
+}
+
+/// The strip's font size (logical px) and the room each `›` takes with its gaps.
+const CRUMB_SIZE: f32 = 14.0;
+const CRUMB_SEPARATOR: f32 = 20.0;
+
+fn crumbs_width(parts: &[String]) -> f32 {
+    let text: f32 = parts.iter().map(|p| text_width(p, CRUMB_SIZE)).sum();
+    // The last folder is bold, about 6% wider.
+    let bold = parts.last().map_or(0.0, |p| text_width(p, CRUMB_SIZE) * 0.06);
+    text + bold + CRUMB_SEPARATOR * parts.len().saturating_sub(1) as f32
+}
+
+/// The folders of the strip over a list `width` px wide, drive first, for the row at `path`:
+/// the folder holding it. When they do not fit, the folders after the drive give way, from the
+/// second on, to one `…`; the drive and the last folder always show.
+pub fn crumbs(path: &str, width: f32) -> Vec<String> {
+    let display = crate::display_path(path);
+    let parent = std::path::Path::new(&display)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let unc = parent.starts_with(r"\\");
+    let mut parts: Vec<String> = parent
+        .split(['\\', '/'])
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if unc {
+        if let Some(server) = parts.first_mut() {
+            *server = format!(r"\\{server}");
+        }
+    }
+    // 1 px borders, 14 px padding each side, the 14 px drive glyph and its 6 px gap.
+    let room = width - 2.0 - 28.0 - 20.0;
+    if parts.len() > 2 && crumbs_width(&parts) > room {
+        parts.insert(1, "…".into());
+        while parts.len() > 3 && crumbs_width(&parts) > room {
+            parts.remove(2);
+        }
+    }
+    parts
+}
+
+/// The folder beside `name` in a row of a list `width` px wide, with or without the panel's
+/// Ctrl+N column: the whole folder when it fits in the room the name leaves, else elided in the
+/// middle to that room. A long name still leaves the folder a third of the row.
+pub fn fit_detail(detail: &str, name: &str, width: f32, keys: bool) -> String {
+    // 1 px borders, 14 px padding each side, the 16 px icon, and an 8 px gap after it and
+    // after the name; the keys column with its gap is about 60 px.
+    let content = width - 2.0 - 28.0 - 16.0 - 16.0 - if keys { 60.0 } else { 0.0 };
+    let room = (content - text_width(name, NAME_SIZE)).max(content / 3.0);
+    let full = text_width(detail, DETAIL_SIZE);
+    if full <= room {
+        return detail.to_owned();
+    }
+    let per_char = full / detail.chars().count() as f32;
+    crate::elide_middle(detail, (room / per_char) as usize)
+}
 
 /// The search row's buttons, from the right end of the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,15 +282,33 @@ mod tests {
 
     #[test]
     fn list_height_accounts_for_rows_headers_and_hint() {
-        assert_eq!(list_height(2, 1, false), 97.0);
-        assert_eq!(list_height(2, 1, true), 97.0);
+        // Rows bring the folder path strip; the hint alone does not.
+        assert_eq!(list_height(2, 1, false), 130.0);
+        assert_eq!(list_height(2, 1, true), 130.0);
         assert_eq!(list_height(0, 1, true), 41.0);
         assert_eq!(list_height(0, 1, false), 0.0);
     }
 
     #[test]
+    fn the_folder_path_strip_splits_the_folder_and_drops_middle_folders_to_fit() {
+        assert_eq!(
+            crumbs(r"C:\Users\Admin\Documents\iCare\Grand Text\SAMNANG4.jpg", WIDTH),
+            ["C:", "Users", "Admin", "Documents", "iCare", "Grand Text"]
+        );
+        assert_eq!(crumbs(r"D:\Samnang", WIDTH), ["D:"]);
+        assert_eq!(crumbs(r"\\nas\share\photos\a.png", WIDTH), [r"\\nas", "share", "photos"]);
+        let deep = r"D:\Samnang\[01] Project\Chinese New Year Promotion iCareBenefit\Product png\Extra Long Folder Name Here\Final\x.png";
+        let fit = crumbs(deep, WIDTH);
+        assert_eq!(fit.first().map(String::as_str), Some("D:"));
+        assert_eq!(fit[1], "…");
+        assert_eq!(fit.last().map(String::as_str), Some("Final"));
+        assert!(crumbs_width(&fit) <= WIDTH - 50.0);
+        assert!(fit.len() > 3, "keeps every folder that fits: {fit:?}");
+    }
+
+    #[test]
     fn window_height_includes_the_list_only_when_open() {
-        assert_eq!(window_height(1, 1, false, true), 103.0);
+        assert_eq!(window_height(1, 1, false, true), 136.0);
         assert_eq!(window_height(1, 1, false, false), BOX_HEIGHT);
         assert_eq!(window_height(0, 0, false, true), BOX_HEIGHT);
         assert_eq!(window_height(0, 0, true, true), 79.0);
@@ -275,16 +372,30 @@ mod tests {
 
     #[test]
     fn button_at_finds_the_history_and_tools_buttons_only() {
-        assert_eq!(button_at(461.0, 19.0), Some(Button::Tools));
-        assert_eq!(button_at(447.0, 5.0), Some(Button::Tools));
-        assert_eq!(button_at(425.0, 19.0), Some(Button::History));
-        assert_eq!(button_at(411.0, 33.0), Some(Button::History));
+        assert_eq!(button_at(501.0, 19.0), Some(Button::Tools));
+        assert_eq!(button_at(487.0, 5.0), Some(Button::Tools));
+        assert_eq!(button_at(465.0, 19.0), Some(Button::History));
+        assert_eq!(button_at(451.0, 33.0), Some(Button::History));
         // The search box, the gap between the buttons, the border and the row's edges.
         assert_eq!(button_at(200.0, 19.0), None);
-        assert_eq!(button_at(443.0, 19.0), None);
-        assert_eq!(button_at(478.0, 19.0), None);
-        assert_eq!(button_at(461.0, 2.0), None);
-        assert_eq!(button_at(461.0, 36.0), None);
+        assert_eq!(button_at(483.0, 19.0), None);
+        assert_eq!(button_at(518.0, 19.0), None);
+        assert_eq!(button_at(501.0, 2.0), None);
+        assert_eq!(button_at(501.0, 36.0), None);
+    }
+
+    #[test]
+    fn a_folder_that_fits_shows_whole_and_a_long_one_keeps_its_ends() {
+        let folder = r"C:\Users\Admin\Documents\iCare\Grand Text";
+        assert_eq!(fit_detail(folder, "SAMNANG4.jpg", WIDTH, false), folder);
+        let deep = r"C:\Users\Admin\Documents\Clients\iCare\2026\Promotions\Khmer New Year\Grand Text";
+        let short = fit_detail(deep, "SAMNANG4.jpg", WIDTH, false);
+        assert!(short.starts_with(r"C:\Users\Admin") && short.ends_with(r"...\Grand Text"));
+        // The panel's keys column and a long name leave less room, never under a third.
+        let panel = fit_detail(deep, "SAMNANG4.jpg", 440.0, true);
+        let long = fit_detail(deep, &"empty-room-with-ample-space ".repeat(4), WIDTH, false);
+        assert!(panel.chars().count() < short.chars().count());
+        assert!(long.chars().count() >= 20 && long.ends_with("Grand Text"));
     }
 
     #[test]

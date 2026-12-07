@@ -1,6 +1,6 @@
-// The Explorer bar: a 36 px search row, and a list of rows while `list-open`, under the row or,
-// with `list-above`, over it. With `panel` it is File Explorer's type-to-search panel instead:
-// 440 px wide, the list always above the box, no buttons, the kbach mark at the box's right.
+// The Explorer bar: a 520 px wide, 36 px search row, and a list of rows while `list-open`, under
+// the row or, with `list-above`, over it. With `panel` it is File Explorer's type-to-search panel
+// instead: 440 px wide, the list always above the box, no buttons, the kbach mark at the box's right.
 // The list scrolls past `list-height`. The interface of `Bar` is fixed; Rust depends on it.
 import { Theme } from "theme.slint";
 import { FileIcon, Clipped, Glyph } from "widgets.slint";
@@ -22,7 +22,42 @@ component IconButton inherits Rectangle {
     }
 }
 
-export struct BarRow { name: styled-text, khmer: bool, detail: string, header: string, icon: image, folder: bool, extension: string, keys: string }
+export struct BarRow { name: styled-text, khmer: bool, detail: string, header: string, icon: image, folder: bool, extension: string, keys: string, crumbs: [string] }
+
+// The selected row's folder over the rows, drive first, the last folder in bold: 32 px, then a
+// 1 px divider. Rust drops middle folders to fit (bar::crumbs).
+component Crumbs inherits VerticalLayout {
+    in property <[string]> parts;
+    spacing: 0px;
+    Rectangle {
+        height: 32px;
+        background: Theme.chrome;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 6px;
+            alignment: start;
+            Glyph { width: 14px; font-size: 14px; text: "\u{EDA2}"; color: Theme.sub; }
+            for part[i] in root.parts: HorizontalLayout {
+                spacing: 6px;
+                if i > 0: Text {
+                    text: "›";
+                    font-size: 14px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: part;
+                    font-size: 14px;
+                    font-weight: i == root.parts.length - 1 ? 600 : 400;
+                    color: i == root.parts.length - 1 ? Theme.ink : Theme.sub;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+    Rectangle { height: 1px; background: Theme.divider; }
+}
 
 // The list of rows: the hint when there are none, else rows with optional group headers.
 component BarList inherits VerticalLayout {
@@ -41,7 +76,7 @@ component BarList inherits VerticalLayout {
             width: parent.width - 28px;
             height: parent.height;
             text: root.hint;
-            font-size: 13px;
+            font-size: 14px;
             color: Theme.sub;
             vertical-alignment: center;
             overflow: elide;
@@ -56,7 +91,7 @@ component BarList inherits VerticalLayout {
                 width: parent.width - 28px;
                 height: parent.height;
                 text: row.header;
-                font-size: 12px;
+                font-size: 13px;
                 font-weight: 600;
                 color: Theme.sub;
                 vertical-alignment: center;
@@ -85,25 +120,26 @@ component BarList inherits VerticalLayout {
                     Clipped {
                         text: row.name;
                         font: row.khmer ? Theme.khmer-font : Theme.latin-font;
-                        size: row.khmer ? 14px : 13px;
+                        size: row.khmer ? 16px : 15px;
                         ink: Theme.ink;
                         lines: 1;
+                        align: center;
                     }
                 }
-                // The folder gives way to the name: at most 170 px.
+                // Rust fits the folder to the room the name leaves (bar::fit_detail), so it keeps
+                // its width and a name longer than its room is clipped instead.
                 if row.detail != "": Text {
                     horizontal-stretch: 0;
-                    min-width: 0px;
-                    max-width: 170px;
+                    min-width: self.preferred-width;
                     text: row.detail;
-                    font-size: 12px;
+                    font-size: 13px;
                     color: Theme.sub;
                     vertical-alignment: center;
                     overflow: elide;
                 }
                 if row.keys != "": Text {
                     text: row.keys;
-                    font-size: 12px;
+                    font-size: 13px;
                     color: Theme.faint;
                     horizontal-alignment: right;
                     vertical-alignment: center;
@@ -156,7 +192,7 @@ export component Bar inherits Window {
     title: "kbach-search bar";
     no-frame: true;
     background: transparent;
-    width: root.panel ? 440px : 480px;
+    width: root.panel ? 440px : 520px;
     height: 38px + (root.list-open ? root.list-height : 0px);
     default-font-family: Theme.latin-font;
     callback apply-theme(bool);
@@ -216,8 +252,11 @@ export component Bar inherits Window {
                 padding: 1px;
                 spacing: 0px;
                 alignment: start;
+                if root.list-open && root.list-above && root.rows.length > 0: Crumbs {
+                    parts: root.rows[max(root.selected, 0)].crumbs;
+                }
                 if root.list-open && root.list-above: ScrollingList {
-                    height: root.list-height - 1px;
+                    height: root.list-height - 1px - (root.rows.length > 0 ? 33px : 0px);
                     content-y <=> root.list-scroll;
                     rows: root.rows;
                     hint: root.hint;
@@ -233,7 +272,7 @@ export component Bar inherits Window {
                         padding-left: root.panel ? 14px : 10px;
                         padding-right: root.panel ? 9px : 4px;
                         spacing: 8px;
-                        if !root.panel: Glyph { width: 16px; font-size: 14px; text: "\u{E721}"; color: Theme.faint; }
+                        if !root.panel: Glyph { width: 16px; font-size: 15px; text: "\u{E721}"; color: Theme.faint; }
                         Rectangle {
                             horizontal-stretch: 1;
                             if root.query == "" && !root.panel: Text {
@@ -241,7 +280,7 @@ export component Bar inherits Window {
                                 height: parent.height;
                                 text: "Jump to a folder or file";
                                 font-family: Theme.latin-font;
-                                font-size: 13px;
+                                font-size: 15px;
                                 color: Theme.faint;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -252,7 +291,7 @@ export component Bar inherits Window {
                                 text <=> root.query;
                                 single-line: true;
                                 font-family: root.query-khmer ? Theme.khmer-font : Theme.latin-font;
-                                font-size: 13px;
+                                font-size: root.query-khmer ? 16px : 15px;
                                 color: Theme.ink;
                                 selection-background-color: Theme.selected;
                                 selection-foreground-color: Theme.ink;
@@ -287,8 +326,11 @@ export component Bar inherits Window {
                     }
                 }
                 if root.list-open && !root.list-above: Rectangle { height: 1px; background: Theme.divider; }
+                if root.list-open && !root.list-above && root.rows.length > 0: Crumbs {
+                    parts: root.rows[max(root.selected, 0)].crumbs;
+                }
                 if root.list-open && !root.list-above: ScrollingList {
-                    height: root.list-height - 1px;
+                    height: root.list-height - 1px - (root.rows.length > 0 ? 33px : 0px);
                     content-y <=> root.list-scroll;
                     rows: root.rows;
                     hint: root.hint;

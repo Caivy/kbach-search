@@ -89,6 +89,25 @@ impl HitRank {
 }
 
 impl Hit {
+    fn new(path: String, mtime: i64) -> Hit {
+        Hit {
+            path,
+            mtime,
+            tier: 0,
+            reason: String::new(),
+            loc: String::new(),
+            snippet: String::new(),
+            score: 0.0,
+            coverage: 0.0,
+            z: None,
+            cos: None,
+            bm25: None,
+            weak: false,
+            pid: None,
+            needle: None,
+        }
+    }
+
     pub fn passage_location(&self) -> PassageLocation {
         PassageLocation::from_label(&self.loc)
     }
@@ -128,6 +147,12 @@ struct FileInfo {
     mtime: i64,
 }
 
+/// A folder that holds an indexed file: its normalised name and its newest file's mtime.
+struct FolderInfo {
+    name: String,
+    mtime: i64,
+}
+
 /// A passage that matched, with its file read in the same statement so the two always agree.
 struct PassageMatch {
     pid: i64,
@@ -142,6 +167,8 @@ struct PassageMatch {
 pub struct Searcher {
     conn: Connection,
     files: HashMap<i64, FileInfo>,
+    /// The folders above every file in `files`, by relative path. Kept in step with `files`.
+    folders: HashMap<String, FolderInfo>,
     max_file_id: i64,
     mat: Vec<f32>,
     row_pid: Vec<i64>,
@@ -159,6 +186,39 @@ pub struct Searcher {
     qcache: HashMap<String, Vec<f32>>,
     pub open_ms: f64,
     pub model_ms: f64,
+}
+
+/// Filename tiers 6 (exact), 5 (prefix) and 4 (contains the query or every query word).
+fn name_tier(name: &str, stem: &str, q: &str, words: &[String]) -> Option<(u8, &'static str)> {
+    Some(if name == q || stem == q {
+        (6, "exact filename")
+    } else if name.starts_with(q) || stem.starts_with(q) {
+        (5, "filename prefix")
+    } else if name.contains(q) {
+        (4, "filename substring")
+    } else if words.len() > 1 && words.iter().all(|w| name.contains(w.as_str())) {
+        (4, "filename words")
+    } else {
+        return None;
+    })
+}
+
+/// Records every folder above the file at `path` (relative, `/`- or `\`-separated), each
+/// with the newest mtime of the files under it. Stops at the first folder already that new,
+/// since every folder above it is too.
+fn add_folders(folders: &mut HashMap<String, FolderInfo>, path: &str, mtime: i64) {
+    let mut path = path;
+    while let Some(cut) = path.rfind(['/', '\\']) {
+        path = &path[..cut];
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        match folders.get_mut(path) {
+            Some(f) if f.mtime >= mtime => return,
+            Some(f) => f.mtime = mtime,
+            None => {
+                folders.insert(path.to_string(), FolderInfo { name: norm(name), mtime });
+            }
+        }
+    }
 }
 
 fn fts_phrase(t: &str) -> String {
@@ -204,6 +264,7 @@ impl Searcher {
             spec,
             include_filename,
             files: HashMap::new(),
+            folders: HashMap::new(),
             max_file_id: 0,
             mat: Vec::new(),
             row_pid: Vec::new(),
@@ -239,6 +300,7 @@ impl Searcher {
         }
         if self.files.len() as i64 != count {
             self.files.clear();
+            self.folders.clear();
             self.load_files_after(0)?;
         }
         Ok(())
@@ -263,6 +325,7 @@ impl Searcher {
         for row in rows {
             let (id, info) = row?;
             self.max_file_id = self.max_file_id.max(id);
+            add_folders(&mut self.folders, &info.path, info.mtime);
             self.files.insert(id, info);
         }
         Ok(())
@@ -419,22 +482,9 @@ impl Searcher {
         let Some(file) = self.files.get(&id) else {
             return;
         };
-        let h = hits.entry(id).or_insert_with(|| Hit {
-            path: file.path.clone(),
-            mtime: file.mtime,
-            tier: 0,
-            reason: String::new(),
-            loc: String::new(),
-            snippet: String::new(),
-            score: 0.0,
-            coverage: 0.0,
-            z: None,
-            cos: None,
-            bm25: None,
-            weak: false,
-            pid: None,
-            needle: None,
-        });
+        let h = hits
+            .entry(id)
+            .or_insert_with(|| Hit::new(file.path.clone(), file.mtime));
         if tier > h.tier || (tier == h.tier && h.reason.is_empty()) {
             h.tier = tier;
             h.reason = reason.to_string();
@@ -451,17 +501,7 @@ impl Searcher {
             .files
             .par_iter()
             .filter_map(|(id, f)| {
-                let (tier, reason) = if f.name == q || f.stem == q {
-                    (6, "exact filename")
-                } else if f.name.starts_with(q) || f.stem.starts_with(q) {
-                    (5, "filename prefix")
-                } else if f.name.contains(q) {
-                    (4, "filename substring")
-                } else if words.len() > 1 && words.iter().all(|w| f.name.contains(w.as_str())) {
-                    (4, "filename words")
-                } else {
-                    return None;
-                };
+                let (tier, reason) = name_tier(&f.name, &f.stem, q, &words)?;
                 Some((*id, tier, reason))
             })
             .collect();
@@ -470,16 +510,30 @@ impl Searcher {
         }
     }
 
-    /// The files whose names match `query`, best first, up to `top`: the filename hits a full
-    /// `search` returns, without any document-content, full-text or meaning work.
+    /// The files and folders whose names match `query`, best first, up to `top`: the filename
+    /// hits a full `search` returns, plus the folders that hold indexed files, without any
+    /// document-content, full-text or meaning work.
     pub fn search_names(&mut self, query: &str, top: usize) -> Result<Vec<Hit>> {
         let q = norm(query).trim().to_string();
         let mut hits: HashMap<i64, Hit> = HashMap::new();
         self.refresh()?;
+        let mut out = Vec::new();
         if q.chars().count() >= 2 {
             self.name_tiers(&q, &mut hits);
+            let words = terms(&q);
+            out = self
+                .folders
+                .par_iter()
+                .filter_map(|(path, f)| {
+                    let (tier, reason) = name_tier(&f.name, &f.name, &q, &words)?;
+                    let mut hit = Hit::new(path.clone(), f.mtime);
+                    hit.tier = tier;
+                    hit.reason = reason.replace("filename", "folder name");
+                    Some(hit)
+                })
+                .collect();
         }
-        let mut out: Vec<Hit> = hits.into_values().collect();
+        out.extend(hits.into_values());
         let compare = |a: &Hit, b: &Hit| a.rank().compare(&b.rank()).then(a.path.cmp(&b.path));
         if top < out.len() {
             out.select_nth_unstable_by(top, compare);

@@ -46,6 +46,8 @@ export component Clipped inherits Rectangle {
     in property <length> size: 13px;
     in property <color> ink;
     in property <int> lines: 1;
+    // The bar centres its one-line names on the row; the launcher keeps them at the top.
+    in property <TextVerticalAlignment> align: top;
     clip: true;
     min-width: 0px;
     horizontal-stretch: 1;
@@ -60,7 +62,7 @@ export component Clipped inherits Rectangle {
         default-font-size: root.size;
         default-color: root.ink;
         max-lines: root.lines;
-        vertical-alignment: top;
+        vertical-alignment: root.align;
     }
 }
 
