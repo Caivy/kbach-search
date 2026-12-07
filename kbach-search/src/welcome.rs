@@ -10,6 +10,46 @@ const TITLE: &str = "Kbach";
 thread_local! {
     /// The open first-run window and the places behind its tiles (UI thread only).
     static WELCOME: RefCell<Option<(Welcome, Rc<RefCell<Vec<Place>>>)>> = Default::default();
+    /// What `resume` needs to open the window again (UI thread only).
+    static SETUP: RefCell<Option<(slint::Weak<Launcher>, Arc<Mutex<Config>>, Look)>> = Default::default();
+}
+
+/// Remembers the launcher, config and fonts, so a summon can bring the flow back later.
+pub fn init(launcher: &Launcher, config: Arc<Mutex<Config>>, look: Look) {
+    SETUP.with(|s| *s.borrow_mut() = Some((launcher.as_weak(), config, look)));
+}
+
+/// While no place is chosen, shows the first-run window (again, or for the first time when the app
+/// started at sign-in) instead of the launcher. False once places are chosen (UI thread only).
+pub fn resume() -> bool {
+    let Some((launcher, config, look)) = SETUP.with(|s| s.borrow().clone()) else {
+        return false;
+    };
+    if !config.lock().is_ok_and(|c| c.locations.is_empty()) {
+        return false;
+    }
+    let shown = WELCOME.with(|w| {
+        w.borrow().as_ref().map(|(window, _)| {
+            let _ = window.show();
+        })
+    });
+    if shown.is_some() {
+        #[cfg(windows)]
+        slint::Timer::single_shot(Duration::from_millis(50), || {
+            native::centre(TITLE);
+        });
+        return true;
+    }
+    match launcher.upgrade() {
+        Some(launcher) => match open(&launcher, config, &look, WelcomeStep::Welcome) {
+            Ok(()) => true,
+            Err(e) => {
+                debug::log(&format!("first run: reopen: {e:#}"));
+                false
+            }
+        },
+        None => false,
+    }
 }
 
 /// Opens the first-run window on `step`.
@@ -28,10 +68,13 @@ pub fn open(
 
     let (w, p) = (window.as_weak(), places.clone());
     window.on_toggle_place(move |i| {
-        if let (Some(window), Some(place)) = (w.upgrade(), p.borrow_mut().get_mut(i as usize)) {
+        let Some(window) = w.upgrade() else {
+            return;
+        };
+        if let Some(place) = p.borrow_mut().get_mut(i as usize) {
             place.checked = !place.checked;
-            show_places(&window, &p.borrow());
         }
+        show_places(&window, &p.borrow());
     });
     let (w, p) = (window.as_weak(), places.clone());
     window.on_browse(move || {
@@ -59,16 +102,18 @@ pub fn open(
         if let Err(e) = c.save(&Config::path()) {
             debug::log(&format!("save: {e:#}"));
         }
-        #[cfg(windows)]
-        if let Err(e) = native::autostart(c.start_with_windows) {
-            debug::log(&format!("autostart: {e:#}"));
-        }
         if let Some(launcher) = l.upgrade() {
             launcher.set_has_locations(true);
         }
         start_index(c.clone(), l.clone());
         if let Some(window) = w.upgrade() {
             window.set_step(WelcomeStep::Indexing);
+        }
+    });
+    let w = window.as_weak();
+    window.on_dismiss(move || {
+        if let Some(window) = w.upgrade() {
+            let _ = window.hide();
         }
     });
     let (w, l) = (window.as_weak(), launcher.as_weak());
@@ -84,14 +129,9 @@ pub fn open(
     window.set_step(step);
     window.show()?;
     // The native window exists from the next event loop turn.
-    slint::Timer::single_shot(Duration::from_millis(50), move || {
+    slint::Timer::single_shot(Duration::from_millis(50), || {
         #[cfg(windows)]
-        {
-            native::centre(TITLE);
-            native::frame_theme(TITLE, dark);
-        }
-        #[cfg(not(windows))]
-        let _ = dark;
+        native::centre(TITLE);
     });
     WELCOME.with(|w| *w.borrow_mut() = Some((window, places)));
     Ok(())

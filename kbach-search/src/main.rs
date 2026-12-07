@@ -134,6 +134,8 @@ fn run() -> anyhow::Result<()> {
                         debug::log("summon: hiding foreground launcher");
                         native::return_to_previous();
                         let _ = ui.hide();
+                    } else if welcome::resume() {
+                        debug::log("summon: no place chosen yet, showing the first-run window");
                     } else {
                         debug::log("summon: showing launcher");
                         let _ = ui.show();
@@ -177,7 +179,9 @@ fn run() -> anyhow::Result<()> {
                 while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                     if let Some(ui) = weak.upgrade() {
                         if event.id == ids[0] {
-                            show_launcher(&ui);
+                            if !welcome::resume() {
+                                show_launcher(&ui);
+                            }
                         } else if event.id == ids[1] {
                             ui.invoke_options();
                         } else if event.id == ids[2] {
@@ -685,6 +689,7 @@ fn run() -> anyhow::Result<()> {
         let unset = config.lock().is_ok_and(|c| c.locations.is_empty());
         (unset && !background).then_some(WelcomeStep::Welcome)
     };
+    welcome::init(&ui, config.clone(), look.clone());
     if let Some(step) = welcome_step {
         welcome::open(&ui, config.clone(), &look, step)?;
         if let Some(progress) = &demo_progress {
@@ -2079,6 +2084,7 @@ fn location_label(location: &kbach_core::location::SearchLocation) -> String {
 }
 
 /// The font families this machine offers, picked once at startup.
+#[derive(Clone)]
 struct Look {
     latin: &'static str,
     khmer: &'static str,

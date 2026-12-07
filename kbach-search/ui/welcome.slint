@@ -12,6 +12,30 @@ export struct PlaceTile { label: string, detail: string, kind: PlaceKind, checke
 // false while the total is not known yet).
 export struct ReadProgress { count: string, label: string, fraction: float, known: bool, done: bool }
 
+// Lets Tab reach a control: Space or Enter run `activated`, and a gold ring shows the focus. Other
+// keys go on to the window, so the double Ctrl practice still sees Ctrl.
+component Focusable inherits FocusScope {
+    in property <length> radius;
+    callback activated();
+    focus-on-click: false;
+    key-pressed(event) => {
+        if event.text == " " || event.text == Key.Return {
+            root.activated();
+            return accept;
+        }
+        return reject;
+    }
+    if root.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.radius + 3px;
+        border-width: 2px;
+        border-color: Theme.gold;
+    }
+}
+
 // A rounded push button: forest, gold, or quiet (text only).
 component StepButton inherits Rectangle {
     in property <string> label;
@@ -23,6 +47,12 @@ component StepButton inherits Rectangle {
     height: 36px;
     border-radius: 8px;
     opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled { root.clicked(); }
+    }
     background: root.quiet ? (touch.has-hover ? Theme.hover : transparent)
         : root.gold ? (touch.has-hover && root.enabled ? Theme.honey : Theme.gold)
         : (touch.has-hover && root.enabled ? Theme.accent-hover : Theme.accent);
@@ -41,6 +71,13 @@ component StepButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         clicked => {
+            root.clicked();
+        }
+    }
+    Focusable {
+        radius: root.border-radius;
+        enabled: root.enabled;
+        activated => {
             root.clicked();
         }
     }
@@ -66,6 +103,14 @@ component StepDots inherits HorizontalLayout {
 component Tile inherits Rectangle {
     in property <PlaceTile> place;
     callback toggled();
+    accessible-role: checkbox;
+    accessible-label: root.place.label;
+    accessible-description: root.place.detail;
+    accessible-checkable: true;
+    accessible-checked: root.place.checked;
+    accessible-action-default => {
+        root.toggled();
+    }
     border-radius: 12px;
     border-width: 1.5px;
     border-color: root.place.checked ? Theme.accent : touch.has-hover ? Theme.sage : Theme.divider;
@@ -128,12 +173,24 @@ component Tile inherits Rectangle {
             root.toggled();
         }
     }
+    Focusable {
+        radius: root.border-radius;
+        activated => {
+            root.toggled();
+        }
+    }
 }
 
 // The dashed tile that opens the folder picker. Slint draws no dashed border, so the dashes are
 // short rectangles along each edge.
 component BrowseTile inherits Rectangle {
     callback clicked();
+    accessible-role: button;
+    accessible-label: "Another folder";
+    accessible-description: "Browse…";
+    accessible-action-default => {
+        root.clicked();
+    }
     border-radius: 12px;
     background: touch.has-hover ? Theme.hover : transparent;
     property <length> dash: 6px;
@@ -188,6 +245,12 @@ component BrowseTile inherits Rectangle {
             root.clicked();
         }
     }
+    Focusable {
+        radius: root.border-radius;
+        activated => {
+            root.clicked();
+        }
+    }
 }
 
 // Ctrl on a keycap, lit gold while pressed.
@@ -217,11 +280,13 @@ component Keycap inherits Rectangle {
 export component Welcome inherits Window {
     title: "Kbach";
     icon: @image-url("../../assets/icon-64.png");
-    width: 680px;
-    height: root.step == WelcomeStep.welcome ? 470px
+    no-frame: true;
+    // The card's size plus 8 px of shadow room on each side.
+    width: 696px;
+    height: 16px + (root.step == WelcomeStep.welcome ? 470px
         : root.step == WelcomeStep.folders ? 182px + root.tile-rows * 102px
-        : 400px;
-    background: Theme.window;
+        : 400px);
+    background: transparent;
     default-font-family: Theme.latin-font;
     callback apply-theme(bool);
     apply-theme(dark) => { Theme.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
@@ -238,6 +303,8 @@ export component Welcome inherits Window {
     callback start();
     // Closes the flow and opens the launcher; indexing goes on.
     callback finish();
+    // Escape puts the flow away; a summon brings it back while no place is chosen.
+    callback dismiss();
 
     // Some tile is picked, so Continue can go on.
     in property <bool> any-picked;
@@ -245,6 +312,9 @@ export component Welcome inherits Window {
     // The caps lit by the last Ctrl presses: one, or two once learned.
     property <int> ctrl-hits;
     forward-focus: keys;
+    changed step => {
+        keys.focus();
+    }
 
     function primary() {
         if root.step == WelcomeStep.welcome {
@@ -266,278 +336,303 @@ export component Welcome inherits Window {
         }
     }
 
-    keys := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Return {
-                root.primary();
-                return accept;
-            }
-            if root.step != WelcomeStep.indexing {
-                return reject;
-            }
-            if event.text == Key.Control {
-                if event.repeat || root.learned { return accept; }
-                if cap-timer.running && root.ctrl-hits == 1 {
-                    cap-timer.running = false;
-                    root.ctrl-hits = 2;
-                    root.learned = true;
-                } else {
-                    root.ctrl-hits = 1;
-                    cap-timer.running = false;
-                    cap-timer.running = true;
-                }
-                return accept;
-            }
-            // Another key between the presses breaks the double Ctrl.
-            if !root.learned {
-                cap-timer.running = false;
-                root.ctrl-hits = 0;
-            }
-            return reject;
-        }
-
-        // Welcome: the logo on the green band, the name in Khmer, what Kbach does, and Get started.
-        if root.step == WelcomeStep.welcome: Rectangle {
-            background: Theme.band-end;
+    // No title bar: a rounded card with a shadow on a clear window, like the launcher.
+    Rectangle {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: parent.height - 16px;
+        border-radius: 16px;
+        background: Theme.window;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #0b282638;
+        Rectangle {
+            border-radius: 16px;
             clip: true;
-            Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: -self.height / 2;
-                width: 1000px;
-                height: 700px;
-                background: @radial-gradient(circle, Theme.band-start 0%, #0b282600 60%);
-            }
-            Pattern {
-                source: @image-url("kbach/kbach-khmer-74.svg");
-                tile: 40px;
-                tint: #f5c77714;
-            }
-            VerticalLayout {
-                padding-top: 48px;
-                padding-bottom: 28px;
-                padding-left: 40px;
-                padding-right: 40px;
-                spacing: 0px;
-                alignment: LayoutAlignment.start;
-                HorizontalLayout {
-                    alignment: center;
+            keys := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Return {
+                        root.primary();
+                        return accept;
+                    }
+                    if event.text == Key.Escape {
+                        root.dismiss();
+                        return accept;
+                    }
+                    if root.step != WelcomeStep.indexing {
+                        return reject;
+                    }
+                    if event.text == Key.Control {
+                        if event.repeat || root.learned { return accept; }
+                        if cap-timer.running && root.ctrl-hits == 1 {
+                            cap-timer.running = false;
+                            root.ctrl-hits = 2;
+                            root.learned = true;
+                        } else {
+                            root.ctrl-hits = 1;
+                            cap-timer.running = false;
+                            cap-timer.running = true;
+                        }
+                        return accept;
+                    }
+                    // Another key between the presses breaks the double Ctrl.
+                    if !root.learned {
+                        cap-timer.running = false;
+                        root.ctrl-hits = 0;
+                    }
+                    return reject;
+                }
+
+                // Welcome: the logo on the green band, the name in Khmer, what Kbach does, and Get started.
+                if root.step == WelcomeStep.welcome: Rectangle {
+                    background: Theme.band-end;
+                    clip: true;
                     Rectangle {
-                        width: 96px;
-                        height: 96px;
-                        border-radius: 22px;
-                        drop-shadow-blur: 30px;
-                        drop-shadow-offset-y: 10px;
-                        drop-shadow-color: #00000059;
-                        background: Theme.band-end;
-                        Rectangle {
-                            border-radius: 22px;
-                            clip: true;
-                            Image {
-                                width: 100%;
-                                height: 100%;
-                                source: @image-url("../../assets/logo.svg");
+                        x: (parent.width - self.width) / 2;
+                        y: -self.height / 2;
+                        width: 1000px;
+                        height: 700px;
+                        background: @radial-gradient(circle, Theme.band-start 0%, #0b282600 60%);
+                    }
+                    Pattern {
+                        source: @image-url("kbach/kbach-khmer-74.svg");
+                        tile: 40px;
+                        tint: #f5c77714;
+                    }
+                    VerticalLayout {
+                        padding-top: 48px;
+                        padding-bottom: 28px;
+                        padding-left: 40px;
+                        padding-right: 40px;
+                        spacing: 0px;
+                        alignment: LayoutAlignment.start;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 96px;
+                                height: 96px;
+                                border-radius: 22px;
+                                drop-shadow-blur: 30px;
+                                drop-shadow-offset-y: 10px;
+                                drop-shadow-color: #00000059;
+                                background: Theme.band-end;
+                                Rectangle {
+                                    border-radius: 22px;
+                                    clip: true;
+                                    Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: @image-url("../../assets/logo.svg");
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: "ស្វែងរកឯកសារ";
+                            font-family: Theme.khmer-font;
+                            font-size: 34px;
+                            font-weight: 600;
+                            color: Theme.honey;
+                            horizontal-alignment: center;
+                            height: 74px;
+                            vertical-alignment: bottom;
+                        }
+                        Text {
+                            text: "Find any document on this computer";
+                            font-size: 26px;
+                            font-weight: 500;
+                            color: #ffffff;
+                            horizontal-alignment: center;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            padding-top: 12px;
+                            padding-bottom: 26px;
+                            Text {
+                                width: 400px;
+                                text: "By its name, by the words inside it, or by what it is about. In Khmer and English. Everything stays on this computer.";
+                                wrap: word-wrap;
+                                font-size: 15px;
+                                color: #c5dcd2;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            StepButton {
+                                height: 44px;
+                                label: "Get started";
+                                gold: true;
+                                font-size: 15px;
+                                clicked => {
+                                    root.step = WelcomeStep.folders;
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Takes about a minute";
+                            font-size: 13px;
+                            color: #8fb3a6;
+                            horizontal-alignment: center;
+                            height: 34px;
+                            vertical-alignment: bottom;
+                        }
+                    }
+                }
+
+                // Folders: a tile per place, three to a row, then Another folder.
+                if root.step == WelcomeStep.folders: VerticalLayout {
+                    alignment: LayoutAlignment.start;
+                    padding-top: 30px;
+                    padding-bottom: 30px;
+                    padding-left: 34px;
+                    padding-right: 34px;
+                    spacing: 0px;
+                    Text {
+                        text: "Where do you keep your documents?";
+                        font-size: 24px;
+                        font-weight: 600;
+                        color: Theme.ink;
+                    }
+                    Text {
+                        text: "Pick as many as you like. Kbach only reads these places.";
+                        font-size: 14.5px;
+                        color: Theme.sub;
+                        height: 40px;
+                        vertical-alignment: top;
+                    }
+                    tiles := Rectangle {
+                        property <length> gap: 10px;
+                        property <length> tile-width: (self.width - 2 * self.gap) / 3;
+                        height: root.tile-rows * (92px + self.gap) - self.gap;
+                        for place[i] in root.places: Tile {
+                            x: mod(i, 3) * (tiles.tile-width + tiles.gap);
+                            y: floor(i / 3) * (92px + tiles.gap);
+                            width: tiles.tile-width;
+                            height: 92px;
+                            place: place;
+                            toggled => {
+                                root.toggle-place(i);
+                            }
+                        }
+                        BrowseTile {
+                            x: mod(root.places.length, 3) * (tiles.tile-width + tiles.gap);
+                            y: floor(root.places.length / 3) * (92px + tiles.gap);
+                            width: tiles.tile-width;
+                            height: 92px;
+                            clicked => {
+                                root.browse();
+                            }
+                        }
+                    }
+                    Rectangle { height: 22px; }
+                    HorizontalLayout {
+                        StepDots { current: 0; }
+                        StepButton {
+                            label: "Continue";
+                            enabled: root.any-picked;
+                            clicked => {
+                                root.start();
                             }
                         }
                     }
                 }
-                Text {
-                    text: "ស្វែងរកឯកសារ";
-                    font-family: Theme.khmer-font;
-                    font-size: 34px;
-                    font-weight: 600;
-                    color: Theme.honey;
-                    horizontal-alignment: center;
-                    height: 74px;
-                    vertical-alignment: bottom;
-                }
-                Text {
-                    text: "Find any document on this computer";
-                    font-size: 26px;
-                    font-weight: 500;
-                    color: #ffffff;
-                    horizontal-alignment: center;
-                }
-                HorizontalLayout {
-                    alignment: center;
-                    padding-top: 12px;
-                    padding-bottom: 26px;
-                    Text {
-                        width: 400px;
-                        text: "By its name, by the words inside it, or by what it is about. In Khmer and English. Everything stays on this computer.";
-                        wrap: word-wrap;
-                        font-size: 15px;
-                        color: #c5dcd2;
-                        horizontal-alignment: center;
+
+                // Indexing: the files read so far, then the one shortcut to learn while that runs.
+                if root.step == WelcomeStep.indexing: VerticalLayout {
+                    alignment: LayoutAlignment.start;
+                    padding-top: 30px;
+                    padding-bottom: 30px;
+                    padding-left: 34px;
+                    padding-right: 34px;
+                    spacing: 0px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: LayoutAlignment.start;
+                        height: 42px;
+                        if root.progress.count != "": Text {
+                            text: root.progress.count;
+                            font-size: 30px;
+                            font-weight: 600;
+                            color: Theme.dark ? Theme.sage : Theme.forest;
+                            vertical-alignment: bottom;
+                        }
+                        Text {
+                            text: root.progress.label;
+                            font-size: 14px;
+                            color: Theme.sub;
+                            vertical-alignment: bottom;
+                            // Sit on the big count's baseline.
+                            height: 36px;
+                        }
                     }
-                }
-                HorizontalLayout {
-                    alignment: center;
-                    StepButton {
-                        height: 44px;
-                        label: "Get started";
-                        gold: true;
-                        font-size: 15px;
-                        clicked => {
-                            root.step = WelcomeStep.folders;
+                    Rectangle { height: 8px; }
+                    track := Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.picked-wash;
+                        clip: true;
+                        // While the total is unknown a short bar sweeps along the track.
+                        property <float> sweep: mod(animation-tick() / 1.4s, 1);
+                        Rectangle {
+                            x: root.progress.known ? 0px : (track.sweep * 1.3 - 0.3) * track.width;
+                            width: root.progress.known ? track.width * root.progress.fraction : track.width * 0.3;
+                            border-radius: 4px;
+                            background: Theme.accent;
+                            animate width { duration: 200ms; }
+                        }
+                    }
+                    Rectangle { height: 26px; }
+                    Rectangle {
+                        border-radius: 14px;
+                        border-width: 1px;
+                        border-color: Theme.divider;
+                        background: Theme.chrome;
+                        VerticalLayout {
+                            padding: 22px;
+                            spacing: 14px;
+                            Text {
+                                text: "While that runs, learn the one shortcut";
+                                font-size: 17px;
+                                font-weight: 600;
+                                color: Theme.ink;
+                                horizontal-alignment: center;
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 14px;
+                                Keycap { lit: root.learned || root.ctrl-hits >= 1; }
+                                Keycap { lit: root.learned || root.ctrl-hits >= 2; }
+                            }
+                            Text {
+                                text: root.learned ? "That opens Kbach over any app, any time." : "Tap Ctrl twice, quickly.";
+                                font-size: 14px;
+                                font-weight: root.learned ? 600 : 400;
+                                color: root.learned ? (Theme.dark ? Theme.sage : Theme.forest) : Theme.sub;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                    Rectangle { height: 22px; }
+                    HorizontalLayout {
+                        StepDots { current: root.progress.done ? 2 : 1; }
+                        StepButton {
+                            label: root.learned ? "Try your first search" : "Skip";
+                            gold: root.learned;
+                            quiet: !root.learned;
+                            clicked => {
+                                root.finish();
+                            }
                         }
                     }
                 }
-                Text {
-                    text: "Takes about a minute";
-                    font-size: 13px;
-                    color: #8fb3a6;
-                    horizontal-alignment: center;
-                    height: 34px;
-                    vertical-alignment: bottom;
-                }
             }
         }
-
-        // Folders: a tile per place, three to a row, then Another folder.
-        if root.step == WelcomeStep.folders: VerticalLayout {
-            alignment: LayoutAlignment.start;
-            padding-top: 30px;
-            padding-bottom: 30px;
-            padding-left: 34px;
-            padding-right: 34px;
-            spacing: 0px;
-            Text {
-                text: "Where do you keep your documents?";
-                font-size: 24px;
-                font-weight: 600;
-                color: Theme.ink;
-            }
-            Text {
-                text: "Pick as many as you like. Kbach only reads these places.";
-                font-size: 14.5px;
-                color: Theme.sub;
-                height: 40px;
-                vertical-alignment: top;
-            }
-            tiles := Rectangle {
-                property <length> gap: 10px;
-                property <length> tile-width: (self.width - 2 * self.gap) / 3;
-                height: root.tile-rows * (92px + self.gap) - self.gap;
-                for place[i] in root.places: Tile {
-                    x: mod(i, 3) * (tiles.tile-width + tiles.gap);
-                    y: floor(i / 3) * (92px + tiles.gap);
-                    width: tiles.tile-width;
-                    height: 92px;
-                    place: place;
-                    toggled => {
-                        root.toggle-place(i);
-                    }
-                }
-                BrowseTile {
-                    x: mod(root.places.length, 3) * (tiles.tile-width + tiles.gap);
-                    y: floor(root.places.length / 3) * (92px + tiles.gap);
-                    width: tiles.tile-width;
-                    height: 92px;
-                    clicked => {
-                        root.browse();
-                    }
-                }
-            }
-            Rectangle { height: 22px; }
-            HorizontalLayout {
-                StepDots { current: 0; }
-                StepButton {
-                    label: "Continue";
-                    enabled: root.any-picked;
-                    clicked => {
-                        root.start();
-                    }
-                }
-            }
-        }
-
-        // Indexing: the files read so far, then the one shortcut to learn while that runs.
-        if root.step == WelcomeStep.indexing: VerticalLayout {
-            alignment: LayoutAlignment.start;
-            padding-top: 30px;
-            padding-bottom: 30px;
-            padding-left: 34px;
-            padding-right: 34px;
-            spacing: 0px;
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: LayoutAlignment.start;
-                height: 42px;
-                if root.progress.count != "": Text {
-                    text: root.progress.count;
-                    font-size: 30px;
-                    font-weight: 600;
-                    color: Theme.dark ? Theme.sage : Theme.forest;
-                    vertical-alignment: bottom;
-                }
-                Text {
-                    text: root.progress.label;
-                    font-size: 14px;
-                    color: Theme.sub;
-                    vertical-alignment: bottom;
-                    // Sit on the big count's baseline.
-                    height: 36px;
-                }
-            }
-            Rectangle { height: 8px; }
-            track := Rectangle {
-                height: 8px;
-                border-radius: 4px;
-                background: Theme.picked-wash;
-                clip: true;
-                // While the total is unknown a short bar sweeps along the track.
-                property <float> sweep: mod(animation-tick() / 1.4s, 1);
-                Rectangle {
-                    x: root.progress.known ? 0px : (track.sweep * 1.3 - 0.3) * track.width;
-                    width: root.progress.known ? track.width * root.progress.fraction : track.width * 0.3;
-                    border-radius: 4px;
-                    background: Theme.accent;
-                    animate width { duration: 200ms; }
-                }
-            }
-            Rectangle { height: 26px; }
-            Rectangle {
-                border-radius: 14px;
-                border-width: 1px;
-                border-color: Theme.divider;
-                background: Theme.chrome;
-                VerticalLayout {
-                    padding: 22px;
-                    spacing: 14px;
-                    Text {
-                        text: "While that runs, learn the one shortcut";
-                        font-size: 17px;
-                        font-weight: 600;
-                        color: Theme.ink;
-                        horizontal-alignment: center;
-                    }
-                    HorizontalLayout {
-                        alignment: center;
-                        spacing: 14px;
-                        Keycap { lit: root.learned || root.ctrl-hits >= 1; }
-                        Keycap { lit: root.learned || root.ctrl-hits >= 2; }
-                    }
-                    Text {
-                        text: root.learned ? "That opens Kbach over any app, any time." : "Tap Ctrl twice, quickly.";
-                        font-size: 14px;
-                        font-weight: root.learned ? 600 : 400;
-                        color: root.learned ? (Theme.dark ? Theme.sage : Theme.forest) : Theme.sub;
-                        horizontal-alignment: center;
-                    }
-                }
-            }
-            Rectangle { height: 22px; }
-            HorizontalLayout {
-                StepDots { current: root.progress.done ? 2 : 1; }
-                StepButton {
-                    label: root.learned ? "Try your first search" : "Skip";
-                    gold: root.learned;
-                    quiet: !root.learned;
-                    clicked => {
-                        root.finish();
-                    }
-                }
-            }
+        Rectangle {
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Theme.window-border;
         }
     }
 }

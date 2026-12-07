@@ -1099,7 +1099,7 @@ mod bar_markup {
 #[cfg(test)]
 mod welcome_markup {
     slint::slint! {
-        export { Welcome, WelcomeStep } from "../ui/welcome.slint";
+        export { Welcome, WelcomeStep, PlaceTile, PlaceKind } from "../ui/welcome.slint";
     }
     use slint::platform::{Key, WindowEvent};
     use slint::{ComponentHandle, SharedString};
@@ -1140,6 +1140,42 @@ mod welcome_markup {
         tap(&welcome, "a".into());
         tap(&welcome, Key::Control.into());
         assert!(!welcome.get_learned());
+    }
+
+    fn on_folders() -> Welcome {
+        i_slint_backend_testing::init_no_event_loop();
+        let welcome = Welcome::new().unwrap();
+        welcome.set_places(slint::ModelRc::new(slint::VecModel::from(vec![PlaceTile {
+            label: "Documents".into(),
+            detail: "C:/Users/you/Documents".into(),
+            kind: PlaceKind::Folder,
+            checked: true,
+        }])));
+        welcome.set_any_picked(true);
+        welcome.set_step(WelcomeStep::Folders);
+        welcome.show().unwrap();
+        welcome
+    }
+
+    #[test]
+    fn tab_reaches_a_tile_and_space_toggles_it() {
+        let welcome = on_folders();
+        let toggled = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = toggled.clone();
+        welcome.on_toggle_place(move |i| seen.set(Some(i)));
+        tap(&welcome, Key::Tab.into());
+        tap(&welcome, " ".into());
+        assert_eq!(toggled.get(), Some(0));
+    }
+
+    #[test]
+    fn escape_puts_the_flow_away() {
+        let welcome = on_folders();
+        let dismissed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = dismissed.clone();
+        welcome.on_dismiss(move || seen.set(true));
+        tap(&welcome, Key::Escape.into());
+        assert!(dismissed.get());
     }
 }
 
