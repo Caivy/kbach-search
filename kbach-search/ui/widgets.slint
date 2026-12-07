@@ -269,8 +269,8 @@ export component QueryInput inherits Rectangle {
         single-line: true;
         vertical-alignment: center;
         color: Theme.ink;
-        selection-background-color: Theme.cream;
-        selection-foreground-color: Theme.ink;
+        selection-background-color: Theme.text-selection;
+        selection-foreground-color: Theme.on-text-selection;
         cursor-position-changed(caret) => {
             if caret.x + self.scroll < 0px {
                 self.scroll = -caret.x;
