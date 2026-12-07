@@ -24,7 +24,7 @@ These are screenshots of the real app, taken with `--demo-screenshot` and the `K
 - **The 1100 px preview pane stays.** It is restyled to the new tokens.
 - **The no-results screen has a "Turn on meaning search" button and no link under the card.** The button uses the same switch as Options. Nothing exists outside the window to hold a link.
 - **The menu and Options open from a ☰ at the right of the key guide.**
-- **The welcome window does not open when Windows starts the app with `--background`.**
+- **After a sign-in start (`--background`) the welcome window waits for the first Ctrl Ctrl or the tray, instead of opening by itself.**
 - **"Takes about a minute" sits inside the green panel.** Nothing exists outside the window to hold it.
 - **Paragraph lines are tighter.** Slint has no line-height setting.
 - **The bar's band is 36 px, not 42 px.** The bar's geometry in Rust is unchanged.
