@@ -337,7 +337,9 @@ pub fn fuzzy(query: &str, name: &str) -> Option<(f32, Vec<(usize, usize)>)> {
         .iter()
         .enumerate()
         .filter(|(_, s)| **s > NONE)
-        .max_by(|a, b| a.1.total_cmp(b.1))
+        // On a tie the earliest end wins, so "compass" marks the whole word in "Compass segment"
+        // rather than "Compas" plus the word-start "s" of "segment".
+        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
         .map(|(j, s)| (j, *s))?;
     let mut positions = vec![0; m];
     for i in (0..m).rev() {
@@ -431,6 +433,12 @@ mod tests {
 
     fn score(query: &str, name: &str) -> f32 {
         fuzzy(query, name).map_or(0.0, |(s, _)| s)
+    }
+
+    #[test]
+    fn a_tie_marks_the_contiguous_letters_not_a_later_word_start() {
+        let name = "Compass long filename segment.txt";
+        assert_eq!(fuzzy("compass", name).unwrap().1, vec![(0, 7)]);
     }
 
     #[test]
