@@ -1,6 +1,6 @@
 # Versions and GitHub Releases
 
-The current version is **0.1.0**. `Cargo.toml` at the repository root is the
+The current version is **0.1.2**. `Cargo.toml` at the repository root is the
 single source of truth: every crate inherits `[workspace.package].version`.
 The executable's `--version`, portable `VERSION.txt`, installer metadata and
 Windows uninstall entry use that same version.
