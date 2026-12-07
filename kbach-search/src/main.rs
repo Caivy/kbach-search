@@ -1759,9 +1759,13 @@ fn open_row(row: &Row) {
 /// Shows the row selected in its folder, and records both.
 fn reveal_row(row: &Row) {
     let path = kbach_search::display_path(&row.path);
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{path}"))
-        .spawn();
+    let mut explorer = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(
+        &mut explorer,
+        kbach_search::explorer_select_arg(&path),
+    );
+    let _ = explorer.spawn();
     record(&path, Origin::Kbach);
     if let Some(parent) = std::path::Path::new(&path).parent() {
         record(&parent.to_string_lossy(), Origin::Kbach);

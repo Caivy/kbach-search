@@ -958,6 +958,25 @@ pub fn display_path(path: &str) -> String {
     }
 }
 
+/// The command line that makes explorer.exe open `path`'s folder with `path` selected. Explorer
+/// reads `/select,` and the path as one switch, so only the path may be quoted: a quoted
+/// `"/select,C:\a b.txt"`, which Rust's own argument quoting produces, opens Documents instead.
+pub fn explorer_select_arg(path: &str) -> String {
+    format!("/select,\"{}\"", display_path(path))
+}
+
+#[test]
+fn explorer_select_quotes_only_the_path() {
+    assert_eq!(
+        explorer_select_arg(r"\\?\D:\tmp\kbach-qa\corpus\Compass planning notes.txt"),
+        r#"/select,"D:\tmp\kbach-qa\corpus\Compass planning notes.txt""#
+    );
+    assert_eq!(
+        explorer_select_arg(r"C:\notes.txt"),
+        r#"/select,"C:\notes.txt""#
+    );
+}
+
 #[test]
 fn display_paths_hide_verbatim_prefixes() {
     assert_eq!(display_path(r"\\?\C:\Users\file.txt"), r"C:\Users\file.txt");
