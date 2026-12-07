@@ -573,3 +573,42 @@ fn name_search_skips_content_matches_and_ranks_exact_names_first() -> anyhow::Re
     assert!(full.iter().any(|hit| hit.path.ends_with("minutes.txt")));
     Ok(())
 }
+
+#[test]
+fn name_search_finds_the_folders_that_hold_indexed_files() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let deep = dir.path().join("Samnang").join("Grand Text");
+    std::fs::create_dir_all(&deep)?;
+    std::fs::write(deep.join("SAMNANG4.jpg"), b"jpg")?;
+    std::fs::write(dir.path().join("Samnang").join("notes.txt"), "hello")?;
+    let location = SearchLocation::folder(dir.path())?;
+    location.open()?.unwrap().scan(|_| {})?;
+    let locations = std::slice::from_ref(&location);
+    let mut search = locations::LocationSearch::new(Path::new("unused"));
+    let samnang = search.search_names(locations, false, "Samnang", 10, Err)?;
+    let grand = search.search_names(locations, false, "grand", 10, Err)?;
+    drop(search);
+    std::fs::remove_dir_all(location.db_path().parent().unwrap())?;
+    let root = dir.path().canonicalize()?;
+    let found = |hits: &[locations::LocationHit]| -> Vec<std::path::PathBuf> {
+        hits.iter()
+            .map(|hit| hit.path.strip_prefix(&root).unwrap().components().collect())
+            .collect()
+    };
+    // The exact folder name ahead of the file whose name only starts with it.
+    assert_eq!(
+        found(&samnang),
+        [
+            Path::new("Samnang").to_path_buf(),
+            ["Samnang", "Grand Text", "SAMNANG4.jpg"].iter().collect()
+        ]
+    );
+    assert_eq!(
+        found(&grand),
+        [["Samnang", "Grand Text"].iter().collect::<std::path::PathBuf>()]
+    );
+    assert!(samnang
+        .iter()
+        .all(|hit| matches!(hit.match_source, locations::MatchSource::Filename { .. })));
+    Ok(())
+}

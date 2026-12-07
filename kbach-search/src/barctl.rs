@@ -223,7 +223,7 @@ impl BarCtl {
         None
     }
 
-    /// A list row: the name with its match spans, the parent folder as detail.
+    /// A list row: the name with its match spans, the whole parent folder as detail.
     fn row(path: &str, name: &str, spans: &[(usize, usize)], folder: bool, dark: bool) -> BarRow {
         let display = kbach_search::display_path(path);
         let parent = std::path::Path::new(&display)
@@ -233,7 +233,7 @@ impl BarCtl {
         BarRow {
             name: styled(name, spans, dark),
             khmer: kbach_search::has_khmer(name),
-            detail: kbach_search::elide_middle(&parent, 24).into(),
+            detail: parent.into(),
             header: Default::default(),
             icon: if folder { folder_icon() } else { app_icon(name) },
             folder,
@@ -243,6 +243,7 @@ impl BarCtl {
                 extension(name).into()
             },
             keys: Default::default(),
+            crumbs: Default::default(),
         }
     }
 
@@ -253,7 +254,24 @@ impl BarCtl {
             return;
         };
         let headers = rows.iter().filter(|(r, _)| !r.header.is_empty()).count();
-        let (rows, items): (Vec<BarRow>, Vec<Item>) = rows.into_iter().unzip();
+        let width = if self.panel() { type_search::WIDTH } else { bar::WIDTH };
+        let (rows, items): (Vec<BarRow>, Vec<Item>) = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mut row, item))| {
+                // Ctrl+1..9 open the first nine rows in every list; a row with its own key
+                // (the quick switch's Ctrl+G) keeps that label.
+                if row.keys.is_empty() && i < 9 {
+                    row.keys = format!("Ctrl+{}", i + 1).into();
+                }
+                let name = history::file_name(Path::new(&item.path));
+                row.detail = bar::fit_detail(&row.detail, &name, width, !row.keys.is_empty()).into();
+                let crumbs: Vec<slint::SharedString> =
+                    bar::crumbs(&item.path, width).into_iter().map(Into::into).collect();
+                row.crumbs = ModelRc::new(VecModel::from(crumbs));
+                (row, item)
+            })
+            .unzip();
         let shown = rows.len().min(self.visible_rows());
         let height = bar::list_height(shown, headers, !hint.is_empty());
         {
@@ -517,7 +535,7 @@ impl BarCtl {
     }
 
     /// The rows of a bar with a folder: its entries and its subfolders' ranked together, then the
-    /// history and index rows of the bar model. The panel puts its first nine on Ctrl+1..9.
+    /// history and index rows of the bar model.
     fn show_folder_rows(&self) {
         let Some(bar) = self.window.upgrade() else {
             return;
@@ -526,7 +544,6 @@ impl BarCtl {
         if query.trim().is_empty() {
             return self.close_list();
         }
-        let panel = self.panel();
         let folder = self.search_folder();
         let (entries, walking) = {
             let s = self.state.borrow();
@@ -557,13 +574,9 @@ impl BarCtl {
         let dark = Self::dark(&bar);
         let rows = hits
             .into_iter()
-            .enumerate()
-            .map(|(i, hit)| {
+            .map(|hit| {
                 let mut row = Self::row(&hit.path, &hit.name, &hit.spans, hit.folder, dark);
                 row.detail = hit.detail.into();
-                if panel && i < type_search::VISIBLE_ROWS {
-                    row.keys = format!("Ctrl+{}", i + 1).into();
-                }
                 let item = Item {
                     path: hit.path,
                     folder: hit.folder,
