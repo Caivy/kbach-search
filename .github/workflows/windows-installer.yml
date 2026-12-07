@@ -57,6 +57,9 @@ jobs:
         # Release tags get solid LZMA; everything else uses zlib to keep runs short.
         run: bash scripts/package-windows.sh ${{ !startsWith(github.ref, 'refs/tags/') && '--fast' || '' }}
 
+      - name: Verify exe icon
+        run: python scripts/check-exe-icon.py target/x86_64-pc-windows-msvc/release/kbach-search.exe assets/icon.ico
+
       - name: Run workspace tests with packaged runtimes
         env:
           SLINT_EMIT_DEBUG_INFO: '1'
