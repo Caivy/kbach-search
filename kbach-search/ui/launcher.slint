@@ -43,7 +43,7 @@ export component Launcher inherits Window {
     in property <bool> has-locations: false;
     callback reindex();
 
-    in property <string> status: "Press Ctrl twice to show this window";
+    in property <string> status;
     in property <string> summon-warning;
     // "Version 0.2.0 available" while an update waits; it opens Options' About page.
     in property <string> update-note;

@@ -445,6 +445,40 @@ fn own_window(title: windows::core::PCWSTR) -> Option<HWND> {
     }
 }
 
+/// Centres this process's window `title` on the monitor under the pointer and brings it to the
+/// front. Returns false when that window does not exist (yet).
+pub fn centre(title: &str) -> bool {
+    use windows::Win32::Graphics::Gdi::*;
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let Some(window) = own_window(windows::core::PCWSTR(title.as_ptr())) else {
+        return false;
+    };
+    unsafe {
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        if GetMonitorInfoW(monitor, &mut info).as_bool() && GetWindowRect(window, &mut rect).is_ok() {
+            let area = info.rcWork;
+            let _ = SetWindowPos(
+                window,
+                None,
+                area.left + (area.right - area.left - (rect.right - rect.left)) / 2,
+                area.top + (area.bottom - area.top - (rect.bottom - rect.top)) / 2,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+        let _ = SetForegroundWindow(window);
+    }
+    true
+}
+
 /// Draws the title bar of this process's window `title` light or dark to match the app's theme
 /// instead of Windows' own. Returns false when that window does not exist (yet).
 pub fn frame_theme(title: &str, dark: bool) -> bool {
@@ -621,14 +655,31 @@ pub fn windows_recent(since: i64) -> Vec<kbach_search::history::Visit> {
 
 /// The Downloads and Desktop folders, wherever the person moved them.
 pub fn downloads_and_desktop() -> [Option<std::path::PathBuf>; 2] {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Downloads};
+    [known_folder(&FOLDERID_Downloads), known_folder(&FOLDERID_Desktop)]
+}
+
+/// The user's Documents, Desktop and Downloads folders, as the first-run window offers them.
+pub fn document_folders() -> Vec<(&'static str, std::path::PathBuf)> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads};
+    [
+        ("Documents", &FOLDERID_Documents),
+        ("Desktop", &FOLDERID_Desktop),
+        ("Downloads", &FOLDERID_Downloads),
+    ]
+    .into_iter()
+    .filter_map(|(name, id)| Some((name, known_folder(id)?)))
+    .collect()
+}
+
+fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
     use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
-    let known = |id: &windows::core::GUID| unsafe {
+    unsafe {
         let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let out = path.to_string().ok().map(std::path::PathBuf::from);
         CoTaskMemFree(Some(path.0 as *const _));
         out
-    };
-    [known(&FOLDERID_Downloads), known(&FOLDERID_Desktop)]
+    }
 }
 
 fn icon_pixels(icon: HICON) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {

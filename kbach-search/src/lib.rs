@@ -3,6 +3,7 @@ pub mod bar;
 pub mod debug;
 pub mod history;
 pub mod meaning;
+pub mod places;
 pub mod preview;
 pub mod settings;
 pub mod type_search;
@@ -372,8 +373,12 @@ impl SummonDetector {
 }
 /// The newest value waiting for the UI thread. A producer posts a `take` only when `put` finds the
 /// slot empty, so it never has more than one event-loop callback queued however fast it runs.
-#[derive(Default)]
 pub struct Latest<T>(std::sync::Mutex<Option<T>>);
+impl<T> Default for Latest<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
 impl<T> Latest<T> {
     /// Stores `value`, merged into one not yet taken. True when the slot was empty: the caller posts a `take`.
     pub fn put(&self, value: T, merge: impl FnOnce(T, T) -> T) -> bool {
@@ -718,6 +723,135 @@ fn aggregate_keeps_counts_in_the_same_stage() {
     ));
 }
 
+/// How far an index run has got, as the first-run window, the launcher's footer and Options show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexProgress {
+    /// Listing the files: how many so far. The total is not known yet.
+    Finding { found: usize },
+    /// Reading the files listed.
+    Reading { read: usize, total: usize },
+    /// Every file is read; meaning search has read `done` of `total` documents.
+    Embedding { files: usize, done: usize, total: usize },
+    /// Every file is read.
+    Ready { files: usize },
+    /// A run over an index already on disk, looking only for what changed.
+    Checking,
+}
+
+impl IndexProgress {
+    /// The progress of the aggregated `stage`, given the files the run has listed. None before the
+    /// run reports.
+    pub fn new(stage: &IndexStage, files_seen: usize, checking: bool) -> Option<Self> {
+        Some(match *stage {
+            IndexStage::Idle => return None,
+            IndexStage::Scanning { .. } | IndexStage::Extracting { .. } if checking => Self::Checking,
+            IndexStage::Scanning { .. } => Self::Finding { found: files_seen },
+            IndexStage::Extracting { done, total } => Self::Reading { read: done, total },
+            IndexStage::Embedding { done, total } => Self::Embedding {
+                files: files_seen,
+                done,
+                total,
+            },
+            IndexStage::Ready => Self::Ready { files: files_seen },
+        })
+    }
+
+    /// The short line at the right of the launcher's footer.
+    pub fn footer(&self) -> String {
+        match *self {
+            Self::Finding { found } => format!("Found {} files", thousands(found)),
+            Self::Reading { read, total } => {
+                format!("Reading {} of {}", thousands(read), thousands(total))
+            }
+            Self::Embedding { files, .. } | Self::Ready { files } if files > 0 => {
+                format!("{} files", thousands(files))
+            }
+            Self::Embedding { .. } | Self::Ready { .. } => "Ready".into(),
+            Self::Checking => "Checking for changes…".into(),
+        }
+    }
+
+    /// The index status in Options, which also says how far meaning search has got.
+    pub fn status(&self) -> String {
+        match *self {
+            Self::Reading { read, total } => {
+                format!("Reading {} of {} files", thousands(read), thousands(total))
+            }
+            Self::Embedding { done, total, .. } => format!(
+                "Meaning search ready for {} of {} documents",
+                thousands(done),
+                thousands(total)
+            ),
+            Self::Ready { files } if files > 0 => format!("{} files ready", thousands(files)),
+            _ => self.footer(),
+        }
+    }
+
+    /// The first-run window's big count and the words after it, such as `5,250` and
+    /// `of 5,250 files read. Done.`
+    pub fn count(&self) -> (String, String) {
+        match *self {
+            Self::Finding { found } => (thousands(found), "files found so far".into()),
+            Self::Reading { read, total } => {
+                (thousands(read), format!("of {} files read", thousands(total)))
+            }
+            Self::Embedding { files, .. } | Self::Ready { files } => (
+                thousands(files),
+                format!("of {} files read. Done.", thousands(files)),
+            ),
+            Self::Checking => (String::new(), "Checking for changes…".into()),
+        }
+    }
+
+    /// How much of the bar is filled, from 0 to 1. None while the total is unknown.
+    pub fn fraction(&self) -> Option<f32> {
+        match *self {
+            Self::Finding { .. } | Self::Checking => None,
+            Self::Reading { read, total } => Some(read as f32 / total.max(1) as f32),
+            Self::Embedding { .. } | Self::Ready { .. } => Some(1.0),
+        }
+    }
+}
+
+#[test]
+fn index_progress_reads_the_stages_as_files_found_then_read() {
+    let progress = |stage| IndexProgress::new(&stage, 5250, false).unwrap();
+    let finding = progress(IndexStage::Scanning { files_seen: 5250 });
+    assert_eq!(finding.footer(), "Found 5,250 files");
+    assert_eq!(finding.fraction(), None);
+    let reading = progress(IndexStage::Extracting {
+        done: 1300,
+        total: 5200,
+    });
+    assert_eq!(reading.footer(), "Reading 1,300 of 5,200");
+    assert_eq!(
+        reading.count(),
+        ("1,300".to_string(), "of 5,200 files read".to_string())
+    );
+    assert_eq!(reading.fraction(), Some(0.25));
+    // Meaning search reading the documents still counts every file as read.
+    let embedding = progress(IndexStage::Embedding { done: 3, total: 40 });
+    assert_eq!(embedding.footer(), "5,250 files");
+    assert_eq!(embedding.status(), "Meaning search ready for 3 of 40 documents");
+    assert_eq!(embedding.fraction(), Some(1.0));
+    let ready = progress(IndexStage::Ready);
+    assert_eq!(
+        ready.count(),
+        ("5,250".to_string(), "of 5,250 files read. Done.".to_string())
+    );
+    assert_eq!(ready.status(), "5,250 files ready");
+    assert_eq!(IndexProgress::new(&IndexStage::Idle, 0, false), None);
+}
+
+#[test]
+fn a_run_over_an_existing_index_only_checks_for_changes() {
+    let checking = IndexProgress::new(&IndexStage::Extracting { done: 1, total: 9 }, 400, true);
+    assert_eq!(checking, Some(IndexProgress::Checking));
+    assert_eq!(checking.unwrap().footer(), "Checking for changes…");
+    let ready = IndexProgress::new(&IndexStage::Ready, 400, true).unwrap();
+    assert_eq!(ready.footer(), "400 files");
+}
+
 /// Convert validated UTF-8 evidence spans to Slint's coloured Markdown text.
 pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
     fn escape(s: &str) -> String {
@@ -905,6 +1039,55 @@ mod bar_markup {
         actions.borrow_mut().clear();
         key(Key::DownArrow.into());
         assert_eq!(*actions.borrow(), vec!["down", "down"]);
+    }
+}
+
+/// The first-run window's shortcut practice: Ctrl twice within 400 ms, with no other key between,
+/// counts as learned.
+#[cfg(test)]
+mod welcome_markup {
+    slint::slint! {
+        export { Welcome, WelcomeStep } from "../ui/welcome.slint";
+    }
+    use slint::platform::{Key, WindowEvent};
+    use slint::{ComponentHandle, SharedString};
+    use std::time::Duration;
+
+    fn practising() -> Welcome {
+        i_slint_backend_testing::init_no_event_loop();
+        let welcome = Welcome::new().unwrap();
+        welcome.set_step(WelcomeStep::Indexing);
+        welcome.show().unwrap();
+        welcome
+    }
+
+    fn tap(welcome: &Welcome, key: SharedString) {
+        welcome.window().dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        welcome.window().dispatch_event(WindowEvent::KeyReleased { text: key });
+    }
+
+    #[test]
+    fn two_quick_ctrl_taps_learn_the_shortcut() {
+        let welcome = practising();
+        tap(&welcome, Key::Control.into());
+        assert!(!welcome.get_learned());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+        tap(&welcome, Key::Control.into());
+        assert!(welcome.get_learned());
+    }
+
+    #[test]
+    fn slow_taps_or_another_key_between_do_not() {
+        let welcome = practising();
+        tap(&welcome, Key::Control.into());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+        tap(&welcome, Key::Control.into());
+        assert!(!welcome.get_learned());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+        tap(&welcome, Key::Control.into());
+        tap(&welcome, "a".into());
+        tap(&welcome, Key::Control.into());
+        assert!(!welcome.get_learned());
     }
 }
 

@@ -31,8 +31,10 @@ slint::slint! {
     export { Launcher, ResultRow, ActionItem, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
     export { Options, LocationChoice } from "../ui/options.slint";
     export { Bar, BarRow } from "../ui/bar.slint";
+    export { Welcome, WelcomeStep, PlaceTile, PlaceKind, ReadProgress } from "../ui/welcome.slint";
 }
 mod barctl;
+mod welcome;
 use barctl::{with_bar, BarCtl};
 fn main() -> anyhow::Result<()> {
     // Setup runs this once so Windows Defender scans the new executable during install, not at first launch.
@@ -82,7 +84,6 @@ fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     native::com_init();
     let ui = Launcher::new()?;
-    let first_run = !Config::path().exists();
     let config = Arc::new(Mutex::new(Config::load(&Config::path())?));
     let look = Look::detect();
     look.apply(&ui.global::<Theme>());
@@ -120,6 +121,10 @@ fn run() -> anyhow::Result<()> {
             let live = summon_live.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 let toggle = matches!(request, native::Summon::Toggle);
+                if toggle && welcome::take_summon() {
+                    debug::log("summon: the first-run window took the double Ctrl as practice");
+                    return;
+                }
                 let _s = debug::span("summon", if toggle { "toggle" } else { "show" });
                 if let Some(ui) = weak.upgrade() {
                     if toggle
@@ -186,14 +191,6 @@ fn run() -> anyhow::Result<()> {
         );
         (tray, timer)
     };
-    // First run: every fixed drive starts switched on, and Options opens on File search. Nothing
-    // is indexed until Options is saved.
-    if first_run {
-        if let Ok(mut c) = config.lock() {
-            c.locations
-                .extend(drives().into_iter().filter(|(_, fixed)| *fixed).map(|(l, _)| l));
-        }
-    }
     ui.set_has_locations(config.lock().is_ok_and(|c| !c.locations.is_empty()));
     let options = OptionsCtl::new(&ui, config.clone(), &look)?;
     // A download stopped by quitting resumes where its partial file ends.
@@ -215,7 +212,7 @@ fn run() -> anyhow::Result<()> {
         }
     });
     if let Ok(c) = config.lock() {
-        if !first_run && !c.locations.is_empty() {
+        if !c.locations.is_empty() {
             start_index(c.clone(), ui.as_weak());
         }
     }
@@ -526,10 +523,11 @@ fn run() -> anyhow::Result<()> {
         }
     });
     let fw = ui.as_weak();
+    let fc = config.clone();
     ui.on_add_folder(move || {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             if let Ok(location) = kbach_core::location::SearchLocation::folder(&folder) {
-                if let Ok(mut c) = config.lock() {
+                if let Ok(mut c) = fc.lock() {
                     if !c.locations.iter().any(|l| l.id == location.id) {
                         c.locations.push(location);
                     }
@@ -545,6 +543,7 @@ fn run() -> anyhow::Result<()> {
         }
     });
     ui.invoke_refresh_recent();
+    let mut demo_progress = None;
     if demo && std::env::var_os("KBACH_OPTIONS").is_none() {
         // PROTOTYPE: KBACH_DEMO_FOLDER / KBACH_DEMO_QUERY stress the layouts with longer passages.
         let folder = demo_folder.clone();
@@ -554,13 +553,22 @@ fn run() -> anyhow::Result<()> {
         let mut emb = model_installed()
             .then(|| embed::Embedder::load_with_cpu(&model_path(), true))
             .transpose()?;
-        let (events, _rx) = mpsc::channel();
+        let (events, stages) = mpsc::channel();
         kbach_core::locations::index(
             std::slice::from_ref(&location),
             emb.as_mut(),
             &events,
             &std::sync::atomic::AtomicBool::new(false),
         )?;
+        // The run's last report, for the first-run window's capture.
+        let (mut files, mut last) = (0, kbach_core::scan::IndexStage::Idle);
+        for (_, stage) in stages.try_iter() {
+            if let kbach_core::scan::IndexStage::Scanning { files_seen } = stage {
+                files = files_seen;
+            }
+            last = stage;
+        }
+        demo_progress = kbach_search::IndexProgress::new(&last, files, false);
         let demo_query = std::env::var("KBACH_DEMO_QUERY").unwrap_or_else(|_| "ការ".into());
         let query = demo_query.as_str();
         let hits = kbach_core::locations::search_with_cpu(
@@ -638,9 +646,29 @@ fn run() -> anyhow::Result<()> {
     if let Some(page) = options_page {
         options.open(Some(page));
     }
+    // The first-run window opens while no place is chosen, unless Windows started the app at sign-in.
+    // KBACH_WELCOME=welcome|folders|indexing captures it on that step instead of the launcher.
+    let background = std::env::args().any(|a| a == "--background");
+    let welcome_step = if demo {
+        std::env::var("KBACH_WELCOME").ok().map(|step| match step.as_str() {
+            "folders" => WelcomeStep::Folders,
+            "indexing" => WelcomeStep::Indexing,
+            _ => WelcomeStep::Welcome,
+        })
+    } else {
+        let unset = config.lock().is_ok_and(|c| c.locations.is_empty());
+        (unset && !background).then_some(WelcomeStep::Welcome)
+    };
+    if let Some(step) = welcome_step {
+        welcome::open(&ui, config.clone(), &look, step)?;
+        if let Some(progress) = &demo_progress {
+            welcome::progress(progress);
+        }
+    }
     let screenshot_timer = slint::Timer::default();
     if std::env::args().any(|a| a == "--demo-screenshot") {
         let weak = ui.as_weak();
+        let welcome_window = welcome::window();
         let options_window = options.window.clone();
         let bar_weak = bar.as_weak();
         let bar_shot = bar_demo.is_some();
@@ -649,10 +677,14 @@ fn run() -> anyhow::Result<()> {
             Duration::from_secs(2),
             move || {
                 if let Some(ui) = weak.upgrade() {
+                    let welcome = welcome_window.as_ref().and_then(|w| w.upgrade());
                     let snapshot = match (options_page, options_window.upgrade(), bar_weak.upgrade()) {
                         (Some(_), Some(options), _) => options.window().take_snapshot(),
                         (None, _, Some(bar)) if bar_shot => bar.window().take_snapshot(),
-                        _ => ui.window().take_snapshot(),
+                        _ => match welcome {
+                            Some(welcome) => welcome.window().take_snapshot(),
+                            None => ui.window().take_snapshot(),
+                        },
                     };
                     let path = std::env::var("KBACH_SCREENSHOT")
                         .unwrap_or_else(|_| "../docs/verification/phase-c-launcher.png".into());
@@ -689,9 +721,7 @@ fn run() -> anyhow::Result<()> {
             }
         })?;
     }
-    let show = !std::env::args().any(|a| a == "--background")
-        && options_page.is_none()
-        && bar_demo.is_none();
+    let show = !background && options_page.is_none() && bar_demo.is_none() && welcome_step.is_none();
     if show {
         ui.show()?;
     }
@@ -710,8 +740,6 @@ fn run() -> anyhow::Result<()> {
     if let Some(code) = update_failure {
         UPDATE.with(|state| *state.borrow_mut() = UpdateState::InstallFailed { code });
         options.open(Some(ABOUT_PAGE));
-    } else if first_run && !demo {
-        options.open(Some(2));
     }
     if !demo && update_failure.is_none() {
         let weak = ui.as_weak();
@@ -1043,7 +1071,8 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 std::time::Instant,
             )> = None;
             let mut logged_stage = None;
-            let pending = Arc::new(kbach_search::Latest::<(String, bool)>::default());
+            let pending =
+                Arc::new(kbach_search::Latest::<(kbach_search::IndexProgress, bool)>::default());
             for (id, stage) in rx {
                 let names_committed =
                     matches!(stage, kbach_core::scan::IndexStage::Scanning { .. });
@@ -1073,46 +1102,25 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 if rerun {
                     last_rerun = Some((kind, std::time::Instant::now()));
                 }
-                use kbach_search::thousands;
-                let text = match stage {
-                    kbach_core::scan::IndexStage::Scanning { .. }
-                    | kbach_core::scan::IndexStage::Extracting { .. }
-                        if checking =>
-                    {
-                        "Checking for changes…".into()
-                    }
-                    kbach_core::scan::IndexStage::Scanning { .. } => {
-                        format!("Found {} files", thousands(files))
-                    }
-                    kbach_core::scan::IndexStage::Extracting { done, total } => {
-                        format!("Indexing {} of {} files", thousands(done), thousands(total))
-                    }
-                    kbach_core::scan::IndexStage::Embedding { done, total } => format!(
-                        "Meaning search ready for {} of {} documents",
-                        thousands(done),
-                        thousands(total)
-                    ),
-                    kbach_core::scan::IndexStage::Ready if files > 0 => {
-                        format!("{} files ready", thousands(files))
-                    }
-                    kbach_core::scan::IndexStage::Ready => "Ready".into(),
-                    _ => "Idle".into(),
+                let Some(reported) = kbach_search::IndexProgress::new(&stage, files, checking)
+                else {
+                    continue;
                 };
-                if !pending.put((text, rerun), |(_, rerun_a), (text, rerun_b)| {
-                    (text, rerun_a || rerun_b)
+                if !pending.put((reported, rerun), |(_, rerun_a), (reported, rerun_b)| {
+                    (reported, rerun_a || rerun_b)
                 }) {
                     continue;
                 }
                 let cancel = progress_cancel.clone();
                 let pending = pending.clone();
                 let _ = progress.upgrade_in_event_loop(move |ui| {
-                    let Some((text, rerun)) = pending.take() else {
+                    let Some((reported, rerun)) = pending.take() else {
                         return;
                     };
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    mirror_status(&ui, text.into());
+                    mirror_progress(&ui, &reported);
                     let query = ui.get_query();
                     if rerun && !query.trim().is_empty() {
                         ui.invoke_search(query);
@@ -2104,26 +2112,21 @@ fn dark_theme(choice: kbach_core::config::ThemeChoice) -> bool {
     }
 }
 
-/// This machine's drives as search locations, each with whether it is fixed (not removable).
-fn drives() -> Vec<(kbach_core::location::SearchLocation, bool)> {
+/// This machine's drives as search locations.
+fn drives() -> Vec<kbach_core::location::SearchLocation> {
     use kbach_core::location::{Root, SearchLocation, SystemVolumes, VolumePlatform};
     SystemVolumes
         .volumes()
         .unwrap_or_default()
         .into_iter()
-        .map(|v| {
-            (
-                SearchLocation {
-                    id: format!("volume-{:08x}", v.serial),
-                    root: Root::Volume {
-                        serial: v.serial,
-                        label: v.label,
-                        mount: Some(v.mount),
-                    },
-                    excluded: kbach_core::config::default_excluded(),
-                },
-                v.fixed,
-            )
+        .map(|v| SearchLocation {
+            id: format!("volume-{:08x}", v.serial),
+            root: Root::Volume {
+                serial: v.serial,
+                label: v.label,
+                mount: Some(v.mount),
+            },
+            excluded: kbach_core::config::default_excluded(),
         })
         .collect()
 }
@@ -2282,9 +2285,17 @@ fn with_options(f: impl FnOnce(&Options)) {
     }
 }
 
+/// Shows a note, such as a failed index run, in the launcher's footer and in Options.
 fn mirror_status(ui: &Launcher, text: slint::SharedString) {
     ui.set_status(text.clone());
     with_options(|o| o.set_status(text));
+}
+
+/// Shows the index run's progress in the launcher's footer, in Options, and in the first-run window.
+fn mirror_progress(ui: &Launcher, progress: &kbach_search::IndexProgress) {
+    ui.set_status(progress.footer().into());
+    with_options(|o| o.set_status(progress.status().into()));
+    welcome::progress(progress);
 }
 
 /// The Options window and the draft `Settings` it edits. Apply and OK save the draft; Cancel and
@@ -2430,7 +2441,7 @@ impl OptionsCtl {
         let saved = self.config.lock().map(|c| c.clone()).unwrap_or_default();
         let draft = kbach_search::settings::Settings::new(
             &saved,
-            drives().into_iter().map(|(l, _)| l).collect(),
+            drives(),
         );
         use kbach_core::config::ThemeChoice;
         window.set_autostart(saved.start_with_windows);
@@ -2450,8 +2461,8 @@ impl OptionsCtl {
         window.set_dialog_bar(saved.dialog_bar);
         window.set_device(launcher.get_device());
         let status = launcher.get_status();
-        // The launcher's summon hint stands in until an index run reports.
-        window.set_status(if status.starts_with("Press Ctrl") {
+        // Nothing shows until an index run reports.
+        window.set_status(if status.is_empty() {
             "Not indexed yet".into()
         } else {
             status
