@@ -9,7 +9,9 @@ export component Pattern inherits Rectangle {
     property <int> columns: ceil(self.width / self.tile);
     property <int> rows: ceil(self.height / self.tile);
     clip: true;
+    // Decoration: hidden from screen readers, or each tile reads as an unnamed image.
     for i in root.columns * root.rows: Image {
+        accessible-role: none;
         x: mod(i, root.columns) * root.tile;
         y: floor(i / root.columns) * root.tile;
         width: root.tile;
