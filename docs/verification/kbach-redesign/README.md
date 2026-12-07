@@ -18,7 +18,7 @@ These are screenshots of the real app, taken with `--demo-screenshot` and the `K
 ## Differences kept on purpose
 
 - **No file counts on the folder tiles.** Each tile shows its path, or a drive's label and size. A count would need a scan before indexing starts.
-- **No suggestion chips on the empty launcher.** The prototype's chips are demo data and the app keeps no query history. A hint line and the recent files take their place.
+- **No suggestion chips on the empty launcher.** The prototype's chips are demo data and the app keeps no query history. The recent files take their place.
 - **Real Windows file icons** instead of the coloured extension tiles.
 - **Unselected matches are dark gold text.** The prototype puts a highlight behind them, and Slint styled text cannot draw a background. Selected rows keep the honey underline.
 - **The 1100 px preview pane stays.** It is restyled to the new tokens.

@@ -144,10 +144,6 @@ export component Launcher inherits Window {
         HorizontalLayout { vertical-stretch: 1;
             Rectangle { width: root.wide ? 460px : root.width - 16px; clip: true;
                 VerticalLayout { spacing: 0px;
-                    // Nothing typed: a line on what to type, over the recent files.
-                    if root.query == "" && root.has-locations: HorizontalLayout { padding-left: 18px; padding-right: 18px; height: 40px;
-                        Text { text: "Type part of a file name, or words inside a document."; font-size: 13px; color: Theme.sub; vertical-alignment: bottom; overflow: elide; }
-                    }
                     if root.rows.length == 0: VerticalLayout { padding-left: 18px; padding-right: 18px; padding-top: 14px; spacing: 4px; alignment: start;
                         if !root.has-locations: VerticalLayout { spacing: 6px;
                             Text { text: "Pick the places to search"; font-size: 15px; font-weight: 600; color: Theme.ink; }
