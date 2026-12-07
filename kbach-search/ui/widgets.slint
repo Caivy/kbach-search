@@ -60,7 +60,9 @@ export component FileIcon inherits Rectangle {
 }
 
 // Styled text is clipped to this box, so a long passage can never spill over its neighbours. The box
-// is 1.8 lines tall per line so Khmer subscripts and descenders are never cut.
+// is 1.8 lines tall per line so Khmer subscripts and descenders are never cut. StyledText always
+// wraps at words and has no `overflow: elide`, so a single line too long for the box is drawn
+// unwrapped, cut short of the edge, and ends in an ellipsis.
 export component Clipped inherits Rectangle {
     in property <styled-text> text;
     in property <string> font;
@@ -69,21 +71,42 @@ export component Clipped inherits Rectangle {
     in property <int> lines: 1;
     // The bar centres its one-line names on the row; the launcher keeps them at the top.
     in property <TextVerticalAlignment> align: top;
+    property <bool> elided: root.lines == 1 && styled.preferred-width > root.width;
     clip: true;
     min-width: 0px;
     horizontal-stretch: 1;
     height: root.lines * root.size * 1.8;
-    StyledText {
+    Rectangle {
         x: 0px;
         y: 0px;
-        width: parent.width;
+        width: root.elided ? root.width - ellipsis.width : root.width;
         height: parent.height;
-        text: root.text;
-        default-font-family: root.font;
-        default-font-size: root.size;
-        default-color: root.ink;
-        max-lines: root.lines;
+        clip: true;
+        styled := StyledText {
+            x: 0px;
+            y: 0px;
+            width: root.elided ? self.preferred-width : parent.width;
+            height: parent.height;
+            text: root.text;
+            default-font-family: root.font;
+            default-font-size: root.size;
+            default-color: root.ink;
+            max-lines: root.lines;
+            vertical-alignment: root.align;
+        }
+    }
+    ellipsis := Text {
+        x: root.width - self.width;
+        y: 0px;
+        width: self.preferred-width;
+        height: parent.height;
+        visible: root.elided;
+        text: "…";
+        font-family: root.font;
+        font-size: root.size;
+        color: root.ink;
         vertical-alignment: root.align;
+        accessible-role: none;
     }
 }
 
