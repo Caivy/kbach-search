@@ -222,6 +222,9 @@ fn run() -> anyhow::Result<()> {
         }
     }
     let model = Arc::new(Mutex::new(LauncherModel::default()));
+    if let (Ok(mut m), Ok(c)) = (model.lock(), config.lock()) {
+        m.set_places_chosen(!c.locations.is_empty());
+    }
     let preview = start_preview_worker(ui.as_weak(), model.clone());
     let bar = Bar::new()?;
     look.apply(&bar.global::<Theme>());
@@ -434,7 +437,7 @@ fn run() -> anyhow::Result<()> {
                 match action.as_str() {
                     "up" | "down" => {
                         m.move_selection(if action == "up" { -1 } else { 1 });
-                        ui.set_selected(m.selected_index() as i32);
+                        show_selection(&ui, &m);
                         keep_selected_in_view(&ui, &m);
                         preview_selected(&ui, &mut m, &action_preview, None);
                     }
@@ -564,6 +567,9 @@ fn run() -> anyhow::Result<()> {
                         debug::log(&format!("save: {e:#}"));
                     }
                     start_index(c.clone(), fw.clone());
+                }
+                if let Some(ui) = fw.upgrade() {
+                    ui.invoke_refresh_recent();
                 }
             }
         }
@@ -1532,10 +1538,12 @@ fn human_date(t: std::time::SystemTime) -> String {
 /// Pushes the model's rows and selection to the window, and previews the selected file.
 fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<PreviewRequest>) {
     let _s = debug::span("ui.show_rows", format!("{} rows", m.rows.len()));
+    m.set_places_chosen(ui.get_has_locations());
     let dark = ui.global::<Theme>().get_dark();
-    let wide = !m.query.trim().is_empty() && !m.rows.is_empty();
+    // The preview pane opens only once a place is chosen.
+    let wide = m.places_chosen() && !m.query.trim().is_empty() && !m.rows.is_empty();
     set_wide(ui, wide);
-    ui.set_selected(m.selected_index() as i32);
+    show_selection(ui, m);
     let headers = m.headers();
     let visits: std::collections::HashMap<std::path::PathBuf, history::Visit> =
         if m.rows.iter().any(|r| r.recent.is_some()) {
@@ -1642,6 +1650,11 @@ fn set_wide(ui: &Launcher, wide: bool) {
     ui.set_wide(wide);
     #[cfg(windows)]
     native::recentre(((if wide { 1100.0 } else { 640.0 }) * ui.window().scale_factor()) as i32);
+}
+
+/// Highlights the selected row, or none.
+fn show_selection(ui: &Launcher, m: &LauncherModel) {
+    ui.set_selected(m.selected_row().map_or(-1, |_| m.selected_index() as i32));
 }
 
 /// Scrolls the result list just enough to show the selected row (and its group header).

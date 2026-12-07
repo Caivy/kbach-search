@@ -150,6 +150,9 @@ pub struct LauncherModel {
     pub selected: Option<String>,
     pub stage: IndexStage,
     pub device: Device,
+    /// False while no place to search is chosen. The list then selects nothing on its own and asks
+    /// for no preview, so Kbach reads no file before the person has picked where it may read.
+    places_chosen: bool,
     preview: PreviewSelection,
     hits: Vec<Row>,
     recent: Vec<Row>,
@@ -162,6 +165,7 @@ impl Default for LauncherModel {
             selected: None,
             stage: IndexStage::Idle,
             device: Device::Cpu,
+            places_chosen: true,
             preview: PreviewSelection::default(),
             hits: vec![],
             recent: vec![],
@@ -182,7 +186,29 @@ impl LauncherModel {
         self.preview.clear();
     }
 
+    pub fn places_chosen(&self) -> bool {
+        self.places_chosen
+    }
+
+    /// Choosing the first place selects the first row; losing the last one drops the selection.
+    pub fn set_places_chosen(&mut self, chosen: bool) {
+        if chosen == self.places_chosen {
+            return;
+        }
+        self.places_chosen = chosen;
+        self.selected = chosen
+            .then(|| self.rows.first().map(|r| r.id.clone()))
+            .flatten();
+        if self.selected.is_none() {
+            self.preview.clear();
+        }
+    }
+
     pub fn preview_request(&mut self, sheet_tab: Option<String>) -> Option<PreviewRequest> {
+        if !self.places_chosen {
+            self.preview.clear();
+            return None;
+        }
         let Some(row) = self
             .rows
             .iter()
@@ -261,7 +287,10 @@ impl LauncherModel {
             .iter()
             .any(|r| Some(&r.id) == self.selected.as_ref())
         {
-            self.selected = self.rows.first().map(|r| r.id.clone());
+            self.selected = self
+                .places_chosen
+                .then(|| self.rows.first().map(|r| r.id.clone()))
+                .flatten();
         }
         if self.selected.is_none() {
             self.preview.clear();
@@ -317,16 +346,16 @@ impl LauncherModel {
         if self.rows.is_empty() {
             return;
         }
-        let i = self
+        // With nothing selected, either arrow selects the first row.
+        let i = match self
             .rows
             .iter()
             .position(|r| Some(&r.id) == self.selected.as_ref())
-            .unwrap_or(0);
-        self.selected = Some(
-            self.rows[(i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize]
-                .id
-                .clone(),
-        );
+        {
+            Some(i) => (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.selected = Some(self.rows[i].id.clone());
     }
     /// Ctrl+1..9 open the first nine rows.
     pub fn shortcut(&self, number: usize) -> Option<&Row> {
@@ -486,6 +515,29 @@ mod tests {
         let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["new", "older"]);
         assert_eq!(m.headers(), vec!["Recent", ""]);
+    }
+    #[test]
+    fn with_no_place_chosen_nothing_is_selected_or_previewed() {
+        let mut m = LauncherModel::default();
+        m.set_places_chosen(false);
+        m.apply(Message::Recent {
+            query: String::new(),
+            rows: vec![recent("downloads.png", 0.9), recent("notes.txt", 0.5)],
+        });
+        assert_eq!(m.rows.len(), 2, "the recent list still shows");
+        assert!(m.selected_row().is_none());
+        assert!(m.preview_request(None).is_none());
+        // An arrow selects the first row, and still no file is read.
+        m.move_selection(1);
+        assert_eq!(m.selected.as_deref(), Some("downloads.png"));
+        assert!(m.preview_request(None).is_none());
+        // Choosing a place lets the list select and preview again.
+        m.set_places_chosen(true);
+        assert_eq!(m.selected.as_deref(), Some("downloads.png"));
+        assert_eq!(
+            m.preview_request(None).map(|r| r.path),
+            Some("downloads.png".into())
+        );
     }
     #[test]
     fn selection_survives_merge_and_stale_results_are_dropped() {

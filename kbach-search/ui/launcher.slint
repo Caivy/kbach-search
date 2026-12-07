@@ -210,7 +210,7 @@ export component Launcher inherits Window {
             }
             if root.wide: Rectangle { width: 1px; background: Theme.divider; }
             // Preview of the selected file.
-            if root.wide && root.selected < root.rows.length: VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+            if root.wide && root.selected >= 0 && root.selected < root.rows.length: VerticalLayout { horizontal-stretch: 1; min-width: 0px;
                 Rectangle { background: Theme.window; VerticalLayout { padding-bottom: 10px;
                     HorizontalLayout { padding-left: 20px; padding-right: 18px; padding-top: 14px; padding-bottom: 6px; spacing: 14px;
                         VerticalLayout { alignment: center; FileIcon { size: 36px; icon: root.rows[root.selected].icon; ext: root.rows[root.selected].extension; folder: root.rows[root.selected].folder; } }
