@@ -652,6 +652,16 @@ fn run() -> anyhow::Result<()> {
         if std::env::var_os("KBACH_ACTIONS").is_some() {
             ui.invoke_open_actions();
         }
+        // KBACH_CARET=end puts the caret after the query, as End does; `all` selects it, as Ctrl+A does.
+        if let Ok(caret) = std::env::var("KBACH_CARET") {
+            let weak = ui.as_weak();
+            slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let end = ui.get_query().len() as i32;
+                    ui.invoke_select_query(if caret == "all" { 0 } else { end }, end);
+                }
+            })?;
+        }
     }
     // KBACH_BAR=quick|history|type|<query> captures the Explorer bar instead of the launcher;
     // `type` is the type-to-search panel, `KBACH_DEMO_QUERY` (default "d") typed in File Explorer.

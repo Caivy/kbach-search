@@ -1,6 +1,6 @@
 import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { FileIcon, Clipped, ActionButton, Glyph, ChromeButton, Kbd, Pattern } from "widgets.slint";
+import { FileIcon, Clipped, ActionButton, Glyph, ChromeButton, Kbd, Pattern, QueryInput } from "widgets.slint";
 
 // One launcher row. `header` names the group this row starts ("Recent", "Files"), or is empty. The
 // name comes twice, its matched letters marked for the window and for the selected row; `snippet`
@@ -88,6 +88,9 @@ export component Launcher inherits Window {
     callback open-actions();
     callback run-action(string);
     pure callback caret-at-end(int) -> bool;
+    // Selects the query's bytes from `anchor` to `focus`, the caret at `focus`: the screenshot harness's End and Ctrl+A.
+    callback select-query(int, int);
+    select-query(anchor, focus) => { input.focus(); input.set-selection-offsets(anchor, focus); }
     function found-by(source: string) -> string { return source == "Meaning" ? "Similar meaning" : source == "Text" ? "Words inside" : "File name"; }
 
     Rectangle { x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px; border-radius: 16px; clip: true; background: Theme.window; border-width: 1px; border-color: Theme.window-border; drop-shadow-blur: 14px; drop-shadow-offset-y: 4px; drop-shadow-color: #0b282638;
@@ -124,7 +127,7 @@ export component Launcher inherits Window {
                 HorizontalLayout { padding-left: 16px; padding-right: 14px; spacing: 8px;
                     Rectangle { horizontal-stretch: 1;
                         if root.query == "": Text { width: parent.width; height: parent.height; text: "Search your documents"; font-family: Theme.latin-font; font-size: 20px; color: Theme.faint; vertical-alignment: center; overflow: elide; }
-                        input := TextInput { width: parent.width; height: parent.height; text <=> root.query; single-line: true; font-family: root.query-khmer ? Theme.khmer-font : Theme.latin-font; font-size: 20px; color: Theme.ink; selection-background-color: Theme.cream; selection-foreground-color: Theme.ink; vertical-alignment: center; edited => { root.search(self.text); } }
+                        input := QueryInput { width: parent.width; height: parent.height; text <=> root.query; font-family: root.query-khmer ? Theme.khmer-font : Theme.latin-font; font-size: 20px; edited(text) => { root.search(text); } }
                     }
                     // Press Ctrl twice to bring this window up.
                     VerticalLayout { alignment: center; Kbd { text: "Ctrl"; } }

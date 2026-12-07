@@ -4,7 +4,7 @@
 // 440 px wide, the list always above the box, no buttons, the kbach mark at the box's right.
 // The list scrolls past `list-height`. The interface of `Bar` is fixed; Rust depends on it.
 import { Theme } from "theme.slint";
-import { FileIcon, Clipped, Glyph, Pattern } from "widgets.slint";
+import { FileIcon, Clipped, Glyph, Pattern, QueryInput } from "widgets.slint";
 import { Palette } from "std-widgets.slint";
 
 // A 28x28 honey icon button on the band.
@@ -300,19 +300,14 @@ export component Bar inherits Window {
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
-                                    input := TextInput {
+                                    input := QueryInput {
                                         width: parent.width;
                                         height: parent.height;
                                         text <=> root.query;
-                                        single-line: true;
                                         font-family: root.query-khmer ? Theme.khmer-font : Theme.latin-font;
                                         font-size: root.query-khmer ? 16px : 15px;
-                                        color: Theme.ink;
-                                        selection-background-color: Theme.cream;
-                                        selection-foreground-color: Theme.ink;
-                                        vertical-alignment: center;
-                                        edited => {
-                                            root.search(self.text);
+                                        edited(text) => {
+                                            root.search(text);
                                         }
                                     }
                                 }
