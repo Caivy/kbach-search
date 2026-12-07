@@ -196,7 +196,7 @@ export component Toggle inherits Rectangle {
     border-radius: 10px;
     background: checked ? Theme.accent : Theme.window;
     border-width: checked ? 0px : 1px;
-    border-color: Theme.sub;
+    border-color: Theme.faint;
     Rectangle {
         x: root.checked ? parent.width - self.width - 4px : 4px;
         y: (parent.height - self.height) / 2;
@@ -220,8 +220,8 @@ export component PushButton inherits Rectangle {
     callback clicked();
     height: 30px;
     min-width: 86px;
-    border-radius: 4px;
-    background: primary ? (touch.has-hover ? Theme.accent.darker(10%) : Theme.accent) : (touch.has-hover ? Theme.hover : Theme.window);
+    border-radius: 8px;
+    background: primary ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : (touch.has-hover ? Theme.hover : Theme.window);
     border-width: primary ? 0px : 1px;
     border-color: Theme.card-border;
     HorizontalLayout {
