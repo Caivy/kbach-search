@@ -1169,6 +1169,32 @@ mod welcome_markup {
     }
 
     #[test]
+    fn a_tile_toggled_in_place_keeps_the_focus_for_the_next_tab() {
+        use slint::Model;
+        let welcome = on_folders();
+        let tiles = std::rc::Rc::new(slint::VecModel::from(vec![
+            PlaceTile { label: "Documents".into(), detail: "".into(), kind: PlaceKind::Folder, checked: true },
+            PlaceTile { label: "Desktop".into(), detail: "".into(), kind: PlaceKind::Folder, checked: true },
+        ]));
+        welcome.set_places(tiles.clone().into());
+        let toggled = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let (seen, model) = (toggled.clone(), tiles.clone());
+        // As welcome.rs does: flip the row in the same model.
+        welcome.on_toggle_place(move |i| {
+            let mut tile = model.row_data(i as usize).unwrap();
+            tile.checked = !tile.checked;
+            model.set_row_data(i as usize, tile);
+            seen.borrow_mut().push(i);
+        });
+        tap(&welcome, Key::Tab.into());
+        tap(&welcome, " ".into());
+        tap(&welcome, Key::Tab.into());
+        tap(&welcome, " ".into());
+        assert_eq!(*toggled.borrow(), vec![0, 1]);
+        assert!(!tiles.row_data(0).unwrap().checked && !tiles.row_data(1).unwrap().checked);
+    }
+
+    #[test]
     fn escape_puts_the_flow_away() {
         let welcome = on_folders();
         let dismissed = std::rc::Rc::new(std::cell::Cell::new(false));

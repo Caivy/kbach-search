@@ -343,17 +343,7 @@ pub fn position() {
                 if !own(foreground) {
                     PREVIOUS.store(foreground.0 as isize, std::sync::atomic::Ordering::Relaxed);
                 }
-                let foreground_thread = GetWindowThreadProcessId(foreground, None);
-                let current_thread = GetCurrentThreadId();
-                let attached = foreground_thread != 0
-                    && foreground_thread != current_thread
-                    && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
-                let _ = ShowWindow(window, SW_SHOW);
-                let _ = BringWindowToTop(window);
-                let activated = SetForegroundWindow(window).as_bool();
-                if attached {
-                    let _ = AttachThreadInput(current_thread, foreground_thread, false);
-                }
+                let activated = activate(window);
                 kbach_search::debug::log(&format!(
                     "summon: activation={activated}, foreground={}",
                     GetForegroundWindow() == window
@@ -474,9 +464,28 @@ pub fn centre(title: &str) -> bool {
                 SWP_NOSIZE | SWP_NOZORDER,
             );
         }
-        let _ = SetForegroundWindow(window);
+        activate(window);
     }
     true
+}
+
+/// Shows `window` and makes it the foreground window. Windows refuses a plain SetForegroundWindow
+/// from a background process, so this borrows the foreground thread's input state for the call.
+fn activate(window: HWND) -> bool {
+    unsafe {
+        let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let current_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0
+            && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+        let _ = ShowWindow(window, SW_SHOW);
+        let _ = BringWindowToTop(window);
+        let activated = SetForegroundWindow(window).as_bool();
+        if attached {
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
+        activated
+    }
 }
 
 /// Draws the title bar of this process's window `title` light or dark to match the app's theme

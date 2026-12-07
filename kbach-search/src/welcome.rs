@@ -191,7 +191,18 @@ fn show_places(window: &Welcome, places: &[Place]) {
         })
         .collect();
     window.set_any_picked(places.iter().any(|p| p.checked));
-    window.set_places(ModelRc::new(VecModel::from(tiles)));
+    // Update the tiles in place when only their checks changed: a new model rebuilds every tile and
+    // drops the keyboard focus from the one just toggled.
+    let model = window.get_places();
+    if model.row_count() == tiles.len() {
+        for (i, tile) in tiles.into_iter().enumerate() {
+            if model.row_data(i).as_ref() != Some(&tile) {
+                model.set_row_data(i, tile);
+            }
+        }
+    } else {
+        window.set_places(ModelRc::new(VecModel::from(tiles)));
+    }
 }
 
 fn known_folders() -> Vec<(&'static str, std::path::PathBuf)> {
