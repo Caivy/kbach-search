@@ -31,8 +31,10 @@ slint::slint! {
     export { Launcher, ResultRow, ActionItem, GridCell, GridRow, TextBlock, PdfPage } from "../ui/launcher.slint";
     export { Options, LocationChoice } from "../ui/options.slint";
     export { Bar, BarRow } from "../ui/bar.slint";
+    export { Welcome, WelcomeStep, PlaceTile, PlaceKind, ReadProgress } from "../ui/welcome.slint";
 }
 mod barctl;
+mod welcome;
 use barctl::{with_bar, BarCtl};
 fn main() -> anyhow::Result<()> {
     // Setup runs this once so Windows Defender scans the new executable during install, not at first launch.
@@ -82,7 +84,6 @@ fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     native::com_init();
     let ui = Launcher::new()?;
-    let first_run = !Config::path().exists();
     let config = Arc::new(Mutex::new(Config::load(&Config::path())?));
     let look = Look::detect();
     look.apply(&ui.global::<Theme>());
@@ -107,8 +108,12 @@ fn run() -> anyhow::Result<()> {
     explorer::on_events(|event| {
         let _ = slint::invoke_from_event_loop(move || with_bar(|bar| bar.on_event(event, true)));
     });
+    // The demo screenshot runs beside an installed copy: it neither takes the single instance nor
+    // hooks the keyboard.
     #[cfg(windows)]
-    let _instance = {
+    let _instance = if demo {
+        None
+    } else {
         let summon = ui.as_weak();
         let summon_live = live.clone();
         let instance = native::start(move |request| {
@@ -116,6 +121,10 @@ fn run() -> anyhow::Result<()> {
             let live = summon_live.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 let toggle = matches!(request, native::Summon::Toggle);
+                if toggle && welcome::take_summon() {
+                    debug::log("summon: the first-run window took the double Ctrl as practice");
+                    return;
+                }
                 let _s = debug::span("summon", if toggle { "toggle" } else { "show" });
                 if let Some(ui) = weak.upgrade() {
                     if toggle
@@ -125,6 +134,8 @@ fn run() -> anyhow::Result<()> {
                         debug::log("summon: hiding foreground launcher");
                         native::return_to_previous();
                         let _ = ui.hide();
+                    } else if welcome::resume() {
+                        debug::log("summon: no place chosen yet, showing the first-run window");
                     } else {
                         debug::log("summon: showing launcher");
                         let _ = ui.show();
@@ -154,7 +165,7 @@ fn run() -> anyhow::Result<()> {
                 }
             },
         );
-        instance
+        Some(instance)
     };
     #[cfg(windows)]
     let (_tray, _tray_timer) = {
@@ -168,7 +179,9 @@ fn run() -> anyhow::Result<()> {
                 while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                     if let Some(ui) = weak.upgrade() {
                         if event.id == ids[0] {
-                            show_launcher(&ui);
+                            if !welcome::resume() {
+                                show_launcher(&ui);
+                            }
                         } else if event.id == ids[1] {
                             ui.invoke_options();
                         } else if event.id == ids[2] {
@@ -182,19 +195,12 @@ fn run() -> anyhow::Result<()> {
         );
         (tray, timer)
     };
-    // First run: every fixed drive starts switched on, and Options opens on File search. Nothing
-    // is indexed until Options is saved.
-    if first_run {
-        if let Ok(mut c) = config.lock() {
-            c.locations
-                .extend(drives().into_iter().filter(|(_, fixed)| *fixed).map(|(l, _)| l));
-        }
-    }
     ui.set_has_locations(config.lock().is_ok_and(|c| !c.locations.is_empty()));
     let options = OptionsCtl::new(&ui, config.clone(), &look)?;
     // A download stopped by quitting resumes where its partial file ends.
     if let Ok(c) = config.lock() {
         MEANING_ON.store(c.meaning_search, std::sync::atomic::Ordering::Relaxed);
+        ui.set_meaning_on(c.meaning_search);
         if c.meaning_search && !model_installed() {
             start_model_download(config.clone(), ui.as_weak());
         }
@@ -211,11 +217,14 @@ fn run() -> anyhow::Result<()> {
         }
     });
     if let Ok(c) = config.lock() {
-        if !first_run && !c.locations.is_empty() {
+        if !c.locations.is_empty() {
             start_index(c.clone(), ui.as_weak());
         }
     }
     let model = Arc::new(Mutex::new(LauncherModel::default()));
+    if let (Ok(mut m), Ok(c)) = (model.lock(), config.lock()) {
+        m.set_places_chosen(!c.locations.is_empty());
+    }
     let preview = start_preview_worker(ui.as_weak(), model.clone());
     let bar = Bar::new()?;
     look.apply(&bar.global::<Theme>());
@@ -428,7 +437,7 @@ fn run() -> anyhow::Result<()> {
                 match action.as_str() {
                     "up" | "down" => {
                         m.move_selection(if action == "up" { -1 } else { 1 });
-                        ui.set_selected(m.selected_index() as i32);
+                        show_selection(&ui, &m);
                         keep_selected_in_view(&ui, &m);
                         preview_selected(&ui, &mut m, &action_preview, None);
                     }
@@ -521,11 +530,44 @@ fn run() -> anyhow::Result<()> {
             ui.invoke_action(action.into());
         }
     });
+    let mw = ui.as_weak();
+    let mc = config.clone();
+    ui.on_turn_on_meaning(move || {
+        let Some(ui) = mw.upgrade() else {
+            return;
+        };
+        let Ok(mut c) = mc.lock() else {
+            return;
+        };
+        let was = c.meaning_search;
+        c.meaning_search = true;
+        if let Err(e) = c.save(&Config::path()) {
+            debug::log(&format!("save: {e:#}"));
+        }
+        let saved = c.clone();
+        drop(c);
+        if switch_meaning(was, &mc, &ui) {
+            start_index(saved, ui.as_weak());
+        }
+        ui.invoke_search(ui.get_query());
+    });
     let fw = ui.as_weak();
+    let fc = config.clone();
     ui.on_add_folder(move || {
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+        // The picker blocks the event loop, so the launcher cannot hide itself as it loses the
+        // keyboard, and staying topmost it would cover the picker's buttons. It steps aside while
+        // the picker is open and comes back after.
+        let shown = fw.upgrade().filter(|ui| ui.window().is_visible());
+        if let Some(ui) = &shown {
+            let _ = ui.hide();
+        }
+        let picked = rfd::FileDialog::new().pick_folder();
+        if let Some(ui) = &shown {
+            show_launcher(ui);
+        }
+        if let Some(folder) = picked {
             if let Ok(location) = kbach_core::location::SearchLocation::folder(&folder) {
-                if let Ok(mut c) = config.lock() {
+                if let Ok(mut c) = fc.lock() {
                     if !c.locations.iter().any(|l| l.id == location.id) {
                         c.locations.push(location);
                     }
@@ -537,23 +579,39 @@ fn run() -> anyhow::Result<()> {
                     }
                     start_index(c.clone(), fw.clone());
                 }
+                if let Some(ui) = fw.upgrade() {
+                    ui.invoke_refresh_recent();
+                }
             }
         }
     });
     ui.invoke_refresh_recent();
+    let mut demo_progress = None;
     if demo && std::env::var_os("KBACH_OPTIONS").is_none() {
         // PROTOTYPE: KBACH_DEMO_FOLDER / KBACH_DEMO_QUERY stress the layouts with longer passages.
         let folder = demo_folder.clone();
         demo_history(std::path::Path::new(&folder));
         let location = kbach_core::location::SearchLocation::folder(std::path::Path::new(&folder))?;
-        let mut emb = embed::Embedder::load_with_cpu(&model_path(), true)?;
-        let (events, _rx) = mpsc::channel();
+        // Without the meaning model the demo finds by name and by the words inside.
+        let mut emb = model_installed()
+            .then(|| embed::Embedder::load_with_cpu(&model_path(), true))
+            .transpose()?;
+        let (events, stages) = mpsc::channel();
         kbach_core::locations::index(
             std::slice::from_ref(&location),
-            Some(&mut emb),
+            emb.as_mut(),
             &events,
             &std::sync::atomic::AtomicBool::new(false),
         )?;
+        // The run's last report, for the first-run window's capture.
+        let (mut files, mut last) = (0, kbach_core::scan::IndexStage::Idle);
+        for (_, stage) in stages.try_iter() {
+            if let kbach_core::scan::IndexStage::Scanning { files_seen } = stage {
+                files = files_seen;
+            }
+            last = stage;
+        }
+        demo_progress = kbach_search::IndexProgress::new(&last, files, false);
         let demo_query = std::env::var("KBACH_DEMO_QUERY").unwrap_or_else(|_| "ការ".into());
         let query = demo_query.as_str();
         let hits = kbach_core::locations::search_with_cpu(
@@ -561,7 +619,7 @@ fn run() -> anyhow::Result<()> {
             &model_path(),
             query,
             Opts {
-                meaning: true,
+                meaning: emb.is_some(),
                 rank: Rank::Digup,
                 top: 12,
                 gate: 1.5,
@@ -569,6 +627,14 @@ fn run() -> anyhow::Result<()> {
             true,
         )?;
         ui.set_query(query.into());
+        ui.set_has_locations(true);
+        if let Some(progress) = &demo_progress {
+            mirror_progress(&ui, progress);
+        }
+        // KBACH_STATUS stands in for the footer's status, such as a model download.
+        if let Ok(status) = std::env::var("KBACH_STATUS") {
+            ui.set_status(status.into());
+        }
         ui.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         bar.invoke_apply_theme(std::env::var_os("KBACH_DARK").is_some());
         if std::env::var_os("KBACH_EMPTY").is_some() {
@@ -589,6 +655,16 @@ fn run() -> anyhow::Result<()> {
         }
         if std::env::var_os("KBACH_ACTIONS").is_some() {
             ui.invoke_open_actions();
+        }
+        // KBACH_CARET=end puts the caret after the query, as End does; `all` selects it, as Ctrl+A does.
+        if let Ok(caret) = std::env::var("KBACH_CARET") {
+            let weak = ui.as_weak();
+            slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let end = ui.get_query().len() as i32;
+                    ui.invoke_select_query(if caret == "all" { 0 } else { end }, end);
+                }
+            })?;
         }
     }
     // KBACH_BAR=quick|history|type|<query> captures the Explorer bar instead of the launcher;
@@ -631,9 +707,30 @@ fn run() -> anyhow::Result<()> {
     if let Some(page) = options_page {
         options.open(Some(page));
     }
+    // The first-run window opens while no place is chosen, unless Windows started the app at sign-in.
+    // KBACH_WELCOME=welcome|folders|indexing captures it on that step instead of the launcher.
+    let background = std::env::args().any(|a| a == "--background");
+    let welcome_step = if demo {
+        std::env::var("KBACH_WELCOME").ok().map(|step| match step.as_str() {
+            "folders" => WelcomeStep::Folders,
+            "indexing" => WelcomeStep::Indexing,
+            _ => WelcomeStep::Welcome,
+        })
+    } else {
+        let unset = config.lock().is_ok_and(|c| c.locations.is_empty());
+        (unset && !background).then_some(WelcomeStep::Welcome)
+    };
+    welcome::init(&ui, config.clone(), look.clone());
+    if let Some(step) = welcome_step {
+        welcome::open(&ui, config.clone(), &look, step)?;
+        if let Some(progress) = &demo_progress {
+            welcome::progress(progress);
+        }
+    }
     let screenshot_timer = slint::Timer::default();
     if std::env::args().any(|a| a == "--demo-screenshot") {
         let weak = ui.as_weak();
+        let welcome_window = welcome::window();
         let options_window = options.window.clone();
         let bar_weak = bar.as_weak();
         let bar_shot = bar_demo.is_some();
@@ -642,10 +739,14 @@ fn run() -> anyhow::Result<()> {
             Duration::from_secs(2),
             move || {
                 if let Some(ui) = weak.upgrade() {
+                    let welcome = welcome_window.as_ref().and_then(|w| w.upgrade());
                     let snapshot = match (options_page, options_window.upgrade(), bar_weak.upgrade()) {
                         (Some(_), Some(options), _) => options.window().take_snapshot(),
                         (None, _, Some(bar)) if bar_shot => bar.window().take_snapshot(),
-                        _ => ui.window().take_snapshot(),
+                        _ => match welcome {
+                            Some(welcome) => welcome.window().take_snapshot(),
+                            None => ui.window().take_snapshot(),
+                        },
                     };
                     let path = std::env::var("KBACH_SCREENSHOT")
                         .unwrap_or_else(|_| "../docs/verification/phase-c-launcher.png".into());
@@ -670,21 +771,20 @@ fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         bar.show()?;
-        slint::invoke_from_event_loop(|| {
+        slint::invoke_from_event_loop(move || {
             if let Some(window) = explorer::bar_window() {
                 explorer::keep_off_taskbar(window);
                 explorer::hide(window);
             }
-            // File Explorer or a dialog already in front sends no foreground event: dock now.
+            // File Explorer or a dialog already in front sends no foreground event: dock now. The
+            // demo keeps its staged bar instead of following whatever window is in front.
             let foreground = explorer::foreground();
-            if foreground != 0 {
+            if foreground != 0 && !demo {
                 with_bar(|bar| bar.on_event(explorer::BarEvent::Foreground(foreground), true));
             }
         })?;
     }
-    let show = !std::env::args().any(|a| a == "--background")
-        && options_page.is_none()
-        && bar_demo.is_none();
+    let show = !background && options_page.is_none() && bar_demo.is_none() && welcome_step.is_none();
     if show {
         ui.show()?;
     }
@@ -703,8 +803,6 @@ fn run() -> anyhow::Result<()> {
     if let Some(code) = update_failure {
         UPDATE.with(|state| *state.borrow_mut() = UpdateState::InstallFailed { code });
         options.open(Some(ABOUT_PAGE));
-    } else if first_run && !demo {
-        options.open(Some(2));
     }
     if !demo && update_failure.is_none() {
         let weak = ui.as_weak();
@@ -1036,7 +1134,8 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 std::time::Instant,
             )> = None;
             let mut logged_stage = None;
-            let pending = Arc::new(kbach_search::Latest::<(String, bool)>::default());
+            let pending =
+                Arc::new(kbach_search::Latest::<(kbach_search::IndexProgress, bool)>::default());
             for (id, stage) in rx {
                 let names_committed =
                     matches!(stage, kbach_core::scan::IndexStage::Scanning { .. });
@@ -1066,46 +1165,25 @@ fn start_index(config: Config, weak: slint::Weak<Launcher>) {
                 if rerun {
                     last_rerun = Some((kind, std::time::Instant::now()));
                 }
-                use kbach_search::thousands;
-                let text = match stage {
-                    kbach_core::scan::IndexStage::Scanning { .. }
-                    | kbach_core::scan::IndexStage::Extracting { .. }
-                        if checking =>
-                    {
-                        "Checking for changes…".into()
-                    }
-                    kbach_core::scan::IndexStage::Scanning { .. } => {
-                        format!("Found {} files", thousands(files))
-                    }
-                    kbach_core::scan::IndexStage::Extracting { done, total } => {
-                        format!("Indexing {} of {} files", thousands(done), thousands(total))
-                    }
-                    kbach_core::scan::IndexStage::Embedding { done, total } => format!(
-                        "Meaning search ready for {} of {} documents",
-                        thousands(done),
-                        thousands(total)
-                    ),
-                    kbach_core::scan::IndexStage::Ready if files > 0 => {
-                        format!("{} files ready", thousands(files))
-                    }
-                    kbach_core::scan::IndexStage::Ready => "Ready".into(),
-                    _ => "Idle".into(),
+                let Some(reported) = kbach_search::IndexProgress::new(&stage, files, checking)
+                else {
+                    continue;
                 };
-                if !pending.put((text, rerun), |(_, rerun_a), (text, rerun_b)| {
-                    (text, rerun_a || rerun_b)
+                if !pending.put((reported, rerun), |(_, rerun_a), (reported, rerun_b)| {
+                    (reported, rerun_a || rerun_b)
                 }) {
                     continue;
                 }
                 let cancel = progress_cancel.clone();
                 let pending = pending.clone();
                 let _ = progress.upgrade_in_event_loop(move |ui| {
-                    let Some((text, rerun)) = pending.take() else {
+                    let Some((reported, rerun)) = pending.take() else {
                         return;
                     };
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    mirror_status(&ui, text.into());
+                    mirror_progress(&ui, &reported);
                     let query = ui.get_query();
                     if rerun && !query.trim().is_empty() {
                         ui.invoke_search(query);
@@ -1485,10 +1563,12 @@ fn human_date(t: std::time::SystemTime) -> String {
 /// Pushes the model's rows and selection to the window, and previews the selected file.
 fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<PreviewRequest>) {
     let _s = debug::span("ui.show_rows", format!("{} rows", m.rows.len()));
+    m.set_places_chosen(ui.get_has_locations());
     let dark = ui.global::<Theme>().get_dark();
-    let wide = !m.query.trim().is_empty() && !m.rows.is_empty();
+    // The preview pane opens only once a place is chosen.
+    let wide = m.places_chosen() && !m.query.trim().is_empty() && !m.rows.is_empty();
     set_wide(ui, wide);
-    ui.set_selected(m.selected_index() as i32);
+    show_selection(ui, m);
     let headers = m.headers();
     let visits: std::collections::HashMap<std::path::PathBuf, history::Visit> =
         if m.rows.iter().any(|r| r.recent.is_some()) {
@@ -1536,8 +1616,17 @@ fn show_rows(ui: &Launcher, m: &mut LauncherModel, preview: &mpsc::Sender<Previe
                 } else {
                     app_icon(&r.name)
                 },
-                name: styled(&r.name, &r.name_spans, dark),
+                name: styled(&r.name, &r.name_spans, kbach_search::Mark::window(dark)),
+                selected_name: styled(&r.name, &r.name_spans, kbach_search::Mark::Selected),
                 khmer: kbach_search::has_khmer(&r.name),
+                // One line: a newline would start a second paragraph. Both are one byte, so the
+                // spans still fit.
+                snippet: r
+                    .snippet()
+                    .map(|p| styled(&p.replace(['\n', '\r'], " "), &r.passage_spans, kbach_search::Mark::Selected))
+                    .unwrap_or_default(),
+                has_snippet: r.snippet().is_some(),
+                snippet_khmer: r.snippet().is_some_and(kbach_search::has_khmer),
                 meta: meta_line(&what, &r.path, wide).into(),
                 header: header.into(),
                 folder,
@@ -1588,6 +1677,11 @@ fn set_wide(ui: &Launcher, wide: bool) {
     native::recentre(((if wide { 1100.0 } else { 640.0 }) * ui.window().scale_factor()) as i32);
 }
 
+/// Highlights the selected row, or none.
+fn show_selection(ui: &Launcher, m: &LauncherModel) {
+    ui.set_selected(m.selected_row().map_or(-1, |_| m.selected_index() as i32));
+}
+
 /// Scrolls the result list just enough to show the selected row (and its group header).
 fn keep_selected_in_view(ui: &Launcher, m: &LauncherModel) {
     let index = m.selected_index();
@@ -1599,10 +1693,16 @@ fn keep_selected_in_view(ui: &Launcher, m: &LauncherModel) {
     };
     let scrolled = -ui.get_list_scroll();
     let height = ui.get_list_height();
+    let row = kbach_search::ROW_HEIGHT
+        + if m.selected_row().is_some_and(|r| r.snippet().is_some()) {
+            kbach_search::SNIPPET_HEIGHT
+        } else {
+            0.0
+        };
     if top - header < scrolled || index == 0 {
         ui.set_list_scroll(-(top - header));
-    } else if height > 0.0 && top + kbach_search::ROW_HEIGHT > scrolled + height {
-        ui.set_list_scroll(-(top + kbach_search::ROW_HEIGHT + 6.0 - height));
+    } else if height > 0.0 && top + row > scrolled + height {
+        ui.set_list_scroll(-(top + row + 6.0 - height));
     }
 }
 
@@ -1697,9 +1797,13 @@ fn open_row(row: &Row) {
 /// Shows the row selected in its folder, and records both.
 fn reveal_row(row: &Row) {
     let path = kbach_search::display_path(&row.path);
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{path}"))
-        .spawn();
+    let mut explorer = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(
+        &mut explorer,
+        kbach_search::explorer_select_arg(&path),
+    );
+    let _ = explorer.spawn();
     record(&path, Origin::Kbach);
     if let Some(parent) = std::path::Path::new(&path).parent() {
         record(&parent.to_string_lossy(), Origin::Kbach);
@@ -1945,7 +2049,7 @@ fn show_preview(ui: &Launcher, preview: kbach_search::preview::Preview) {
                         slint::StyledText::from_markdown(&format!("**{}**", b.text))
                             .unwrap_or_else(|_| slint::StyledText::from_plain_text(&b.text))
                     } else {
-                        styled(&b.text, &b.spans, dark)
+                        styled(&b.text, &b.spans, kbach_search::Mark::window(dark))
                     },
                     focus: b.focus,
                     heading: b.heading,
@@ -1994,8 +2098,8 @@ fn extension(name: &str) -> String {
         .to_uppercase()
 }
 
-fn styled(text: &str, spans: &[(usize, usize)], dark: bool) -> slint::StyledText {
-    slint::StyledText::from_markdown(&kbach_search::highlight(text, spans, dark))
+fn styled(text: &str, spans: &[(usize, usize)], mark: kbach_search::Mark) -> slint::StyledText {
+    slint::StyledText::from_markdown(&kbach_search::highlight(text, spans, mark))
         .unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
 }
 
@@ -2022,6 +2126,7 @@ fn location_label(location: &kbach_core::location::SearchLocation) -> String {
 }
 
 /// The font families this machine offers, picked once at startup.
+#[derive(Clone)]
 struct Look {
     latin: &'static str,
     khmer: &'static str,
@@ -2029,14 +2134,13 @@ struct Look {
 }
 
 impl Look {
-    /// Segoe UI Variable Text, then Segoe UI, then the bundled Inter for Latin; the bundled Noto
-    /// Sans Khmer for Khmer; an installed MiSans overrides both. Segoe Fluent Icons (Windows 11),
-    /// then Segoe MDL2 Assets (Windows 10) for icon glyphs.
+    /// The bundled Kantumruy Pro for Latin and Khmer; an installed MiSans overrides each. Segoe
+    /// Fluent Icons (Windows 11), then Segoe MDL2 Assets (Windows 10) for icon glyphs.
     fn detect() -> Self {
         #[allow(unused_mut)]
         let mut look = Self {
-            latin: "Inter",
-            khmer: "Noto Sans Khmer",
+            latin: "Kantumruy Pro",
+            khmer: "Kantumruy Pro",
             icons: "Segoe Fluent Icons",
         };
         #[cfg(windows)]
@@ -2057,11 +2161,6 @@ impl Look {
                             .map(|f| f.file_name().to_string_lossy().to_lowercase()),
                     );
                 }
-            }
-            if files.contains("seguivar.ttf") {
-                look.latin = "Segoe UI Variable Text";
-            } else if files.contains("segoeui.ttf") {
-                look.latin = "Segoe UI";
             }
             if !files.contains("segoeicons.ttf") {
                 look.icons = "Segoe MDL2 Assets";
@@ -2103,26 +2202,21 @@ fn dark_theme(choice: kbach_core::config::ThemeChoice) -> bool {
     }
 }
 
-/// This machine's drives as search locations, each with whether it is fixed (not removable).
-fn drives() -> Vec<(kbach_core::location::SearchLocation, bool)> {
+/// This machine's drives as search locations.
+fn drives() -> Vec<kbach_core::location::SearchLocation> {
     use kbach_core::location::{Root, SearchLocation, SystemVolumes, VolumePlatform};
     SystemVolumes
         .volumes()
         .unwrap_or_default()
         .into_iter()
-        .map(|v| {
-            (
-                SearchLocation {
-                    id: format!("volume-{:08x}", v.serial),
-                    root: Root::Volume {
-                        serial: v.serial,
-                        label: v.label,
-                        mount: Some(v.mount),
-                    },
-                    excluded: kbach_core::config::default_excluded(),
-                },
-                v.fixed,
-            )
+        .map(|v| SearchLocation {
+            id: format!("volume-{:08x}", v.serial),
+            root: Root::Volume {
+                serial: v.serial,
+                label: v.label,
+                mount: Some(v.mount),
+            },
+            excluded: kbach_core::config::default_excluded(),
         })
         .collect()
 }
@@ -2281,9 +2375,34 @@ fn with_options(f: impl FnOnce(&Options)) {
     }
 }
 
+/// Applies the saved "Find by meaning" switch after it was `was`: downloads the model when it is
+/// missing, or stops a download. True when the index must run again to embed or drop passages.
+fn switch_meaning(was: bool, config: &Arc<Mutex<Config>>, launcher: &Launcher) -> bool {
+    let on = config.lock().is_ok_and(|c| c.meaning_search);
+    let download = DOWNLOAD.lock().map(|d| d.clone()).unwrap_or_default();
+    let action = meaning::on_save(was, on, model_installed(), &download);
+    MEANING_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    match action {
+        OnSave::Download => start_model_download(config.clone(), launcher.as_weak()),
+        OnSave::Stop => cancel_model_download(),
+        OnSave::Embed | OnSave::Nothing => {}
+    }
+    show_meaning_status();
+    launcher.set_meaning_on(on);
+    matches!(action, OnSave::Embed | OnSave::Stop)
+}
+
+/// Shows a note, such as a failed index run, in the launcher's footer and in Options.
 fn mirror_status(ui: &Launcher, text: slint::SharedString) {
     ui.set_status(text.clone());
     with_options(|o| o.set_status(text));
+}
+
+/// Shows the index run's progress in the launcher's footer, in Options, and in the first-run window.
+fn mirror_progress(ui: &Launcher, progress: &kbach_search::IndexProgress) {
+    ui.set_status(progress.footer().into());
+    with_options(|o| o.set_status(progress.status().into()));
+    welcome::progress(progress);
 }
 
 /// The Options window and the draft `Settings` it edits. Apply and OK save the draft; Cancel and
@@ -2429,7 +2548,7 @@ impl OptionsCtl {
         let saved = self.config.lock().map(|c| c.clone()).unwrap_or_default();
         let draft = kbach_search::settings::Settings::new(
             &saved,
-            drives().into_iter().map(|(l, _)| l).collect(),
+            drives(),
         );
         use kbach_core::config::ThemeChoice;
         window.set_autostart(saved.start_with_windows);
@@ -2449,8 +2568,8 @@ impl OptionsCtl {
         window.set_dialog_bar(saved.dialog_bar);
         window.set_device(launcher.get_device());
         let status = launcher.get_status();
-        // The launcher's summon hint stands in until an index run reports.
-        window.set_status(if status.starts_with("Press Ctrl") {
+        // Nothing shows until an index run reports.
+        window.set_status(if status.is_empty() {
             "Not indexed yet".into()
         } else {
             status
@@ -2551,16 +2670,7 @@ impl OptionsCtl {
             return;
         };
         let old = config.clone();
-        let download = DOWNLOAD.lock().map(|d| d.clone()).unwrap_or_default();
-        let meaning_action = meaning::on_save(
-            old.meaning_search,
-            new.meaning_search,
-            model_installed(),
-            &download,
-        );
-        let reindex = draft.needs_reindex(&old)
-            || (first_save && !new.locations.is_empty())
-            || matches!(meaning_action, OnSave::Embed | OnSave::Stop);
+        let reindex = draft.needs_reindex(&old) || (first_save && !new.locations.is_empty());
         if new.start_with_windows != old.start_with_windows || first_save {
             #[cfg(windows)]
             if let Err(e) = native::autostart(new.start_with_windows) {
@@ -2569,13 +2679,7 @@ impl OptionsCtl {
         }
         *config = new.clone();
         drop(config);
-        MEANING_ON.store(new.meaning_search, std::sync::atomic::Ordering::Relaxed);
-        match meaning_action {
-            OnSave::Download => start_model_download(self.config.clone(), launcher.as_weak()),
-            OnSave::Stop => cancel_model_download(),
-            OnSave::Embed | OnSave::Nothing => {}
-        }
-        show_meaning_status();
+        let reindex = switch_meaning(old.meaning_search, &self.config, &launcher) || reindex;
         if let Err(e) = new.save(&Config::path()) {
             debug::log(&format!("save: {e:#}"));
         }

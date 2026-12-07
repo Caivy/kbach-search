@@ -26,11 +26,11 @@ component ToggleRow inherits Rectangle {
     }
 }
 
-// Listary's card: a 1 px border, 6 px corners, rows inside.
+// A card: a 1 px border, 10 px corners, rows inside.
 component Card inherits Rectangle {
     border-width: 1px;
     border-color: Theme.card-border;
-    border-radius: 6px;
+    border-radius: 10px;
     background: Theme.window;
     VerticalLayout {
         padding-top: 6px;
@@ -41,6 +41,7 @@ component Card inherits Rectangle {
 
 component SectionLabel inherits Text {
     font-size: 14px;
+    font-weight: 600;
     color: Theme.ink;
     height: 36px;
     vertical-alignment: bottom;
@@ -211,7 +212,7 @@ export component Options inherits Window {
                                 for location[i] in root.locations: HorizontalLayout { height: 38px; padding-left: 14px; padding-right: 14px; spacing: 12px;
                                     Text { text: location.label; font-size: 14px; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                                     if location.removable: VerticalLayout { alignment: center;
-                                        Rectangle { width: 64px; height: 26px; border-radius: 4px; background: remove-touch.has-hover ? Theme.hover : transparent;
+                                        Rectangle { width: 64px; height: 26px; border-radius: 6px; background: remove-touch.has-hover ? Theme.hover : transparent;
                                             Text { text: "Remove"; font-size: 13px; color: Theme.sub; horizontal-alignment: center; vertical-alignment: center; }
                                             remove-touch := TouchArea { clicked => { root.remove-location(i); } }
                                         }
@@ -226,7 +227,7 @@ export component Options inherits Window {
                                 for folder[i] in root.excluded: HorizontalLayout { height: 40px; padding-left: 10px; padding-right: 14px; spacing: 12px;
                                     LineEdit { text: folder; horizontal-stretch: 1; edited(text) => { root.edit-excluded(i, text); } }
                                     VerticalLayout { alignment: center;
-                                        Rectangle { width: 64px; height: 26px; border-radius: 4px; background: drop-touch.has-hover ? Theme.hover : transparent;
+                                        Rectangle { width: 64px; height: 26px; border-radius: 6px; background: drop-touch.has-hover ? Theme.hover : transparent;
                                             Text { text: "Remove"; font-size: 13px; color: Theme.sub; horizontal-alignment: center; vertical-alignment: center; }
                                             drop-touch := TouchArea { clicked => { root.remove-excluded(i); } }
                                         }

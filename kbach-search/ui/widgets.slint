@@ -1,5 +1,26 @@
 import { Theme } from "theme.slint";
 
+// A kbach ornament repeated on a square grid from the top-left corner, in one colour whose alpha is
+// the ornament's opacity. Slint has no background images, so each tile is its own Image.
+export component Pattern inherits Rectangle {
+    in property <image> source;
+    in property <length> tile: 40px;
+    in property <color> tint;
+    property <int> columns: ceil(self.width / self.tile);
+    property <int> rows: ceil(self.height / self.tile);
+    clip: true;
+    // Decoration: hidden from screen readers, or each tile reads as an unnamed image.
+    for i in root.columns * root.rows: Image {
+        accessible-role: none;
+        x: mod(i, root.columns) * root.tile;
+        y: floor(i / root.columns) * root.tile;
+        width: root.tile;
+        height: root.tile;
+        source: root.source;
+        colorize: root.tint;
+    }
+}
+
 // The Explorer icon for a file's type, or its extension on a tile when Windows has none.
 export component FileIcon inherits Rectangle {
     in property <image> icon;
@@ -39,7 +60,9 @@ export component FileIcon inherits Rectangle {
 }
 
 // Styled text is clipped to this box, so a long passage can never spill over its neighbours. The box
-// is 1.8 lines tall per line so Khmer subscripts and descenders are never cut.
+// is 1.8 lines tall per line so Khmer subscripts and descenders are never cut. StyledText always
+// wraps at words and has no `overflow: elide`, so a single line too long for the box is drawn
+// unwrapped, cut short of the edge, and ends in an ellipsis.
 export component Clipped inherits Rectangle {
     in property <styled-text> text;
     in property <string> font;
@@ -48,21 +71,71 @@ export component Clipped inherits Rectangle {
     in property <int> lines: 1;
     // The bar centres its one-line names on the row; the launcher keeps them at the top.
     in property <TextVerticalAlignment> align: top;
+    property <bool> elided: root.lines == 1 && styled.preferred-width > root.width;
     clip: true;
     min-width: 0px;
     horizontal-stretch: 1;
     height: root.lines * root.size * 1.8;
-    StyledText {
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.elided ? root.width - ellipsis.width : root.width;
+        height: parent.height;
+        clip: true;
+        styled := StyledText {
+            x: 0px;
+            y: 0px;
+            width: root.elided ? self.preferred-width : parent.width;
+            height: parent.height;
+            text: root.text;
+            default-font-family: root.font;
+            default-font-size: root.size;
+            default-color: root.ink;
+            max-lines: root.lines;
+            vertical-alignment: root.align;
+        }
+    }
+    ellipsis := Text {
+        x: root.width - self.width;
+        y: 0px;
+        width: self.preferred-width;
+        height: parent.height;
+        visible: root.elided;
+        text: "…";
+        font-family: root.font;
+        font-size: root.size;
+        color: root.ink;
+        vertical-alignment: root.align;
+        accessible-role: none;
+    }
+}
+
+// A key name drawn as a keycap, such as Ctrl or Enter in the launcher's key guide.
+export component Kbd inherits Rectangle {
+    in property <string> text;
+    width: max(22px, label.preferred-width + 12px);
+    height: 22px;
+    border-radius: 5px;
+    // The cap's heavier bottom edge shows under its face.
+    background: Theme.divider;
+    Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
-        height: parent.height;
+        height: parent.height - 1.5px;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: Theme.divider;
+        background: Theme.key;
+    }
+    label := Text {
+        y: 0px;
+        height: parent.height - 1.5px;
         text: root.text;
-        default-font-family: root.font;
-        default-font-size: root.size;
-        default-color: root.ink;
-        max-lines: root.lines;
-        vertical-alignment: root.align;
+        font-size: 12px;
+        color: Theme.sub;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 }
 
@@ -71,9 +144,9 @@ export component ActionButton inherits Rectangle {
     in property <string> keys;
     in property <bool> primary;
     callback clicked();
-    border-radius: 6px;
+    border-radius: 8px;
     height: 32px;
-    background: primary ? Theme.accent : Theme.window;
+    background: primary ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : (touch.has-hover ? Theme.hover : Theme.window);
     border-width: primary ? 0px : 1px;
     border-color: Theme.card-border;
     HorizontalLayout {
@@ -83,7 +156,7 @@ export component ActionButton inherits Rectangle {
         Text {
             text: root.label;
             font-size: 13px;
-            font-weight: 600;
+            font-weight: 500;
             color: root.primary ? Theme.on-accent : Theme.ink;
             vertical-alignment: center;
         }
@@ -94,7 +167,7 @@ export component ActionButton inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    TouchArea {
+    touch := TouchArea {
         clicked => {
             root.clicked();
         }
@@ -148,7 +221,7 @@ export component Toggle inherits Rectangle {
     border-radius: 10px;
     background: checked ? Theme.accent : Theme.window;
     border-width: checked ? 0px : 1px;
-    border-color: Theme.sub;
+    border-color: Theme.faint;
     Rectangle {
         x: root.checked ? parent.width - self.width - 4px : 4px;
         y: (parent.height - self.height) / 2;
@@ -172,8 +245,8 @@ export component PushButton inherits Rectangle {
     callback clicked();
     height: 30px;
     min-width: 86px;
-    border-radius: 4px;
-    background: primary ? (touch.has-hover ? Theme.accent.darker(10%) : Theme.accent) : (touch.has-hover ? Theme.hover : Theme.window);
+    border-radius: 8px;
+    background: primary ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : (touch.has-hover ? Theme.hover : Theme.window);
     border-width: primary ? 0px : 1px;
     border-color: Theme.card-border;
     HorizontalLayout {
@@ -190,6 +263,46 @@ export component PushButton inherits Rectangle {
     touch := TouchArea {
         clicked => {
             root.clicked();
+        }
+    }
+}
+
+// A one-line search box. Its text is clipped to the box and scrolls to keep the caret in view, as
+// in Slint's LineEdit, so a long query never draws past the box.
+export component QueryInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> font-family <=> input.font-family;
+    in property <length> font-size <=> input.font-size;
+    out property <bool> has-focus: input.has-focus;
+    out property <int> cursor-position-byte-offset: input.cursor-position-byte-offset;
+    callback edited(string);
+    public function set-selection-offsets(anchor: int, focus: int) {
+        input.set-selection-offsets(anchor, focus);
+    }
+    // A TextInput that is clipped away cannot take focus, hence the minimum width.
+    min-width: 1px;
+    clip: true;
+    forward-focus: input;
+    input := TextInput {
+        // How far the text is scrolled left, at most enough to show the caret at its end.
+        property <length> scroll;
+        x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scroll));
+        width: max(parent.width - self.text-cursor-width, self.preferred-width);
+        height: 100%;
+        single-line: true;
+        vertical-alignment: center;
+        color: Theme.ink;
+        selection-background-color: Theme.text-selection;
+        selection-foreground-color: Theme.on-text-selection;
+        cursor-position-changed(caret) => {
+            if caret.x + self.scroll < 0px {
+                self.scroll = -caret.x;
+            } else if caret.x + self.scroll > parent.width - self.text-cursor-width {
+                self.scroll = parent.width - caret.x - self.text-cursor-width;
+            }
+        }
+        edited => {
+            root.edited(self.text);
         }
     }
 }

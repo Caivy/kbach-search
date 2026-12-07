@@ -3,6 +3,7 @@ pub mod bar;
 pub mod debug;
 pub mod history;
 pub mod meaning;
+pub mod places;
 pub mod preview;
 pub mod settings;
 pub mod type_search;
@@ -46,6 +47,26 @@ impl Row {
             recent: Some(suggestion.score),
         }
     }
+}
+impl Row {
+    /// The passage that matched, shown under the row when it is selected: only for a match by the
+    /// words inside or by meaning, since a match by name shows in the name.
+    pub fn snippet(&self) -> Option<&str> {
+        let by_contents = self.source == "Text" || self.source == "Meaning";
+        (by_contents && !self.passage.trim().is_empty()).then_some(self.passage.as_str())
+    }
+}
+#[test]
+fn only_a_match_by_contents_shows_its_passage() {
+    let mut row = tests::row("a", 1);
+    row.passage = "Staff on official trips claim a per diem".into();
+    assert_eq!(row.snippet(), None);
+    row.source = "Text".into();
+    assert_eq!(row.snippet(), Some("Staff on official trips claim a per diem"));
+    row.source = "Meaning".into();
+    assert!(row.snippet().is_some());
+    row.passage = "  ".into();
+    assert_eq!(row.snippet(), None);
 }
 /// The `source` of a row that only the history found.
 pub const RECENT: &str = "Recent";
@@ -110,9 +131,11 @@ impl PreviewSelection {
     }
 }
 
-/// Launcher list geometry, shared with `ui/launcher.slint`.
+/// Launcher list geometry, shared with `ui/launcher.slint`. The selected row grows by the snippet
+/// line when it shows one.
 pub const ROW_HEIGHT: f32 = 52.0;
 pub const HEADER_HEIGHT: f32 = 30.0;
+pub const SNIPPET_HEIGHT: f32 = 22.0;
 
 pub enum Message {
     KeywordResults { query: String, rows: Vec<Row> },
@@ -127,6 +150,9 @@ pub struct LauncherModel {
     pub selected: Option<String>,
     pub stage: IndexStage,
     pub device: Device,
+    /// False while no place to search is chosen. The list then selects nothing on its own and asks
+    /// for no preview, so Kbach reads no file before the person has picked where it may read.
+    places_chosen: bool,
     preview: PreviewSelection,
     hits: Vec<Row>,
     recent: Vec<Row>,
@@ -139,6 +165,7 @@ impl Default for LauncherModel {
             selected: None,
             stage: IndexStage::Idle,
             device: Device::Cpu,
+            places_chosen: true,
             preview: PreviewSelection::default(),
             hits: vec![],
             recent: vec![],
@@ -159,7 +186,29 @@ impl LauncherModel {
         self.preview.clear();
     }
 
+    pub fn places_chosen(&self) -> bool {
+        self.places_chosen
+    }
+
+    /// Choosing the first place selects the first row; losing the last one drops the selection.
+    pub fn set_places_chosen(&mut self, chosen: bool) {
+        if chosen == self.places_chosen {
+            return;
+        }
+        self.places_chosen = chosen;
+        self.selected = chosen
+            .then(|| self.rows.first().map(|r| r.id.clone()))
+            .flatten();
+        if self.selected.is_none() {
+            self.preview.clear();
+        }
+    }
+
     pub fn preview_request(&mut self, sheet_tab: Option<String>) -> Option<PreviewRequest> {
+        if !self.places_chosen {
+            self.preview.clear();
+            return None;
+        }
         let Some(row) = self
             .rows
             .iter()
@@ -238,7 +287,10 @@ impl LauncherModel {
             .iter()
             .any(|r| Some(&r.id) == self.selected.as_ref())
         {
-            self.selected = self.rows.first().map(|r| r.id.clone());
+            self.selected = self
+                .places_chosen
+                .then(|| self.rows.first().map(|r| r.id.clone()))
+                .flatten();
         }
         if self.selected.is_none() {
             self.preview.clear();
@@ -260,9 +312,7 @@ impl LauncherModel {
         self.rows
             .iter()
             .map(|row| {
-                let group = if empty {
-                    "Recent files"
-                } else if row.recent.is_some() {
+                let group = if empty || row.recent.is_some() {
                     "Recent"
                 } else {
                     "Files"
@@ -296,16 +346,16 @@ impl LauncherModel {
         if self.rows.is_empty() {
             return;
         }
-        let i = self
+        // With nothing selected, either arrow selects the first row.
+        let i = match self
             .rows
             .iter()
             .position(|r| Some(&r.id) == self.selected.as_ref())
-            .unwrap_or(0);
-        self.selected = Some(
-            self.rows[(i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize]
-                .id
-                .clone(),
-        );
+        {
+            Some(i) => (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.selected = Some(self.rows[i].id.clone());
     }
     /// Ctrl+1..9 open the first nine rows.
     pub fn shortcut(&self, number: usize) -> Option<&Row> {
@@ -372,8 +422,12 @@ impl SummonDetector {
 }
 /// The newest value waiting for the UI thread. A producer posts a `take` only when `put` finds the
 /// slot empty, so it never has more than one event-loop callback queued however fast it runs.
-#[derive(Default)]
 pub struct Latest<T>(std::sync::Mutex<Option<T>>);
+impl<T> Default for Latest<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
 impl<T> Latest<T> {
     /// Stores `value`, merged into one not yet taken. True when the slot was empty: the caller posts a `take`.
     pub fn put(&self, value: T, merge: impl FnOnce(T, T) -> T) -> bool {
@@ -460,7 +514,30 @@ mod tests {
         });
         let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["new", "older"]);
-        assert_eq!(m.headers(), vec!["Recent files", ""]);
+        assert_eq!(m.headers(), vec!["Recent", ""]);
+    }
+    #[test]
+    fn with_no_place_chosen_nothing_is_selected_or_previewed() {
+        let mut m = LauncherModel::default();
+        m.set_places_chosen(false);
+        m.apply(Message::Recent {
+            query: String::new(),
+            rows: vec![recent("downloads.png", 0.9), recent("notes.txt", 0.5)],
+        });
+        assert_eq!(m.rows.len(), 2, "the recent list still shows");
+        assert!(m.selected_row().is_none());
+        assert!(m.preview_request(None).is_none());
+        // An arrow selects the first row, and still no file is read.
+        m.move_selection(1);
+        assert_eq!(m.selected.as_deref(), Some("downloads.png"));
+        assert!(m.preview_request(None).is_none());
+        // Choosing a place lets the list select and preview again.
+        m.set_places_chosen(true);
+        assert_eq!(m.selected.as_deref(), Some("downloads.png"));
+        assert_eq!(
+            m.preview_request(None).map(|r| r.path),
+            Some("downloads.png".into())
+        );
     }
     #[test]
     fn selection_survives_merge_and_stale_results_are_dropped() {
@@ -718,8 +795,159 @@ fn aggregate_keeps_counts_in_the_same_stage() {
     ));
 }
 
-/// Convert validated UTF-8 evidence spans to Slint's coloured Markdown text.
-pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
+/// How far an index run has got, as the first-run window, the launcher's footer and Options show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexProgress {
+    /// Listing the files: how many so far. The total is not known yet.
+    Finding { found: usize },
+    /// Reading the files listed.
+    Reading { read: usize, total: usize },
+    /// Every file is read; meaning search has read `done` of `total` documents.
+    Embedding { files: usize, done: usize, total: usize },
+    /// Every file is read.
+    Ready { files: usize },
+    /// A run over an index already on disk, looking only for what changed.
+    Checking,
+}
+
+impl IndexProgress {
+    /// The progress of the aggregated `stage`, given the files the run has listed. None before the
+    /// run reports.
+    pub fn new(stage: &IndexStage, files_seen: usize, checking: bool) -> Option<Self> {
+        Some(match *stage {
+            IndexStage::Idle => return None,
+            IndexStage::Scanning { .. } | IndexStage::Extracting { .. } if checking => Self::Checking,
+            IndexStage::Scanning { .. } => Self::Finding { found: files_seen },
+            IndexStage::Extracting { done, total } => Self::Reading { read: done, total },
+            IndexStage::Embedding { done, total } => Self::Embedding {
+                files: files_seen,
+                done,
+                total,
+            },
+            IndexStage::Ready => Self::Ready { files: files_seen },
+        })
+    }
+
+    /// The short line at the right of the launcher's footer.
+    pub fn footer(&self) -> String {
+        match *self {
+            Self::Finding { found } => format!("Found {} files", thousands(found)),
+            Self::Reading { read, total } => {
+                format!("Reading {} of {}", thousands(read), thousands(total))
+            }
+            Self::Embedding { files, .. } | Self::Ready { files } if files > 0 => {
+                format!("{} files", thousands(files))
+            }
+            Self::Embedding { .. } | Self::Ready { .. } => "Ready".into(),
+            Self::Checking => "Checking for changes…".into(),
+        }
+    }
+
+    /// The index status in Options, which also says how far meaning search has got.
+    pub fn status(&self) -> String {
+        match *self {
+            Self::Reading { read, total } => {
+                format!("Reading {} of {} files", thousands(read), thousands(total))
+            }
+            Self::Embedding { done, total, .. } => format!(
+                "Meaning search ready for {} of {} documents",
+                thousands(done),
+                thousands(total)
+            ),
+            Self::Ready { files } if files > 0 => format!("{} files ready", thousands(files)),
+            _ => self.footer(),
+        }
+    }
+
+    /// The first-run window's big count and the words after it, such as `5,250` and
+    /// `of 5,250 files read. Done.`
+    pub fn count(&self) -> (String, String) {
+        match *self {
+            Self::Finding { found } => (thousands(found), "files found so far".into()),
+            Self::Reading { read, total } => {
+                (thousands(read), format!("of {} files read", thousands(total)))
+            }
+            Self::Embedding { files, .. } | Self::Ready { files } => (
+                thousands(files),
+                format!("of {} files read. Done.", thousands(files)),
+            ),
+            Self::Checking => (String::new(), "Checking for changes…".into()),
+        }
+    }
+
+    /// How much of the bar is filled, from 0 to 1. None while the total is unknown.
+    pub fn fraction(&self) -> Option<f32> {
+        match *self {
+            Self::Finding { .. } | Self::Checking => None,
+            Self::Reading { read, total } => Some(read as f32 / total.max(1) as f32),
+            Self::Embedding { .. } | Self::Ready { .. } => Some(1.0),
+        }
+    }
+}
+
+#[test]
+fn index_progress_reads_the_stages_as_files_found_then_read() {
+    let progress = |stage| IndexProgress::new(&stage, 5250, false).unwrap();
+    let finding = progress(IndexStage::Scanning { files_seen: 5250 });
+    assert_eq!(finding.footer(), "Found 5,250 files");
+    assert_eq!(finding.fraction(), None);
+    let reading = progress(IndexStage::Extracting {
+        done: 1300,
+        total: 5200,
+    });
+    assert_eq!(reading.footer(), "Reading 1,300 of 5,200");
+    assert_eq!(
+        reading.count(),
+        ("1,300".to_string(), "of 5,200 files read".to_string())
+    );
+    assert_eq!(reading.fraction(), Some(0.25));
+    // Meaning search reading the documents still counts every file as read.
+    let embedding = progress(IndexStage::Embedding { done: 3, total: 40 });
+    assert_eq!(embedding.footer(), "5,250 files");
+    assert_eq!(embedding.status(), "Meaning search ready for 3 of 40 documents");
+    assert_eq!(embedding.fraction(), Some(1.0));
+    let ready = progress(IndexStage::Ready);
+    assert_eq!(
+        ready.count(),
+        ("5,250".to_string(), "of 5,250 files read. Done.".to_string())
+    );
+    assert_eq!(ready.status(), "5,250 files ready");
+    assert_eq!(IndexProgress::new(&IndexStage::Idle, 0, false), None);
+}
+
+#[test]
+fn a_run_over_an_existing_index_only_checks_for_changes() {
+    let checking = IndexProgress::new(&IndexStage::Extracting { done: 1, total: 9 }, 400, true);
+    assert_eq!(checking, Some(IndexProgress::Checking));
+    assert_eq!(checking.unwrap().footer(), "Checking for changes…");
+    let ready = IndexProgress::new(&IndexStage::Ready, 400, true).unwrap();
+    assert_eq!(ready.footer(), "400 files");
+}
+
+/// Where marked letters show, which sets how they stand out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// On the light window: dark gold.
+    Light,
+    /// On the dark window: honey.
+    Dark,
+    /// On a selected row's forest fill: honey, underlined.
+    Selected,
+}
+
+impl Mark {
+    /// The window's mark for the light or dark theme.
+    pub fn window(dark: bool) -> Self {
+        if dark {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+}
+
+/// Convert validated UTF-8 evidence spans to Slint's marked-up Markdown text.
+pub fn highlight(text: &str, spans: &[(usize, usize)], mark: Mark) -> String {
     fn escape(s: &str) -> String {
         s.chars()
             .flat_map(|c| {
@@ -743,13 +971,14 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
             continue;
         }
         result.push_str(&escape(&text[cursor..start]));
-        result.push_str(if dark {
-            "<font color=\"#93a9ff\">"
-        } else {
-            "<font color=\"#1a6ef5\">"
-        });
+        let (open, close) = match mark {
+            Mark::Light => ("<font color=\"#a8660e\">", "</font>"),
+            Mark::Dark => ("<font color=\"#f5c777\">", "</font>"),
+            Mark::Selected => ("<u><font color=\"#f5c777\">", "</font></u>"),
+        };
+        result.push_str(open);
         result.push_str(&escape(&text[start..end]));
-        result.push_str("</font>");
+        result.push_str(close);
         cursor = end;
     }
     result.push_str(&escape(&text[cursor..]));
@@ -758,9 +987,18 @@ pub fn highlight(text: &str, spans: &[(usize, usize)], dark: bool) -> String {
 #[test]
 fn highlighting_preserves_khmer_boundaries_and_escapes_markup() {
     assert_eq!(
-        highlight("ក<", &[(0, 3), (1, 2)], false),
-        "<font color=\"#1a6ef5\">ក</font>\\<"
+        highlight("ក<", &[(0, 3), (1, 2)], Mark::Light),
+        "<font color=\"#a8660e\">ក</font>\\<"
     );
+}
+#[test]
+fn a_selected_row_underlines_its_marked_letters_in_honey() {
+    let marked = highlight("travel-policy.txt", &[(0, 6)], Mark::Selected);
+    assert_eq!(
+        marked,
+        "<u><font color=\"#f5c777\">travel</font></u>\\-policy\\.txt"
+    );
+    assert!(slint::StyledText::from_markdown(&marked).is_ok());
 }
 
 /// Normalize Windows verbatim paths for presentation only.
@@ -770,6 +1008,25 @@ pub fn display_path(path: &str) -> String {
     } else {
         path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
     }
+}
+
+/// The command line that makes explorer.exe open `path`'s folder with `path` selected. Explorer
+/// reads `/select,` and the path as one switch, so only the path may be quoted: a quoted
+/// `"/select,C:\a b.txt"`, which Rust's own argument quoting produces, opens Documents instead.
+pub fn explorer_select_arg(path: &str) -> String {
+    format!("/select,\"{}\"", display_path(path))
+}
+
+#[test]
+fn explorer_select_quotes_only_the_path() {
+    assert_eq!(
+        explorer_select_arg(r"\\?\D:\tmp\kbach-qa\corpus\Compass planning notes.txt"),
+        r#"/select,"D:\tmp\kbach-qa\corpus\Compass planning notes.txt""#
+    );
+    assert_eq!(
+        explorer_select_arg(r"C:\notes.txt"),
+        r#"/select,"C:\notes.txt""#
+    );
 }
 
 #[test]
@@ -908,7 +1165,119 @@ mod bar_markup {
     }
 }
 
-/// The update controls of `ui/options.slint` and `ui/launcher.slint`, as main.rs drives them.
+/// The first-run window's shortcut practice: Ctrl twice within 400 ms, with no other key between,
+/// counts as learned.
+#[cfg(test)]
+mod welcome_markup {
+    slint::slint! {
+        export { Welcome, WelcomeStep, PlaceTile, PlaceKind } from "../ui/welcome.slint";
+    }
+    use slint::platform::{Key, WindowEvent};
+    use slint::{ComponentHandle, SharedString};
+    use std::time::Duration;
+
+    fn practising() -> Welcome {
+        i_slint_backend_testing::init_no_event_loop();
+        let welcome = Welcome::new().unwrap();
+        welcome.set_step(WelcomeStep::Indexing);
+        welcome.show().unwrap();
+        welcome
+    }
+
+    fn tap(welcome: &Welcome, key: SharedString) {
+        welcome.window().dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        welcome.window().dispatch_event(WindowEvent::KeyReleased { text: key });
+    }
+
+    #[test]
+    fn two_quick_ctrl_taps_learn_the_shortcut() {
+        let welcome = practising();
+        tap(&welcome, Key::Control.into());
+        assert!(!welcome.get_learned());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+        tap(&welcome, Key::Control.into());
+        assert!(welcome.get_learned());
+    }
+
+    #[test]
+    fn slow_taps_or_another_key_between_do_not() {
+        let welcome = practising();
+        tap(&welcome, Key::Control.into());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+        tap(&welcome, Key::Control.into());
+        assert!(!welcome.get_learned());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+        tap(&welcome, Key::Control.into());
+        tap(&welcome, "a".into());
+        tap(&welcome, Key::Control.into());
+        assert!(!welcome.get_learned());
+    }
+
+    fn on_folders() -> Welcome {
+        i_slint_backend_testing::init_no_event_loop();
+        let welcome = Welcome::new().unwrap();
+        welcome.set_places(slint::ModelRc::new(slint::VecModel::from(vec![PlaceTile {
+            label: "Documents".into(),
+            detail: "C:/Users/you/Documents".into(),
+            kind: PlaceKind::Folder,
+            checked: true,
+        }])));
+        welcome.set_any_picked(true);
+        welcome.set_step(WelcomeStep::Folders);
+        welcome.show().unwrap();
+        welcome
+    }
+
+    #[test]
+    fn tab_reaches_a_tile_and_space_toggles_it() {
+        let welcome = on_folders();
+        let toggled = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = toggled.clone();
+        welcome.on_toggle_place(move |i| seen.set(Some(i)));
+        tap(&welcome, Key::Tab.into());
+        tap(&welcome, " ".into());
+        assert_eq!(toggled.get(), Some(0));
+    }
+
+    #[test]
+    fn a_tile_toggled_in_place_keeps_the_focus_for_the_next_tab() {
+        use slint::Model;
+        let welcome = on_folders();
+        let tiles = std::rc::Rc::new(slint::VecModel::from(vec![
+            PlaceTile { label: "Documents".into(), detail: "".into(), kind: PlaceKind::Folder, checked: true },
+            PlaceTile { label: "Desktop".into(), detail: "".into(), kind: PlaceKind::Folder, checked: true },
+        ]));
+        welcome.set_places(tiles.clone().into());
+        let toggled = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let (seen, model) = (toggled.clone(), tiles.clone());
+        // As welcome.rs does: flip the row in the same model.
+        welcome.on_toggle_place(move |i| {
+            let mut tile = model.row_data(i as usize).unwrap();
+            tile.checked = !tile.checked;
+            model.set_row_data(i as usize, tile);
+            seen.borrow_mut().push(i);
+        });
+        tap(&welcome, Key::Tab.into());
+        tap(&welcome, " ".into());
+        tap(&welcome, Key::Tab.into());
+        tap(&welcome, " ".into());
+        assert_eq!(*toggled.borrow(), vec![0, 1]);
+        assert!(!tiles.row_data(0).unwrap().checked && !tiles.row_data(1).unwrap().checked);
+    }
+
+    #[test]
+    fn escape_puts_the_flow_away() {
+        let welcome = on_folders();
+        let dismissed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = dismissed.clone();
+        welcome.on_dismiss(move || seen.set(true));
+        tap(&welcome, Key::Escape.into());
+        assert!(dismissed.get());
+    }
+}
+
+/// The update controls of `ui/options.slint` and `ui/launcher.slint`, and the launcher's offer of
+/// meaning search for a query with no match, as main.rs drives them.
 /// Slint's element queries need its debug info, so these run on request:
 /// `SLINT_EMIT_DEBUG_INFO=1 cargo test -p kbach-search --lib update_markup -- --ignored`
 #[cfg(test)]
@@ -978,5 +1347,23 @@ mod update_markup {
         launcher.set_update_note("Version 0.2.0 available".into());
         click(&launcher, "Version 0.2.0 available");
         assert_eq!(*actions.borrow(), ["update"]);
+    }
+
+    #[test]
+    #[ignore = "needs SLINT_EMIT_DEBUG_INFO=1 at build time"]
+    fn a_query_with_no_match_offers_meaning_search_while_it_is_off() {
+        i_slint_backend_testing::init_no_event_loop();
+        let launcher = Launcher::new().unwrap();
+        let turned_on = Rc::new(RefCell::new(0));
+        let seen = turned_on.clone();
+        launcher.on_turn_on_meaning(move || *seen.borrow_mut() += 1);
+        launcher.set_has_locations(true);
+        launcher.set_query("journey".into());
+        launcher.show().unwrap();
+        assert!(shown(&launcher, "Nothing matches “journey”").is_some());
+        click(&launcher, "Turn on meaning search");
+        assert_eq!(*turned_on.borrow(), 1);
+        launcher.set_meaning_on(true);
+        assert!(shown(&launcher, "Turn on meaning search").is_none());
     }
 }
