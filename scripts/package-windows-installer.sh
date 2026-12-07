@@ -46,7 +46,7 @@ is_pe_x64() { # PE header with machine 0x8664
 required=(
     kbach-search.exe onnxruntime.dll onnxruntime_providers_shared.dll DirectML.dll pdfium.dll
     PDFium-LICENSE.txt README.txt
-    fonts/Inter.ttf fonts/NotoSansKhmer.ttf
+    fonts/KantumruyPro.ttf
 )
 for f in "${required[@]}"; do [[ -f $payload/$f ]] || die "payload is missing $f"; done
 for f in kbach-search.exe onnxruntime.dll onnxruntime_providers_shared.dll DirectML.dll pdfium.dll; do

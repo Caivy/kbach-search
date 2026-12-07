@@ -1,41 +1,61 @@
-// Every colour and font family the windows use. Light is the default; Rust sets `dark` from the
-// Appearance option and the font families from what Windows has installed.
-import "../fonts/Inter.ttf";
-import "../fonts/NotoSansKhmer.ttf";
+// Every colour and font family the windows use, drawn from the Kbach logo: forest greens, gold and
+// honey on white. Light is the default; Rust sets `dark` from the Appearance option and the font
+// families from what Windows has installed.
+import "../fonts/KantumruyPro.ttf";
 
 export global Theme {
     in-out property <bool> dark: false;
-    // "Segoe UI Variable Text", then "Segoe UI", then the bundled Inter; MiSans Latin overrides.
-    in-out property <string> latin-font: "Inter";
-    // The bundled Noto Sans Khmer, or MiSans Khmer when installed.
-    in-out property <string> khmer-font: "Noto Sans Khmer";
+    // The bundled Kantumruy Pro, which covers Latin and Khmer; MiSans overrides each when installed.
+    in-out property <string> latin-font: "Kantumruy Pro";
+    in-out property <string> khmer-font: "Kantumruy Pro";
     // "Segoe Fluent Icons", then "Segoe MDL2 Assets".
     in-out property <string> icon-font: "Segoe Fluent Icons";
 
-    out property <color> window: dark ? #1f2229 : #ffffff;
-    out property <color> window-border: dark ? #30353f : #c9d3e0;
-    out property <color> divider: dark ? #30353f : #e3e8ef;
-    out property <color> ink: dark ? #e7e9ec : #1b1f24;
-    out property <color> sub: dark ? #9aa1ac : #69717d;
-    out property <color> faint: dark ? #6a717c : #9aa0a6;
-    out property <color> selected: dark ? #24324f : #dde8fa;
-    out property <color> hover: dark ? #2a2f39 : #eef3fb;
-    out property <color> chrome: dark ? #1b1e24 : #eef2f8;
-    out property <color> chrome-selected: dark ? #2a3550 : #cfdff6;
-    out property <color> accent: dark ? #93a9ff : #1a6ef5;
-    // Text on an accent fill, such as the OK button.
-    out property <color> on-accent: dark ? #10131a : #ffffff;
-    out property <color> card-border: dark ? #30353f : #dde3ea;
+    // The logo's palette. These hold in both modes.
+    out property <color> forest: #123832;
+    out property <color> pine: #204e47;
+    out property <color> deep: #0b2826;
+    out property <color> gold: #f2a93b;
+    out property <color> honey: #f5c777;
+    out property <color> cream: #fff7e3;
+    out property <color> sage: #b6d7b8;
 
-    // What found a row: its file name, words inside it, or its meaning.
-    out property <color> name-mark: accent;
-    out property <color> text-mark: dark ? #c9a45c : #a86b00;
-    out property <color> meaning-mark: dark ? #5ccbb9 : #0e7f73;
+    out property <color> window: dark ? #15201e : #ffffff;
+    out property <color> window-border: dark ? #2b3b37 : #0b282624;
+    out property <color> divider: dark ? #2b3b37 : #e3eae6;
+    out property <color> ink: dark ? #e4ece9 : #14302a;
+    out property <color> sub: dark ? #9db0aa : #5a6e68;
+    out property <color> faint: dark ? #6d817b : #94a49f;
+    // A selected row: filled forest, its text white, its folder and keys in pale greens.
+    out property <color> selected: dark ? #24574e : forest;
+    out property <color> on-selected: #ffffff;
+    out property <color> on-selected-sub: #b9d2c8;
+    out property <color> on-selected-faint: sage;
+    out property <color> hover: dark ? #1d2b28 : #f6f8f7;
+    // The key guide under the launcher's list and the Options navigation.
+    out property <color> chrome: dark ? #111a18 : #f6f8f7;
+    out property <color> chrome-selected: dark ? #24332f : #eef5ef;
+    // Primary buttons and switches.
+    out property <color> accent: dark ? sage : forest;
+    out property <color> accent-hover: dark ? #cfe5d0 : pine;
+    // Text on an accent fill, such as the OK button.
+    out property <color> on-accent: dark ? deep : #ffffff;
+    out property <color> card-border: dark ? #2b3b37 : #e3eae6;
+    // The green band behind the search boxes and the first-run welcome.
+    out property <color> band-start: pine;
+    out property <color> band-end: deep;
+    // The selected item's path under the Explorer bar's list.
+    out property <color> crumb-wash: dark ? #1a2a26 : #eef5ef;
+    out property <color> crumb-line: dark ? #2b3d37 : #d6e7d8;
+    // A first-run place tile that is picked.
+    out property <color> picked-wash: dark ? #1a2a26 : #eef5ef;
+    // A keycap: white with a heavier bottom edge.
+    out property <color> key: dark ? #1d2b28 : #ffffff;
 
     // The preview pane keeps its paper-on-rail look.
-    out property <color> rail: dark ? #1b1e24 : #f5f6f8;
-    out property <color> paper: dark ? #262a32 : #ffffff;
-    out property <color> grid-head: dark ? #2a2f39 : #edf0f6;
-    out property <color> focus-row: dark ? #24324f : #e6ecfb;
-    out property <color> hit-cell: dark ? #5a4a17 : #fff1b8;
+    out property <color> rail: dark ? #111a18 : #f6f8f7;
+    out property <color> paper: dark ? #1b2725 : #ffffff;
+    out property <color> grid-head: dark ? #1d2b28 : #eef5ef;
+    out property <color> focus-row: dark ? #24332f : #fff7e3;
+    out property <color> hit-cell: dark ? #5a4a17 : #fde3a3;
 }

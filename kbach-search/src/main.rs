@@ -107,8 +107,12 @@ fn run() -> anyhow::Result<()> {
     explorer::on_events(|event| {
         let _ = slint::invoke_from_event_loop(move || with_bar(|bar| bar.on_event(event, true)));
     });
+    // The demo screenshot runs beside an installed copy: it neither takes the single instance nor
+    // hooks the keyboard.
     #[cfg(windows)]
-    let _instance = {
+    let _instance = if demo {
+        None
+    } else {
         let summon = ui.as_weak();
         let summon_live = live.clone();
         let instance = native::start(move |request| {
@@ -154,7 +158,7 @@ fn run() -> anyhow::Result<()> {
                 }
             },
         );
-        instance
+        Some(instance)
     };
     #[cfg(windows)]
     let (_tray, _tray_timer) = {
@@ -546,11 +550,14 @@ fn run() -> anyhow::Result<()> {
         let folder = demo_folder.clone();
         demo_history(std::path::Path::new(&folder));
         let location = kbach_core::location::SearchLocation::folder(std::path::Path::new(&folder))?;
-        let mut emb = embed::Embedder::load_with_cpu(&model_path(), true)?;
+        // Without the meaning model the demo finds by name and by the words inside.
+        let mut emb = model_installed()
+            .then(|| embed::Embedder::load_with_cpu(&model_path(), true))
+            .transpose()?;
         let (events, _rx) = mpsc::channel();
         kbach_core::locations::index(
             std::slice::from_ref(&location),
-            Some(&mut emb),
+            emb.as_mut(),
             &events,
             &std::sync::atomic::AtomicBool::new(false),
         )?;
@@ -561,7 +568,7 @@ fn run() -> anyhow::Result<()> {
             &model_path(),
             query,
             Opts {
-                meaning: true,
+                meaning: emb.is_some(),
                 rank: Rank::Digup,
                 top: 12,
                 gate: 1.5,
@@ -2029,14 +2036,13 @@ struct Look {
 }
 
 impl Look {
-    /// Segoe UI Variable Text, then Segoe UI, then the bundled Inter for Latin; the bundled Noto
-    /// Sans Khmer for Khmer; an installed MiSans overrides both. Segoe Fluent Icons (Windows 11),
-    /// then Segoe MDL2 Assets (Windows 10) for icon glyphs.
+    /// The bundled Kantumruy Pro for Latin and Khmer; an installed MiSans overrides each. Segoe
+    /// Fluent Icons (Windows 11), then Segoe MDL2 Assets (Windows 10) for icon glyphs.
     fn detect() -> Self {
         #[allow(unused_mut)]
         let mut look = Self {
-            latin: "Inter",
-            khmer: "Noto Sans Khmer",
+            latin: "Kantumruy Pro",
+            khmer: "Kantumruy Pro",
             icons: "Segoe Fluent Icons",
         };
         #[cfg(windows)]
@@ -2057,11 +2063,6 @@ impl Look {
                             .map(|f| f.file_name().to_string_lossy().to_lowercase()),
                     );
                 }
-            }
-            if files.contains("seguivar.ttf") {
-                look.latin = "Segoe UI Variable Text";
-            } else if files.contains("segoeui.ttf") {
-                look.latin = "Segoe UI";
             }
             if !files.contains("segoeicons.ttf") {
                 look.icons = "Segoe MDL2 Assets";

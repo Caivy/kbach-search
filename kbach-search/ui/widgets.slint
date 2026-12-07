@@ -1,5 +1,24 @@
 import { Theme } from "theme.slint";
 
+// A kbach ornament repeated on a square grid from the top-left corner, in one colour whose alpha is
+// the ornament's opacity. Slint has no background images, so each tile is its own Image.
+export component Pattern inherits Rectangle {
+    in property <image> source;
+    in property <length> tile: 40px;
+    in property <color> tint;
+    property <int> columns: ceil(self.width / self.tile);
+    property <int> rows: ceil(self.height / self.tile);
+    clip: true;
+    for i in root.columns * root.rows: Image {
+        x: mod(i, root.columns) * root.tile;
+        y: floor(i / root.columns) * root.tile;
+        width: root.tile;
+        height: root.tile;
+        source: root.source;
+        colorize: root.tint;
+    }
+}
+
 // The Explorer icon for a file's type, or its extension on a tile when Windows has none.
 export component FileIcon inherits Rectangle {
     in property <image> icon;
